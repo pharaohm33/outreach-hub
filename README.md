@@ -2,7 +2,7 @@
 
 A small GoHighLevel-style outreach tool on **your own SignalWire account**:
 
-- **Contacts**: CSV import, tags, statuses, opt-out and do-not-call flags
+- **Contacts**: CSV import (including skip-trace files with Phone 1/2/3 columns: finds them automatically, can leave out numbers marked do-not-call, puts mobile numbers first, keeps the other numbers on the contact), tags, statuses, opt-out and do-not-call flags
 - **Inbox**: two-way SMS conversations
 - **SMS campaigns**: merge fields (`{{first_name}}`), **drip sending (1 text every X seconds, default 60)** or fast batches, background sending, pause/resume/cancel, reply counts, automatic STOP handling
 - **Follow-up texts**: add up to 5 follow-ups to a campaign, each sent after a delay you choose (minutes, hours or days) counted from the previous text. Anyone who replies or texts STOP drops out automatically

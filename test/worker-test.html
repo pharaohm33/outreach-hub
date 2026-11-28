@@ -6,6 +6,7 @@
 <script type="module">
 import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
+import { detectPhoneColumns, extractPhones } from '../docs/js/phones.js';
 const { normPhone, inWindow } = worker.__test;
 
 const out = document.getElementById('out');
@@ -248,6 +249,40 @@ try {
   t('empty follow-up rejected', r.status === 400, r);
   r = await call('POST', '/campaigns', { name: 'bad', body: 'x', tag: 'fu1', followups: [{ delay_minutes: 0, body: 'x' }] });
   t('too-short delay rejected', r.status === 400, r);
+
+  // several numbers per person
+  r = await call('POST', '/contacts/import', { contacts: [
+    { first_name: 'Multi', phone: '(415) 555-9000', alt_phones: ['415-555-9001', '(415) 555-9000', 'junk', '+1 415 555 9002'] },
+  ] });
+  r = await call('GET', '/contacts?q=Multi');
+  let mc = r.data.contacts[0];
+  t('alt numbers kept, normalised, deduped, junk dropped', JSON.stringify(mc.alt_phones) === JSON.stringify(['+14155559001', '+14155559002']), mc);
+  await call('POST', '/contacts/import', { contacts: [{ first_name: 'Multi', phone: '4155559000', alt_phones: ['415-555-9003', '415-555-9001'] }] });
+  mc = (await call('GET', '/contacts?q=Multi')).data.contacts[0];
+  t('re-import merges alt numbers without duplicates', mc.alt_phones.length === 3 && mc.alt_phones.includes('+14155559003'), mc.alt_phones);
+  r = await call('PUT', `/contacts/${mc.id}`, { phone: '415-555-9001' });
+  mc = r.data;
+  t('changing the main number keeps the old one as an alternate', mc.phone === '+14155559001' && mc.alt_phones.includes('+14155559000') && !mc.alt_phones.includes('+14155559001'), mc);
+  r = await call('PUT', `/contacts/${mc.id}`, { alt_phones: ['(415) 555-9100'] });
+  t('alt numbers can be edited', JSON.stringify(r.data.alt_phones) === JSON.stringify(['+14155559100']), r.data);
+  r = await call('POST', '/contacts', { phone: '415-555-9200', alt_phones: '415-555-9201, 415-555-9202' });
+  t('create with alt numbers', r.data.alt_phones.length === 2, r.data);
+
+  // skip-trace style CSV headers: Phone 1/2/3 with Type and DNC columns
+  const H = ['Owner First Name', 'Owner Last Name', 'Property Address', 'Phone 1', 'Phone 1 Type', 'Phone 1 DNC', 'Phone 2', 'Phone 2 Type', 'Phone 2 DNC', 'Phone 3', 'Phone 3 Type', 'Phone 3 DNC', 'Email 1', 'Email 1 Type'];
+  const phoneCols = detectPhoneColumns(H);
+  t('finds Phone 1/2/3 and ignores Type/DNC/email columns', JSON.stringify(phoneCols) === JSON.stringify([3, 6, 9]), phoneCols);
+  let row = ['Ann', 'Lee', '1 Main St', '4155551111', 'Landline', 'No', '4155552222', 'Mobile', 'No', '4155553333', 'Mobile', 'Yes', 'a@x.com', 'Personal'];
+  let ex = extractPhones(row, H, phoneCols);
+  t('mobile first, DNC number left out', JSON.stringify(ex.phones) === JSON.stringify(['4155552222', '4155551111']) && ex.skippedDnc === 1, ex);
+  ex = extractPhones(row, H, phoneCols, { skipDnc: false, mobileFirst: false });
+  t('options off keep file order and all numbers', JSON.stringify(ex.phones) === JSON.stringify(['4155551111', '4155552222', '4155553333']) && ex.skippedDnc === 0, ex);
+  row = ['Bob', 'Ray', '2 Oak', '', '', '', '', '', '', '4155554444', 'Mobile', 'yes', '', ''];
+  ex = extractPhones(row, H, phoneCols);
+  t('a row whose only number is DNC ends up empty', ex.phones.length === 0 && ex.skippedDnc === 1, ex);
+  t('plain headers: Mobile, Cell, Landline', JSON.stringify(detectPhoneColumns(['Name', 'Mobile', 'Cell Phone', 'Landline', 'Phone Type', 'Line Type', 'Phone Carrier'])) === JSON.stringify([1, 2, 3]));
+  t('a lone "Phone" column still works', JSON.stringify(extractPhones(['(415) 555-0000'], ['Phone'], [0]).phones) === JSON.stringify(['(415) 555-0000']));
+  t('several numbers in one cell are split', extractPhones(['415-555-1000; 415-555-2000'], ['Phones'], [0]).phones.length === 2);
 
   // recordings
   r = await call('POST', '/recordings', { name: 'VM1', mime: 'audio/wav', data: btoa('RIFFxxxxWAVE'), seconds: 12 });

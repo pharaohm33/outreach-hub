@@ -1,4 +1,5 @@
 import { get, post, put, del, qs } from '../api.js';
+import { detectPhoneColumns, extractPhones } from '../phones.js';
 import { $, $$, esc, fmtPhone, fullName, initials, modal, confirmDialog, toast, parseCSV, toCSV, download, statusBadge, STATUS_LABELS } from '../util.js';
 
 const PAGE = 50;
@@ -11,15 +12,27 @@ const FIELD_HINTS = {
   company: ['company', 'organization', 'organisation', 'business', 'company name'],
   tags: ['tags', 'tag', 'labels', 'list'],
 };
-const FIELD_LABELS = { first_name: 'First name', last_name: 'Last name', name: 'Full name (split in two)', phone: 'Phone *', email: 'Email', company: 'Company', tags: 'Tags' };
+const FIELD_LABELS = { first_name: 'First name', last_name: 'Last name', name: 'Full name (split in two)', email: 'Email', company: 'Company', tags: 'Tags' };
 
 let st, root, ctx, searchTimer;
+
+// Looser matching for headers like "Owner First Name", "Email 1", "Company Name".
+const FUZZY = {
+  first_name: /(first.?name|fname|given.?name)/,
+  last_name: /(last.?name|lname|surname|family.?name)/,
+  name: /^(owner|contact|full)?[ _-]*(full)?[ _-]*name$/,
+  email: /e-?mail/,
+  company: /(company|organization|organisation|business|entity)/,
+};
 
 function guessMapping(headers) {
   const map = {};
   const norm = headers.map((h) => h.trim().toLowerCase());
+  map.phones = detectPhoneColumns(headers);
   for (const [field, hints] of Object.entries(FIELD_HINTS)) {
-    const i = norm.findIndex((h) => hints.includes(h));
+    if (field === 'phone') continue;
+    let i = norm.findIndex((h) => hints.includes(h));
+    if (i < 0 && FUZZY[field]) i = norm.findIndex((h) => FUZZY[field].test(h) && !/(type|dnc|status|verified)/.test(h));
     if (i >= 0) map[field] = i;
   }
   if (map.first_name != null || map.last_name != null) delete map.name;
@@ -65,7 +78,7 @@ function renderTable() {
       ${st.contacts.map((c) => `<tr class="click" data-id="${c.id}">
         <td><input type="checkbox" class="sel" data-id="${c.id}" ${st.selected.has(c.id) ? 'checked' : ''} aria-label="Select ${esc(fullName(c))}"></td>
         <td><div class="row" style="flex-wrap:nowrap"><span class="avatar">${esc(initials(c))}</span><div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(c.email)}</div></div></div></td>
-        <td style="white-space:nowrap">${esc(fmtPhone(c.phone))}</td>
+        <td style="white-space:nowrap">${esc(fmtPhone(c.phone))}${c.alt_phones?.length ? ` <span class="chip" title="${esc(c.alt_phones.map(fmtPhone).join(', '))}">+${c.alt_phones.length}</span>` : ''}</td>
         <td>${esc(c.company)}</td>
         <td>${c.tags.map((x) => `<span class="chip">${esc(x)}</span>`).join('')}</td>
         <td>${statusBadge(c.status)} ${c.sms_opt_out ? '<span class="badge red" title="Replied STOP">No texts</span>' : ''} ${c.dnc ? '<span class="badge red">DNC</span>' : ''}</td>
@@ -100,6 +113,7 @@ function contactForm(c = {}) {
     <div class="field-row"><label>Phone<input name="phone" value="${esc(c.phone)}" placeholder="(415) 555-0101" required></label><label>Email<input name="email" type="email" value="${esc(c.email)}"></label></div>
     <div class="field-row"><label>Company<input name="company" value="${esc(c.company)}"></label>
       ${c.id ? `<label>Status<select name="status">${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${k === c.status ? 'selected' : ''}>${v}</option>`).join('')}</select></label>` : ''}</div>
+    <label>Other numbers <small>Optional, comma separated. Only the main number above is texted and called.</small><input name="alt_phones" value="${esc((c.alt_phones || []).join(', '))}"></label>
     <label>Tags <small>Comma separated, e.g. subscriber, webinar</small><input name="tags" value="${esc((c.tags || []).join(', '))}"></label>
     <label>Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
     ${c.id ? `<div class="row"><label class="inline"><input type="checkbox" name="sms_opt_out" ${c.sms_opt_out ? 'checked' : ''}> Opted out of texts</label>
@@ -108,7 +122,7 @@ function contactForm(c = {}) {
 function readForm(m) {
   const g = (n) => m.el.querySelector(`[name=${n}]`);
   const out = { first_name: g('first_name').value.trim(), last_name: g('last_name').value.trim(), phone: g('phone').value.trim(), email: g('email').value.trim(),
-    company: g('company').value.trim(), notes: g('notes').value, tags: g('tags').value.split(',').map((x) => x.trim()).filter(Boolean) };
+    company: g('company').value.trim(), notes: g('notes').value, alt_phones: g('alt_phones').value.split(',').map((x) => x.trim()).filter(Boolean), tags: g('tags').value.split(',').map((x) => x.trim()).filter(Boolean) };
   if (g('status')) out.status = g('status').value;
   if (g('sms_opt_out')) { out.sms_opt_out = g('sms_opt_out').checked; out.dnc = g('dnc').checked; }
   return out;
@@ -135,7 +149,7 @@ function openEditor(c) {
 }
 
 function openImport() {
-  let parsed = null, mapping = {};
+  let parsed = null, mapping = { phones: [] };
   const m = modal({
     title: 'Import contacts', wide: true,
     body: `<p class="muted">Choose a CSV with a header row. Phone numbers can be written any way (US numbers get +1 added). Existing numbers are updated, not duplicated.</p>
@@ -148,16 +162,25 @@ function openImport() {
       { label: 'Cancel' },
       { label: 'Import', kind: 'primary', keepOpen: true, onClick: async () => {
         if (!parsed) return toast('Choose a file first', 'error');
-        if (mapping.phone == null) return toast('Pick which column holds the phone number', 'error');
+        if (!mapping.phones?.length) return toast('Tick at least one column that holds phone numbers', 'error');
         if (!$('#consent', m.el).checked) return toast('Please confirm you have permission to contact these people', 'error');
         const tags = $('#itags', m.el).value.split(',').map((x) => x.trim()).filter(Boolean);
         const rows = parsed.slice(1);
         const cell = (r, f) => (mapping[f] != null ? (r[mapping[f]] || '').trim() : '');
-        const list = rows.map((r) => {
+        const opts = { skipDnc: $('#skip-dnc', m.el).checked, mobileFirst: $('#mobile-first', m.el).checked };
+        const perNumber = $('input[name=multi]:checked', m.el).value === 'each';
+        let skippedDnc = 0, noNumber = 0;
+        const list = [];
+        for (const r of rows) {
           let first = cell(r, 'first_name'), last = cell(r, 'last_name');
           if (mapping.name != null && !first && !last) { const parts = cell(r, 'name').split(/\s+/); first = parts.shift() || ''; last = parts.join(' '); }
-          return { first_name: first, last_name: last, phone: cell(r, 'phone'), email: cell(r, 'email'), company: cell(r, 'company'), tags: cell(r, 'tags') };
-        });
+          const { phones, skippedDnc: sk } = extractPhones(r, parsed[0], mapping.phones, opts);
+          skippedDnc += sk;
+          if (!phones.length) { noNumber++; continue; }
+          const base = { first_name: first, last_name: last, email: cell(r, 'email'), company: cell(r, 'company'), tags: cell(r, 'tags') };
+          if (perNumber) phones.forEach((p) => list.push({ ...base, phone: p }));
+          else list.push({ ...base, phone: phones[0], alt_phones: phones.slice(1) });
+        }
         const total = { added: 0, updated: 0, invalid: 0 };
         const btn = m.el.querySelector('.modal-foot .primary');
         btn.disabled = true;
@@ -169,7 +192,7 @@ function openImport() {
           }
         } catch (e) { btn.disabled = false; return toast(e.message, 'error'); }
         m.close();
-        toast(`${total.added} added, ${total.updated} updated${total.invalid ? `, ${total.invalid} skipped (bad phone number)` : ''}`, 'success');
+        toast(`${total.added} added, ${total.updated} updated${total.invalid ? `, ${total.invalid} bad numbers` : ''}${noNumber ? `, ${noNumber} rows without a number` : ''}${skippedDnc ? `, ${skippedDnc} do-not-call numbers left out` : ''}`, 'success');
         await refreshTags(); renderShell(); await load();
       } },
     ],
@@ -184,8 +207,19 @@ function openImport() {
     box.hidden = false;
     box.innerHTML = `<p><strong>${parsed.length - 1} rows found.</strong> Match your columns:</p><div class="field-row">
       ${Object.entries(FIELD_LABELS).map(([f2, label]) => `<label>${label}<select data-f="${f2}"><option value="">(skip)</option>${parsed[0].map((h, i) => `<option value="${i}" ${mapping[f2] === i ? 'selected' : ''}>${esc(h || 'Column ' + (i + 1))}</option>`).join('')}</select></label>`).join('')}</div>
+      <div class="card" style="padding:12px;margin:4px 0 12px;background:var(--panel-2)">
+        <strong>Phone number columns *</strong>
+        <div class="muted small" style="margin-bottom:6px">Tick every column that holds a number (Phone 1, Phone 2, Mobile...). ${mapping.phones.length ? `Found ${mapping.phones.length}.` : 'None were found automatically.'}</div>
+        <div class="row" id="ph-cols">${parsed[0].map((h, i) => `<label class="inline"><input type="checkbox" class="ph-col" value="${i}" ${mapping.phones.includes(i) ? 'checked' : ''}> ${esc(h || 'Column ' + (i + 1))}</label>`).join('')}</div>
+        <div style="margin-top:8px"><label class="inline"><input type="checkbox" id="skip-dnc" checked> Leave out numbers marked do-not-call (needs a DNC column next to each phone)</label></div>
+        <div><label class="inline"><input type="checkbox" id="mobile-first" checked> Put mobile numbers first</label></div>
+        <div style="margin-top:8px" class="muted small">When a person has several numbers:</div>
+        <div><label class="inline"><input type="radio" name="multi" value="one" checked> One contact, keep the other numbers on it (only the first is texted)</label></div>
+        <div><label class="inline"><input type="radio" name="multi" value="each"> A separate contact for every number</label></div>
+      </div>
       <p class="muted small">First row: ${esc(parsed[1].join(' | ').slice(0, 160))}</p>`;
     $$('select[data-f]', box).forEach((s) => (s.onchange = () => { if (s.value === '') delete mapping[s.dataset.f]; else mapping[s.dataset.f] = Number(s.value); }));
+    $$('.ph-col', box).forEach((cb) => (cb.onchange = () => { mapping.phones = $$('.ph-col', box).filter((x) => x.checked).map((x) => Number(x.value)); }));
   };
 }
 

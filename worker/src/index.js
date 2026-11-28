@@ -21,7 +21,7 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     first_name TEXT NOT NULL DEFAULT '', last_name TEXT NOT NULL DEFAULT '',
     phone TEXT NOT NULL UNIQUE, email TEXT NOT NULL DEFAULT '', company TEXT NOT NULL DEFAULT '',
-    tags TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'new', notes TEXT NOT NULL DEFAULT '',
+    alt_phones TEXT NOT NULL DEFAULT '', tags TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'new', notes TEXT NOT NULL DEFAULT '',
     sms_opt_out INTEGER NOT NULL DEFAULT 0, dnc INTEGER NOT NULL DEFAULT 0,
     call_attempts INTEGER NOT NULL DEFAULT 0, last_called_at INTEGER, last_disposition TEXT,
     last_message_at INTEGER, unread INTEGER NOT NULL DEFAULT 0,
@@ -61,6 +61,7 @@ const COLUMNS = [
   ['messages', 'send_at', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'step', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'delay_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
+  ['contacts', 'alt_phones', "TEXT NOT NULL DEFAULT ''"],
 ];
 
 const DEFAULTS = {
@@ -117,7 +118,12 @@ const tagStr = (arr) => {
   return t.length ? ',' + t.join(',') + ',' : '';
 };
 const tagArr = (s) => (s || '').split(',').filter(Boolean);
-const contactOut = (c) => ({ ...c, tags: tagArr(c.tags) });
+/** Other numbers for the same person: normalised, de-duplicated, never the primary one. Stored comma separated. */
+const altList = (raw, primary, existing = '') => {
+  const src = [...String(existing || '').split(','), ...(Array.isArray(raw) ? raw : String(raw || '').split(/[,;|]/))];
+  return [...new Set(src.map(normPhone).filter((p) => p && p !== primary))].slice(0, 6);
+};
+const contactOut = (c) => ({ ...c, tags: tagArr(c.tags), alt_phones: String(c.alt_phones || '').split(',').filter(Boolean) });
 
 /** Is "now" inside the allowed contact window? Always true unless the user turned hours on and chose a time zone. */
 function inWindow(s, now = new Date()) {
@@ -673,14 +679,15 @@ const ROUTES = [
       const pick = (k) => String(c[k] ?? '').trim() || cur?.[k] || '';
       final.set(c.phone, {
         phone: c.phone, first_name: pick('first_name'), last_name: pick('last_name'), email: pick('email'), company: pick('company'),
+        alt_phones: altList(c.alt_phones, c.phone, cur?.alt_phones).join(','),
         tags: tagStr([...tagArr(cur?.tags), ...(Array.isArray(c.tags) ? c.tags : String(c.tags || '').split(/[,;|]/)), ...extra]),
       });
     }
     const now = Date.now();
-    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, tags, created_at, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
-      email = excluded.email, company = excluded.company, tags = excluded.tags, updated_at = excluded.updated_at`,
-      c.phone, c.first_name, c.last_name, c.email, c.company, c.tags, now, now));
+    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
+      email = excluded.email, company = excluded.company, alt_phones = excluded.alt_phones, tags = excluded.tags, updated_at = excluded.updated_at`,
+      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, now, now));
     if (stmts.length) await env.DB.batch(stmts);
     return { added, updated, invalid };
   }],
@@ -689,8 +696,8 @@ const ROUTES = [
     if (!phone) throw new ApiError(400, 'Enter a valid phone number (10 digits, or +country code).');
     if (await first(env, 'SELECT id FROM contacts WHERE phone = ?', phone)) throw new ApiError(400, 'A contact with that number already exists.');
     const now = Date.now();
-    const r = await run(env, 'INSERT INTO contacts(phone, first_name, last_name, email, company, tags, notes, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      phone, body.first_name || '', body.last_name || '', body.email || '', body.company || '', tagStr(body.tags), body.notes || '', now, now);
+    const r = await run(env, 'INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, notes, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      phone, body.first_name || '', body.last_name || '', body.email || '', body.company || '', altList(body.alt_phones, phone).join(','), tagStr(body.tags), body.notes || '', now, now);
     return contactOut(await getContact(env, r.meta.last_row_id));
   }],
   ['POST', /^\/contacts\/bulk$/, async ({ env, body }) => {
@@ -723,11 +730,18 @@ const ROUTES = [
     for (const k of ['first_name', 'last_name', 'email', 'company', 'notes', 'status']) if (k in body) { sets.push(`${k} = ?`); b.push(String(body[k] ?? '')); }
     if ('tags' in body) { sets.push('tags = ?'); b.push(tagStr(body.tags)); }
     for (const k of ['sms_opt_out', 'dnc']) if (k in body) { sets.push(`${k} = ?`); b.push(body[k] ? 1 : 0); }
+    let primary = c.phone;
     if ('phone' in body) {
       const p = normPhone(body.phone);
       if (!p) throw new ApiError(400, 'Invalid phone number');
       if (p !== c.phone && (await first(env, 'SELECT id FROM contacts WHERE phone = ?', p))) throw new ApiError(400, 'Another contact already has that number.');
       sets.push('phone = ?'); b.push(p);
+      primary = p;
+    }
+    if ('alt_phones' in body || primary !== c.phone) {
+      // Switching the main number moves the old one into the "other numbers" list instead of losing it.
+      const extra = 'alt_phones' in body ? body.alt_phones : String(c.alt_phones || '').split(',').concat(primary !== c.phone ? [c.phone] : []);
+      sets.push('alt_phones = ?'); b.push(altList(extra, primary).join(','));
     }
     if (sets.length) await run(env, `UPDATE contacts SET ${sets.join(', ')}, updated_at = ? WHERE id = ?`, ...b, Date.now(), c.id);
     return contactOut(await getContact(env, c.id));
