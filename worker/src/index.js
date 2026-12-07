@@ -79,6 +79,8 @@ const DEFAULTS = {
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
   inbound_screen: true, inbound_ring_seconds: 20, inbound_greeting_id: '',
   inbound_greeting_text: 'Sorry, I cannot take your call right now. Please leave a message after the beep, or send a text.',
+  // Telegram alerts (needs the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID secrets)
+  tg_texts: true, tg_voicemails: true, tg_missed: true, app_url: '',
   // internal, never sent to the browser
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
@@ -87,6 +89,7 @@ const SETTING_TYPES = {
   sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
+  tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -201,6 +204,32 @@ async function sw(env, method, path, params) {
   }
   return data;
 }
+
+/* ---------- Telegram alerts ---------- */
+const telegramReady = (env) => !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
+/** Sends one Telegram message to you. Never throws: a Telegram problem must not break texting or calling. */
+async function sendTelegram(env, text) {
+  if (!telegramReady(env)) return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID as secrets on your Worker first.' };
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: String(text).slice(0, 3500), disable_web_page_preview: true }),
+    });
+    const d = await r.json().catch(() => ({}));
+    return d.ok ? { ok: true } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
+  } catch {
+    return { ok: false, error: 'Could not reach Telegram.' };
+  }
+}
+/** Fire and forget when the platform allows it, otherwise wait (a few hundred ms). */
+function notify(env, ctx, text) {
+  if (!telegramReady(env)) return;
+  const p = sendTelegram(env, text);
+  if (ctx?.waitUntil) ctx.waitUntil(p); else return p;
+}
+const prettyPhone = (p) => { const d = String(p || '').replace(/\D/g, ''); const n = d.length === 11 && d[0] === '1' ? d.slice(1) : d; return n.length === 10 ? `(${n.slice(0, 3)}) ${n.slice(3, 6)}-${n.slice(6)}` : String(p || 'unknown number'); };
+const whoIs = (c, phone) => { const name = [c?.first_name, c?.last_name].filter(Boolean).join(' '); return name ? `${name} (${prettyPhone(phone)})` : prettyPhone(phone); };
+const appLink = (s, hash) => (s.app_url ? `\n${s.app_url.replace(/#.*$/, '')}#/${hash}` : '');
 
 /* ---------- SMS sending ---------- */
 async function sendOne(env, msg, contact, s, origin) {
@@ -331,14 +360,14 @@ export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
   __test: { normPhone, inWindow },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
     if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
     const url = new URL(request.url);
     let res;
     try {
       await ensureSchema(env);
-      if (url.pathname.startsWith('/hook/')) res = await webhook(request, env, url);
+      if (url.pathname.startsWith('/hook/')) res = await webhook(request, env, url, ctx);
       else if (url.pathname.startsWith('/audio/')) res = await serveAudio(env, url);
       else if (url.pathname.startsWith('/vm/')) res = await serveVoicemail(env, request, url);
       else if (url.pathname.startsWith('/api/')) res = await api(request, env, url);
@@ -409,7 +438,7 @@ function takeMessage(origin, s, id) {
 /** "+14155550101" -> "4 1 5 5 5 5 0 1 0 1" so the phone reads it out digit by digit. */
 const spokenNumber = (p) => (String(p || '').replace(/^\+1/, '').replace(/\D/g, '').split('').join(' ') || 'an unknown number');
 
-async function webhook(request, env, url) {
+async function webhook(request, env, url, ctx) {
   if (request.method !== 'POST' && request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
   const s = await getSettings(env);
   if (!(await safeEqual(url.searchParams.get('k') || '', s.webhook_key))) return new Response('Forbidden', { status: 403 });
@@ -428,7 +457,7 @@ async function webhook(request, env, url) {
     let c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', phone);
     if (!c) {
       const r = await run(env, "INSERT INTO contacts(phone, tags, created_at, updated_at) VALUES(?, ',inbound,', ?, ?)", phone, now, now);
-      c = { id: r.meta.last_row_id };
+      c = { id: r.meta.last_row_id, first_name: '', last_name: '' };
     }
     const body = params.Body || (Number(params.NumMedia) ? '[media message]' : '');
     const stmts = [
@@ -446,6 +475,10 @@ async function webhook(request, env, url) {
       stmts.push(prep(env, 'UPDATE contacts SET sms_opt_out = 0 WHERE id = ?', c.id));
     }
     await env.DB.batch(stmts);
+    if (s.tg_texts) {
+      const stop = OPT_OUT.test(body);
+      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${appLink(s, 'inbox?c=' + c.id)}`);
+    }
     return cxml(reply);
   }
 
@@ -556,8 +589,13 @@ async function webhook(request, env, url) {
   if (route === 'inbound-recorded') {
     const secs = Number(params.RecordingDuration) || 0;
     const ok = params.RecordingUrl && secs >= 1;
+    const row = await first(env, 'SELECT i.status, i.from_number, c.first_name, c.last_name FROM inbound_calls i LEFT JOIN contacts c ON c.id = i.contact_id WHERE i.id = ?', inId);
     await run(env, "UPDATE inbound_calls SET status = ?, rec_url = ?, rec_sid = ?, rec_seconds = ? WHERE id = ? AND status != 'answered'",
       ok ? 'voicemail' : 'missed', ok ? params.RecordingUrl : null, ok ? params.RecordingSid || null : null, secs, inId);
+    if (row && row.status !== 'answered') {
+      if (ok && s.tg_voicemails) await notify(env, ctx, `📞 New voicemail from ${whoIs(row, row.from_number)}, ${secs} seconds${appLink(s, 'voicemail')}`);
+      else if (!ok && s.tg_missed) await notify(env, ctx, `📵 Missed call from ${whoIs(row, row.from_number)} (no message)${appLink(s, 'voicemail')}`);
+    }
     return cxml('<Say>Thank you. Goodbye.</Say><Hangup/>');
   }
 
@@ -679,6 +717,7 @@ const ROUTES = [
       configured: !!(env.SIGNALWIRE_SPACE && env.SIGNALWIRE_PROJECT_ID && env.SIGNALWIRE_API_TOKEN),
       sms_ready: !!(s.from_number || s.messaging_service_sid),
       voice_ready: !!(s.from_number && s.agent_phone),
+      telegram_ready: telegramReady(env),
       origin, settings: publicSettings(s),
     };
   }],
@@ -702,6 +741,7 @@ const ROUTES = [
       }
     }
     if ('inbound_ring_seconds' in out) out.inbound_ring_seconds = Math.min(45, Math.max(10, out.inbound_ring_seconds || 20));
+    if (out.app_url && !/^https?:\/\/[^\s]+$/.test(out.app_url)) out.app_url = '';
     if (out.inbound_greeting_id && !(await first(env, 'SELECT id FROM recordings WHERE id = ?', out.inbound_greeting_id))) throw new ApiError(400, 'That recording no longer exists.');
     if ('timezone' in out && out.timezone) {
       try { new Intl.DateTimeFormat('en-US', { timeZone: out.timezone }); } catch { throw new ApiError(400, 'Unknown time zone'); }
@@ -959,6 +999,15 @@ const ROUTES = [
     const s = await getSettings(env);
     if (s.default_recording_id === args[0]) await saveSettings(env, { default_recording_id: '' });
     if (s.inbound_greeting_id === args[0]) await saveSettings(env, { inbound_greeting_id: '' });
+    return { ok: true };
+  }],
+
+  // Sends a test alert, and remembers the app's address so alerts can link straight to it.
+  ['POST', /^\/telegram\/test$/, async ({ env, body }) => {
+    if (/^https?:\/\/[^\s]+$/.test(String(body.app_url || ''))) await saveSettings(env, { app_url: String(body.app_url).replace(/#.*$/, '') });
+    const s = await getSettings(env);
+    const r = await sendTelegram(env, `✅ Outreach Hub alerts are working. You will get a message here when someone texts you or leaves a voicemail.${appLink(s, 'inbox')}`);
+    if (!r.ok) throw new ApiError(400, r.error);
     return { ok: true };
   }],
 

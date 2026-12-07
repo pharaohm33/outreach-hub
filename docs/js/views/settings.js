@@ -59,6 +59,23 @@ function render() {
           <label style="margin-top:10px">Call script <small>Shown while you talk. Supports {{first_name}}, {{last_name}}, {{company}}.</small>
             <textarea id="call_script" rows="5" placeholder="Hi {{first_name}}, this is Sam from ...">${esc(s.call_script)}</textarea></label>
         </div>
+
+        <div class="card">
+          <h2>Telegram alerts</h2>
+          <p class="muted small">Get a Telegram message on your phone when someone texts you or leaves a voicemail.</p>
+          ${st.telegram_ready ? '<div class="alert good" style="margin-bottom:10px">Telegram is connected to your Worker.</div>' : `<div class="alert" style="margin-bottom:10px">Not connected yet. <details><summary class="small">How to connect it (5 minutes)</summary>
+            <ol class="small" style="margin:8px 0 0;padding-left:18px">
+              <li>In Telegram, message <strong>@BotFather</strong>, send <code>/newbot</code>, and follow the steps. Copy the token it gives you. (You can reuse a bot you already have.)</li>
+              <li>Open a chat with your new bot and send it any message, like "hi".</li>
+              <li>Get your chat number: message <strong>@userinfobot</strong> in Telegram and it replies with your <em>Id</em>.</li>
+              <li>In Cloudflare, open your Worker, <strong>Settings, Variables and Secrets</strong>, and add two secrets: <code>TELEGRAM_BOT_TOKEN</code> (the token) and <code>TELEGRAM_CHAT_ID</code> (your Id). Deploy, then come back and press <strong>Send test alert</strong>.</li>
+            </ol></details></div>`}
+          <label class="inline" style="display:flex"><input type="checkbox" id="tg_texts" ${s.tg_texts ? 'checked' : ''}> Alert me when someone texts me</label>
+          <label class="inline" style="display:flex;margin-top:6px"><input type="checkbox" id="tg_voicemails" ${s.tg_voicemails ? 'checked' : ''}> Alert me about new voicemails</label>
+          <label class="inline" style="display:flex;margin-top:6px"><input type="checkbox" id="tg_missed" ${s.tg_missed ? 'checked' : ''}> Alert me about missed calls with no message</label>
+          <div class="row" style="margin-top:12px"><button class="btn" data-act="tgtest">Send test alert</button></div>
+          <p class="muted small" style="margin:10px 0 0">Alerts include the sender's name or number and the text. They are sent only to your own Telegram chat.</p>
+        </div>
       </div>
     </div>
     <div class="row" style="margin:16px 0"><button class="btn primary lg" data-act="save">Save settings</button></div>
@@ -91,7 +108,12 @@ export default {
     root = r; ctx = c;
     await ctx.refreshStatus();
     render();
-    root.onchange = (e) => { if (e.target.id === 'enforce_hours') $('#hours-fields', root).style.opacity = e.target.checked ? '' : '.5'; };
+    root.onchange = async (e) => {
+      if (e.target.id === 'enforce_hours') $('#hours-fields', root).style.opacity = e.target.checked ? '' : '.5';
+      else if (/^tg_/.test(e.target.id)) { // alert switches save as soon as you flip them
+        try { ctx.status.settings = await put('/settings', { [e.target.id]: e.target.checked }); toast('Saved', 'success'); } catch (err) { toast(err.message, 'error'); e.target.checked = !e.target.checked; }
+      }
+    };
     root.onclick = async (e) => {
       const b = e.target.closest('[data-act]');
       if (!b) return;
@@ -108,10 +130,15 @@ export default {
           render();
         } else if (act === 'save') {
           const body = {};
-          for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script']) body[id] = val(id);
+          for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script', 'tg_texts', 'tg_voicemails', 'tg_missed']) body[id] = val(id);
           ctx.status.settings = await put('/settings', body);
           toast('Settings saved', 'success');
           await ctx.refreshStatus();
+        } else if (act === 'tgtest') {
+          b.disabled = true;
+          await post('/telegram/test', { app_url: location.origin + location.pathname });
+          toast('Test alert sent. Check Telegram.', 'success');
+          b.disabled = false;
         } else if (act === 'signout') ctx.signOut();
       } catch (err) { toast(err.message, 'error'); if (b) b.disabled = false; }
     };

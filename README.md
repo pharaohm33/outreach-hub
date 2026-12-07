@@ -92,6 +92,18 @@ Set your own greeting on the **Recordings** page: record or upload it, then pres
 
 After updating this app, deploy the new `worker/src/index.js` to your Worker (it creates the new table by itself). You do not need to reconnect your number.
 
+## Telegram alerts (optional)
+
+Get a Telegram message when someone texts you, leaves a voicemail, or calls and hangs up without a message.
+
+1. In Telegram, message **@BotFather**, send `/newbot`, and copy the token (an existing bot works too).
+2. Open a chat with your bot and send it "hi".
+3. Message **@userinfobot** to get your chat **Id**.
+4. In Cloudflare, on your Worker, add two secrets: `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID`. Deploy.
+5. In the app, **Settings > Telegram alerts > Send test alert**. Pressing it also lets alerts link straight back into the app.
+
+The three switches in that card choose which alerts you get. A Telegram problem never stops texting or calling.
+
 ## Using the dialer
 1. **Recordings**: record or upload your message (20 to 30 seconds works best).
 2. **Dialer**: tick the consent box, **Start session**, answer your phone and stay on the line.

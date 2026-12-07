@@ -36,6 +36,8 @@ export async function createBackend() {
 
   const env = { DB, APP_PASSWORD: PASSWORD, SIGNALWIRE_SPACE: 'test', SIGNALWIRE_PROJECT_ID: 'PJtest', SIGNALWIRE_API_TOKEN: 'tok', ALLOWED_ORIGIN: '*' };
   const swLog = [];
+  const tgLog = [];
+  const tgFail = { on: false };
   // Mutable fake of SignalWire's 10DLC registry so tests can move through the approval stages.
   const registry = { brands: [], campaigns: [], assignments: [], numberSms: true, fail: 0 };
   const realFetch = window.fetch.bind(window);
@@ -77,6 +79,12 @@ export async function createBackend() {
     const req = input instanceof Request ? input : new Request(input, init);
     const url = new URL(req.url);
     if (url.origin === WORKER_ORIGIN) return worker.fetch(req, env);
+    if (url.hostname === 'api.telegram.org') {
+      const b = JSON.parse(await req.text());
+      tgLog.push({ path: url.pathname, ...b });
+      if (tgFail.on) return new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }), { status: 400 });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }
     if (url.hostname === 'test.signalwire.com') return fakeSignalWire(req.url, { method: req.method, body: await req.text() });
     return realFetch(input, init);
   };
@@ -92,5 +100,5 @@ export async function createBackend() {
   }
   const lastSid = (path) => swLog.filter((l) => l.path === path && l.sid).pop()?.sid;
 
-  return { env, worker, webhook, swLog, sdb, lastSid, registry };
+  return { env, worker, webhook, swLog, tgLog, tgFail, sdb, lastSid, registry };
 }

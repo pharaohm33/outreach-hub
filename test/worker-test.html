@@ -465,6 +465,56 @@ try {
   hook = await be.webhook('/hook/inbound-call', { From: '+14155550101' }, { key: 'wrong' });
   t('inbound webhook needs the secret key', hook.status === 403);
 
+  // Telegram alerts
+  await call('PUT', '/settings', { enforce_hours: false });
+  r = await call('GET', '/status');
+  t('telegram not ready without secrets', r.data.telegram_ready === false, r.data);
+  hook = await be.webhook('/hook/sms', { From: '+14155550101', Body: 'hello before telegram', MessageSid: 'SMtg0' });
+  t('no secrets: texting still works, nothing sent', hook.status === 200 && be.tgLog.length === 0, be.tgLog);
+  r = await call('POST', '/telegram/test', {});
+  t('test alert explains the missing secrets', r.status === 400 && /TELEGRAM_BOT_TOKEN/.test(r.data.error), r);
+  be.env.TELEGRAM_BOT_TOKEN = 'SECRET-TOKEN-123';
+  be.env.TELEGRAM_CHAT_ID = '555';
+  r = await call('GET', '/status');
+  t('telegram ready once both secrets exist', r.data.telegram_ready === true && r.data.settings.tg_texts === true && r.data.settings.TELEGRAM_BOT_TOKEN === undefined, r.data);
+  r = await call('POST', '/telegram/test', { app_url: 'https://me.github.io/outreach-hub/' });
+  t('test alert sent to your chat and links to the app', r.status === 200 && be.tgLog.at(-1).chat_id === '555' && /working/.test(be.tgLog.at(-1).text) && be.tgLog.at(-1).text.includes('https://me.github.io/outreach-hub/#/inbox') && be.tgLog.at(-1).path === '/botSECRET-TOKEN-123/sendMessage', be.tgLog.at(-1));
+  let n0 = be.tgLog.length;
+  hook = await be.webhook('/hook/sms', { From: '+14155550101', Body: 'Yes, interested. What are the terms?', MessageSid: 'SMtg1' });
+  t('incoming text alerts you with sender and message', hook.status === 200 && be.tgLog.length === n0 + 1 && /^💬 .*\(415\) 555-0101\)?\nYes, interested/.test(be.tgLog.at(-1).text) && /#\/inbox\?c=\d+$/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  n0 = be.tgLog.length;
+  hook = await be.webhook('/hook/sms', { From: '+14155559988', Body: 'STOP', MessageSid: 'SMtg2' });
+  t('a STOP reply is flagged', be.tgLog.length === n0 + 1 && /^🚫 \(415\) 555-9988 replied STOP/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  await call('PUT', '/settings', { tg_texts: false });
+  n0 = be.tgLog.length;
+  hook = await be.webhook('/hook/sms', { From: '+14155550101', Body: 'muted', MessageSid: 'SMtg3' });
+  t('text alerts can be switched off', hook.status === 200 && be.tgLog.length === n0, be.tgLog.at(-1));
+  await call('PUT', '/settings', { tg_texts: true });
+
+  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101', CallSid: 'CAtg1' });
+  const tgIn1 = idOf(hook.text);
+  n0 = be.tgLog.length;
+  await be.webhook(`/hook/inbound-recorded?id=${tgIn1}`, { RecordingUrl: 'https://test.signalwire.com/api/laml/2010-04-01/Accounts/PJtest/Recordings/RE9', RecordingSid: 'RE9', RecordingDuration: '17' });
+  t('new voicemail alerts you with length', be.tgLog.length === n0 + 1 && /^📞 New voicemail from .*17 seconds\nhttps:\/\/me\.github\.io\/outreach-hub\/#\/voicemail$/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  hook = await be.webhook('/hook/inbound-call', { From: '+19995550999', CallSid: 'CAtg2' });
+  const tgIn2 = idOf(hook.text);
+  n0 = be.tgLog.length;
+  await be.webhook(`/hook/inbound-recorded?id=${tgIn2}`, { RecordingDuration: '0' });
+  t('missed call with no message alerts you', be.tgLog.length === n0 + 1 && /^📵 Missed call from \(999\) 555-0999 \(no message\)/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101', CallSid: 'CAtg3' });
+  const tgIn3 = idOf(hook.text);
+  await be.webhook(`/hook/inbound-accept?id=${tgIn3}`, { Digits: '1' });
+  n0 = be.tgLog.length;
+  await be.webhook(`/hook/inbound-recorded?id=${tgIn3}`, { RecordingDuration: '0' });
+  t('a call you answered never alerts', be.tgLog.length === n0, be.tgLog.at(-1));
+
+  be.tgFail.on = true;
+  hook = await be.webhook('/hook/sms', { From: '+14155550101', Body: 'telegram is down', MessageSid: 'SMtg4' });
+  t('Telegram failure never breaks texting', hook.status === 200, hook);
+  r = await call('POST', '/telegram/test', {});
+  t('test alert shows Telegram\'s reason and never the token', r.status === 400 && /chat not found/.test(r.data.error) && !JSON.stringify(r).includes('SECRET-TOKEN'), r);
+  be.tgFail.on = false;
+
   r = await call('GET', '/stats');
   t('stats', r.data.contacts >= 7 && r.data.voicemails >= 1 && r.data.sms_sent >= 1, r.data);
   r = await call('GET', '/calls');
