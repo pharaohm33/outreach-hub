@@ -9,17 +9,19 @@ async function load() {
   const s = await get('/settings');
   ctx.status.settings = s;
   st.defaultId = s.default_recording_id;
+  st.greetingId = s.inbound_greeting_id;
   renderList();
 }
 
 function renderList() {
   $('#list', root).innerHTML = st.recs.length ? st.recs.map((r) => `
     <div class="card" style="margin-bottom:12px">
-      <div class="row"><strong>${esc(r.name)}</strong>${r.id === st.defaultId ? '<span class="badge green">Default</span>' : ''}<span class="muted small">${fmtDuration(r.seconds)} &middot; ${fmtDateTime(r.created_at)}</span><span class="spacer"></span>
-        ${r.id === st.defaultId ? '' : `<button class="btn sm" data-act="default" data-id="${r.id}">Make default</button>`}
+      <div class="row"><strong>${esc(r.name)}</strong>${r.id === st.defaultId ? '<span class="badge green">Default drop</span>' : ''}${r.id === st.greetingId ? '<span class="badge green">Incoming call greeting</span>' : ''}<span class="muted small">${fmtDuration(r.seconds)} &middot; ${fmtDateTime(r.created_at)}</span><span class="spacer"></span>
+        ${r.id === st.defaultId ? '' : `<button class="btn sm" data-act="default" data-id="${r.id}">Use for voicemail drops</button>`}
+        ${r.id === st.greetingId ? `<button class="btn sm" data-act="nogreeting">Stop using as greeting</button>` : `<button class="btn sm" data-act="greeting" data-id="${r.id}">Use as my greeting</button>`}
         <button class="btn sm danger" data-act="delete" data-id="${r.id}">Delete</button></div>
       <audio controls preload="none" src="${esc(workerUrl())}/audio/${r.id}.wav" style="width:100%;margin-top:10px"></audio>
-    </div>`).join('') : '<div class="card empty">No voicemails yet. Record or upload one.</div>';
+    </div>`).join('') : '<div class="card empty">No recordings yet. Record or upload one.</div>';
 }
 
 function showDraft(draft) {
@@ -86,23 +88,24 @@ export default {
     root = r; ctx = c;
     st = { recs: [], defaultId: '', draft: null };
     root.innerHTML = `
-      <div class="page-head"><div><h1>Voicemails</h1><div class="sub">Pre-recorded messages the dialer plays when it reaches an answering machine</div></div></div>
+      <div class="page-head"><div><h1>Recordings</h1><div class="sub">Your voicemail drops for the dialer, and the greeting callers hear when you miss a call</div></div></div>
       <div class="grid" style="grid-template-columns:minmax(300px,440px) 1fr;align-items:start">
         <div>
           <div class="card">
-            <h2>Add a voicemail</h2>
+            <h2>Add a recording</h2>
             <div class="row" id="rec-ui"></div>
             <div id="draft" hidden style="margin-top:14px">
               <audio id="draft-audio" controls style="width:100%"></audio>
               <div class="muted small" id="draft-info" style="margin:4px 0 10px"></div>
               <label>Name<input id="vname" placeholder="October intro"></label>
-              <div class="row"><button class="btn primary" data-act="save">Save voicemail</button><button class="btn" data-act="discard">Discard</button></div>
+              <div class="row"><button class="btn primary" data-act="save">Save recording</button><button class="btn" data-act="discard">Discard</button></div>
             </div>
           </div>
           <div class="card" style="margin-top:12px">
             <h2>Tips for a good drop</h2>
             <ul class="muted" style="margin:0;padding-left:18px">
-              <li>Keep it 20 to 30 seconds. Say who you are, why you called, and one clear next step.</li>
+              <li>For a greeting people hear when you miss their call, 5 to 15 seconds is plenty: who you are, and to leave a message or text you.</li>
+              <li>For a voicemail drop, keep it 20 to 30 seconds. Say who you are, why you called, and one clear next step.</li>
               <li>Say your callback number slowly, twice.</li>
               <li>It plays the same for everyone, so skip the name. Text them afterwards to personalise.</li>
               <li>Recordings are converted to phone quality (8 kHz mono) and evened out in volume.</li>
@@ -121,6 +124,8 @@ export default {
         else if (a === 'stop') rec?.mr.stop();
         else if (a === 'save') await save();
         else if (a === 'discard') showDraft(null);
+        else if (a === 'greeting') { await put('/settings', { inbound_greeting_id: b.dataset.id }); toast('Callers will now hear this when you miss a call', 'success'); await load(); }
+        else if (a === 'nogreeting') { await put('/settings', { inbound_greeting_id: '' }); await load(); }
         else if (a === 'default') { await put('/settings', { default_recording_id: b.dataset.id }); await load(); }
         else if (a === 'delete') {
           if (await confirmDialog('Delete voicemail?', 'The dialer will no longer be able to play it.', 'Delete', true)) { await del(`/recordings/${b.dataset.id}`); await load(); }

@@ -196,3 +196,75 @@ pre { padding: 10px 12px; overflow-x: auto; }
   .split:not(.has-thread) .thread { display: none; }
   .msgs { min-height: 50vh; max-height: 60vh; }
 }
+
+/* ===== Phone app layout (also used by the installed home-screen app) ===== */
+#tabbar, #more-sheet { display: none; }
+@media (max-width: 900px) {
+  html { -webkit-text-size-adjust: 100%; }
+  #app { grid-template-rows: auto 1fr; }
+  .conv .pill { align-self: center; }
+  body { -webkit-tap-highlight-color: transparent; overscroll-behavior-y: none; }
+  .sidebar { position: sticky; top: 0; z-index: 20; padding: calc(env(safe-area-inset-top) + 8px) 16px 8px; overflow: visible; }
+  .sidebar .brand { padding: 0; }
+  #nav { display: none; }
+  main { padding: 14px 14px calc(84px + env(safe-area-inset-bottom)); }
+  h1 { font-size: 20px; }
+  .page-head { margin-bottom: 12px; }
+
+  /* bottom tab bar */
+  #tabbar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 30; display: grid; grid-template-columns: repeat(5, 1fr); background: var(--panel); border-top: 1px solid var(--line); padding-bottom: env(safe-area-inset-bottom); }
+  #tabbar a, #tabbar button { position: relative; display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 8px 2px 7px; font: inherit; font-size: 11px; font-weight: 600; color: var(--muted); text-decoration: none; background: none; border: 0; cursor: pointer; }
+  #tabbar svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round; }
+  #tabbar .active { color: var(--brand); }
+  #tabbar .pill { position: absolute; top: 3px; left: calc(50% + 6px); }
+  body:has(.split.has-thread) #tabbar { display: none; }
+
+  /* "More" sheet */
+  .sheet-back { position: fixed; inset: 0; z-index: 45; background: rgba(10, 14, 22, .5); align-items: flex-end; }
+  #more-sheet:not([hidden]) { display: flex; }
+  .sheet { width: 100%; background: var(--panel); border-radius: 18px 18px 0 0; padding: 8px 12px calc(12px + env(safe-area-inset-bottom)); display: flex; flex-direction: column; }
+  .sheet a, .sheet button { font: inherit; font-size: 17px; font-weight: 600; text-align: left; padding: 15px 10px; background: none; border: 0; border-bottom: 1px solid var(--line); color: var(--text); text-decoration: none; cursor: pointer; }
+  .sheet a.active { color: var(--brand); }
+  .sheet button { border-bottom: 0; text-align: center; }
+
+  /* comfortable touch targets, and 16px text so iPhone does not zoom into fields */
+  input, select, textarea { font-size: 16px; padding: 10px 12px; }
+  .btn { min-height: 42px; justify-content: center; }
+  .btn.sm { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+  .icon-btn { font-size: 26px; padding: 4px 10px; }
+  .toolbar select, .toolbar input[type=search] { flex: 1 1 100%; width: 100%; }
+  .field-row { grid-template-columns: 1fr; }
+  .grid[style*="grid-template-columns"] { grid-template-columns: 1fr !important; }
+
+  /* inbox: the list, then a full-screen conversation */
+  .split { height: auto; min-height: 0; }
+  .conv { padding: 14px; }
+  .split.has-thread .thread { position: fixed; left: 0; right: 0; top: var(--vvt, 0px); height: var(--vvh, 100dvh); z-index: 40; background: var(--bg); }
+  .thread-head { padding: calc(env(safe-area-inset-top) + 10px) 12px 10px; background: var(--panel); }
+  .msgs { flex: 1; min-height: 0; max-height: none; padding: 12px; }
+  .msg { max-width: 85%; }
+  .composer { padding: 10px 10px calc(10px + env(safe-area-inset-bottom)); background: var(--panel); }
+  .composer textarea { resize: none; }
+
+  /* contacts: each row becomes a card */
+  .table-wrap table, .table-wrap tbody { display: block; }
+  .table-wrap thead { display: none; }
+  .table-wrap tr.click { display: grid; grid-template-columns: 28px 1fr auto; grid-template-areas: "sel name act" ". phone phone" ". status status"; gap: 6px 8px; padding: 12px 14px; border-bottom: 1px solid var(--line); }
+  .table-wrap tr.click td { padding: 0; border: 0; min-width: 0; }
+  .table-wrap tr.click td:nth-child(1) { grid-area: sel; }
+  .table-wrap tr.click td:nth-child(2) { grid-area: name; }
+  .table-wrap tr.click td:nth-child(3) { grid-area: phone; }
+  .table-wrap tr.click td:nth-child(4), .table-wrap tr.click td:nth-child(5) { display: none; }
+  .table-wrap tr.click td:nth-child(6) { grid-area: status; }
+  .table-wrap tr.click td:nth-child(7) { grid-area: act; }
+  .table-wrap tr:last-child { border-bottom: 0; }
+
+  /* pop-ups slide up from the bottom like a phone sheet */
+  .modal-back { align-items: end; padding: 0; }
+  .modal, .modal.wide { width: 100%; border-radius: 18px 18px 0 0; max-height: 92dvh; }
+  .modal-foot { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+  #toasts { left: 12px; right: 12px; bottom: calc(76px + env(safe-area-inset-bottom)); }
+  .toast { max-width: none; }
+  .incoming-bar { left: 12px; right: 12px; transform: none; top: calc(env(safe-area-inset-top) + 8px); }
+  .login-wrap { align-items: start; padding-top: calc(env(safe-area-inset-top) + 40px); }
+}

@@ -43,6 +43,10 @@ const SCHEMA = [
     answered_by TEXT, vm_dropped INTEGER NOT NULL DEFAULT 0, recording_id TEXT,
     duration INTEGER NOT NULL DEFAULT 0, disposition TEXT, notes TEXT NOT NULL DEFAULT '',
     started_at INTEGER NOT NULL, answered_at INTEGER, connected_at INTEGER, ended_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS inbound_calls (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL, contact_id INTEGER, from_number TEXT NOT NULL DEFAULT '',
+    call_sid TEXT, status TEXT NOT NULL DEFAULT 'ringing', rec_url TEXT, rec_sid TEXT, rec_seconds INTEGER NOT NULL DEFAULT 0,
+    heard INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS recordings (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
     data TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -54,6 +58,8 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages(status, send_at)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_sid ON messages(provider_sid)`,
   `CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_created ON inbound_calls(created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_token ON inbound_calls(token)`,
 ];
 
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
@@ -70,6 +76,9 @@ const DEFAULTS = {
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply STOP to opt out.', append_footer: true,
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
+  // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
+  inbound_screen: true, inbound_ring_seconds: 20, inbound_greeting_id: '',
+  inbound_greeting_text: 'Sorry, I cannot take your call right now. Please leave a message after the beep, or send a text.',
   // internal, never sent to the browser
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
@@ -77,6 +86,7 @@ const SETTING_TYPES = {
   from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int',
   sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
+  inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -330,6 +340,7 @@ export default {
       await ensureSchema(env);
       if (url.pathname.startsWith('/hook/')) res = await webhook(request, env, url);
       else if (url.pathname.startsWith('/audio/')) res = await serveAudio(env, url);
+      else if (url.pathname.startsWith('/vm/')) res = await serveVoicemail(env, request, url);
       else if (url.pathname.startsWith('/api/')) res = await api(request, env, url);
       else res = json({ ok: true, service: 'outreach-hub' });
     } catch (e) {
@@ -361,9 +372,42 @@ async function serveAudio(env, url) {
   return new Response(bytes, { headers: { 'content-type': r.mime, 'cache-control': 'public, max-age=3600' } });
 }
 
+/** Plays a caller's message. The recording stays at SignalWire; we fetch it with your API token and hand it to the player (with Range support so iPhone Safari will play it). */
+async function serveVoicemail(env, request, url) {
+  const token = url.pathname.slice('/vm/'.length).replace(/\.\w+$/, '');
+  const row = token ? await first(env, 'SELECT rec_url FROM inbound_calls WHERE token = ? AND rec_url IS NOT NULL', token) : null;
+  let src;
+  try { src = new URL(row?.rec_url); } catch { src = null; }
+  if (!src || src.protocol !== 'https:' || src.hostname !== swHost(env)) return new Response('Not found', { status: 404 });
+  needSW(env);
+  const r = await fetch(`${src.origin}${src.pathname.replace(/\.\w+$/, '')}.mp3`, { headers: { Authorization: 'Basic ' + btoa(`${env.SIGNALWIRE_PROJECT_ID}:${env.SIGNALWIRE_API_TOKEN}`) } });
+  if (!r.ok) return new Response('Recording not available', { status: 502 });
+  const bytes = new Uint8Array(await r.arrayBuffer());
+  const headers = { 'content-type': 'audio/mpeg', 'accept-ranges': 'bytes', 'cache-control': 'private, max-age=3600' };
+  const m = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('Range') || '');
+  if (m && (m[1] || m[2])) {
+    const total = bytes.length;
+    let start = m[1] === '' ? Math.max(0, total - Number(m[2])) : Number(m[1]);
+    let end = m[1] === '' || m[2] === '' ? total - 1 : Math.min(Number(m[2]), total - 1);
+    if (start >= total || start > end) return new Response(null, { status: 416, headers: { 'content-range': `bytes */${total}` } });
+    return new Response(bytes.slice(start, end + 1), { status: 206, headers: { ...headers, 'content-range': `bytes ${start}-${end}/${total}` } });
+  }
+  return new Response(bytes, { headers });
+}
+
 /* ---------- SignalWire webhooks (secret key in the URL) ---------- */
 const conference = (name, host) =>
   `<Dial><Conference beep="false" startConferenceOnEnter="${host}" endConferenceOnExit="${host}" waitUrl="">${esc(name)}</Conference></Dial>`;
+
+/** What a caller hears when you did not pick up: your greeting (or a spoken default), a beep, then the message is recorded. */
+function takeMessage(origin, s, id) {
+  const greeting = s.inbound_greeting_id
+    ? `<Play>${esc(`${origin}/audio/${s.inbound_greeting_id}.wav`)}</Play>`
+    : `<Say>${esc(s.inbound_greeting_text)}</Say>`;
+  return `${greeting}<Record maxLength="90" timeout="6" finishOnKey="#" playBeep="true" action="${esc(hookUrl(origin, s, 'inbound-recorded', { id }))}" method="POST"/><Say>We did not get a message. Goodbye.</Say><Hangup/>`;
+}
+/** "+14155550101" -> "4 1 5 5 5 5 0 1 0 1" so the phone reads it out digit by digit. */
+const spokenNumber = (p) => (String(p || '').replace(/^\+1/, '').replace(/\D/g, '').split('').join(' ') || 'an unknown number');
 
 async function webhook(request, env, url) {
   if (request.method !== 'POST' && request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
@@ -375,6 +419,7 @@ async function webhook(request, env, url) {
   const origin = url.origin;
   const route = url.pathname.slice('/hook/'.length);
   const callId = Number(url.searchParams.get('call')) || 0;
+  const inId = Number(url.searchParams.get('id')) || 0;
   const now = Date.now();
 
   if (route === 'sms') {
@@ -470,10 +515,50 @@ async function webhook(request, env, url) {
     return new Response(null, { status: 204 });
   }
 
-  // Someone calls your number back: ring your phone.
+  // Someone calls your number: ring your cell. If you do not take it, they leave a message here, never on your personal voicemail.
   if (route === 'inbound-call') {
-    const fallback = '<Say>Sorry, nobody is available right now. Please send us a text message.</Say>';
-    return cxml(s.agent_phone ? `<Dial timeout="20">${esc(s.agent_phone)}</Dial>${fallback}` : fallback);
+    const from = normPhone(params.From) || String(params.From || '').trim() || 'unknown';
+    const c = await first(env, "SELECT id FROM contacts WHERE phone = ?1 OR instr(',' || alt_phones || ',', ',' || ?1 || ',') > 0", from);
+    const ins = await run(env, "INSERT INTO inbound_calls(token, contact_id, from_number, call_sid, status, created_at) VALUES(?, ?, ?, ?, 'ringing', ?)",
+      randomId(24), c?.id ?? null, from, params.CallSid || null, now);
+    const id = ins.meta.last_row_id;
+    if (!s.agent_phone) return cxml(takeMessage(origin, s, id));
+    const ring = Math.min(45, Math.max(10, Number(s.inbound_ring_seconds) || 20));
+    // Your phone's own voicemail also "answers". So your phone must press 1 to take the call; otherwise the call falls through to the message here.
+    const target = s.inbound_screen
+      ? `<Number url="${esc(hookUrl(origin, s, 'inbound-screen', { id }))}" method="POST">${esc(s.agent_phone)}</Number>`
+      : `<Number>${esc(s.agent_phone)}</Number>`;
+    const callerId = s.from_number ? ` callerId="${esc(s.from_number)}"` : '';
+    return cxml(`<Dial timeout="${ring}"${callerId} answerOnBridge="true" action="${esc(hookUrl(origin, s, 'inbound-done', { id }))}" method="POST">${target}</Dial>`);
+  }
+
+  // Runs on YOUR phone's leg when it answers: say who is calling and wait for a key press.
+  if (route === 'inbound-screen') {
+    const row = await first(env, 'SELECT i.from_number, c.first_name, c.last_name FROM inbound_calls i LEFT JOIN contacts c ON c.id = i.contact_id WHERE i.id = ?', inId);
+    const name = [row?.first_name, row?.last_name].filter(Boolean).join(' ');
+    const who = name || spokenNumber(row?.from_number);
+    return cxml(`<Gather numDigits="1" timeout="6" action="${esc(hookUrl(origin, s, 'inbound-accept', { id: inId }))}" method="POST"><Say>Call from ${esc(who)}. Press 1 to take it. Hang up to send it to voicemail.</Say></Gather><Hangup/>`);
+  }
+  if (route === 'inbound-accept') {
+    if (params.Digits !== '1') return cxml('<Hangup/>');
+    await run(env, "UPDATE inbound_calls SET status = 'answered' WHERE id = ? AND status = 'ringing'", inId);
+    return cxml(''); // empty answer connects the two calls
+  }
+  // The ring attempt is over (answered and finished, or not picked up): take a message if nobody talked to them.
+  if (route === 'inbound-done') {
+    const row = await first(env, 'SELECT status FROM inbound_calls WHERE id = ?', inId);
+    if (!row) return cxml('<Hangup/>');
+    const unscreenedAnswer = !s.inbound_screen && params.DialCallStatus === 'completed' && Number(params.DialCallDuration) > 0;
+    if (unscreenedAnswer) await run(env, "UPDATE inbound_calls SET status = 'answered' WHERE id = ? AND status = 'ringing'", inId);
+    if (row.status === 'answered' || unscreenedAnswer) return cxml('<Hangup/>');
+    return cxml(takeMessage(origin, s, inId));
+  }
+  if (route === 'inbound-recorded') {
+    const secs = Number(params.RecordingDuration) || 0;
+    const ok = params.RecordingUrl && secs >= 1;
+    await run(env, "UPDATE inbound_calls SET status = ?, rec_url = ?, rec_sid = ?, rec_seconds = ? WHERE id = ? AND status != 'answered'",
+      ok ? 'voicemail' : 'missed', ok ? params.RecordingUrl : null, ok ? params.RecordingSid || null : null, secs, inId);
+    return cxml('<Say>Thank you. Goodbye.</Say><Hangup/>');
   }
 
   return new Response('Unknown webhook', { status: 404 });
@@ -616,6 +701,8 @@ const ROUTES = [
         out[k] = p;
       }
     }
+    if ('inbound_ring_seconds' in out) out.inbound_ring_seconds = Math.min(45, Math.max(10, out.inbound_ring_seconds || 20));
+    if (out.inbound_greeting_id && !(await first(env, 'SELECT id FROM recordings WHERE id = ?', out.inbound_greeting_id))) throw new ApiError(400, 'That recording no longer exists.');
     if ('timezone' in out && out.timezone) {
       try { new Intl.DateTimeFormat('en-US', { timeZone: out.timezone }); } catch { throw new ApiError(400, 'Unknown time zone'); }
     }
@@ -871,6 +958,51 @@ const ROUTES = [
     await run(env, 'DELETE FROM recordings WHERE id = ?', args[0]);
     const s = await getSettings(env);
     if (s.default_recording_id === args[0]) await saveSettings(env, { default_recording_id: '' });
+    if (s.inbound_greeting_id === args[0]) await saveSettings(env, { inbound_greeting_id: '' });
+    return { ok: true };
+  }],
+
+  /* incoming calls and the messages people leave */
+  ['GET', /^\/voicemails$/, async ({ env, query }) => {
+    const limit = Math.min(Number(query.limit) || 50, 200), offset = Number(query.offset) || 0;
+    const now = Date.now();
+    const rows = await all(env, `SELECT i.id, i.token, i.from_number, i.status, i.rec_url IS NOT NULL AS has_audio, i.rec_seconds, i.heard, i.created_at, i.contact_id,
+      c.first_name, c.last_name, c.company FROM inbound_calls i LEFT JOIN contacts c ON c.id = i.contact_id ORDER BY i.id DESC LIMIT ? OFFSET ?`, limit, offset);
+    const total = (await first(env, 'SELECT count(*) AS n FROM inbound_calls')).n;
+    return {
+      total,
+      items: rows.map((r) => ({
+        ...r, has_audio: !!r.has_audio, heard: !!r.heard,
+        status: r.status === 'ringing' && now - r.created_at > 300000 ? 'missed' : r.status, // a caller who hung up while it rang
+        audio_path: r.has_audio ? `/vm/${r.token}.mp3` : null, token: undefined,
+      })),
+    };
+  }],
+  ['POST', /^\/voicemails\/(\d+)\/heard$/, async ({ env, args, body }) => {
+    await run(env, 'UPDATE inbound_calls SET heard = ? WHERE id = ?', body.heard === false ? 0 : 1, Number(args[0]));
+    return { ok: true };
+  }],
+  ['POST', /^\/voicemails\/heard-all$/, async ({ env }) => {
+    await run(env, "UPDATE inbound_calls SET heard = 1 WHERE status = 'voicemail'");
+    return { ok: true };
+  }],
+  ['POST', /^\/voicemails\/(\d+)\/contact$/, async ({ env, args }) => {
+    const v = need(await first(env, 'SELECT * FROM inbound_calls WHERE id = ?', Number(args[0])), 'Message not found');
+    let id = v.contact_id;
+    if (!id) {
+      const phone = normPhone(v.from_number);
+      if (!phone) throw new ApiError(400, 'That caller did not show a phone number.');
+      const now = Date.now();
+      const ex = await first(env, 'SELECT id FROM contacts WHERE phone = ?', phone);
+      id = ex?.id ?? (await run(env, "INSERT INTO contacts(phone, tags, created_at, updated_at) VALUES(?, ',inbound,', ?, ?)", phone, now, now)).meta.last_row_id;
+      await run(env, 'UPDATE inbound_calls SET contact_id = ? WHERE id = ?', id, v.id);
+    }
+    return { contact_id: id };
+  }],
+  ['DELETE', /^\/voicemails\/(\d+)$/, async ({ env, args }) => {
+    const v = await first(env, 'SELECT rec_sid FROM inbound_calls WHERE id = ?', Number(args[0]));
+    await run(env, 'DELETE FROM inbound_calls WHERE id = ?', Number(args[0]));
+    if (v?.rec_sid) { try { await sw(env, 'DELETE', `/Recordings/${v.rec_sid}`); } catch { /* already gone at SignalWire */ } }
     return { ok: true };
   }],
 
@@ -989,6 +1121,7 @@ const ROUTES = [
       (SELECT count(*) FROM calls WHERE started_at >= ?1) AS calls,
       (SELECT count(*) FROM calls WHERE started_at >= ?1 AND answered_by = 'human') AS answered,
       (SELECT count(*) FROM calls WHERE started_at >= ?1 AND vm_dropped = 1) AS voicemails,
-      (SELECT count(*) FROM contacts WHERE status = 'interested') AS interested`, since);
+      (SELECT count(*) FROM contacts WHERE status = 'interested') AS interested,
+      (SELECT count(*) FROM inbound_calls WHERE status = 'voicemail' AND heard = 0) AS new_voicemails`, since);
   }],
 ];

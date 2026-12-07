@@ -64,6 +64,10 @@ export async function createBackend() {
     }
     if (path === '/Calls') return ok({ sid: (entry.sid = 'CA' + n++), status: 'queued' }, 201);
     if (path.startsWith('/Calls/')) return ok({ sid: path.split('/')[2] });
+    if (path.startsWith('/Recordings/')) {
+      if (init?.method === 'DELETE') return new Response(null, { status: 204 });
+      return new Response(new Uint8Array(Array.from({ length: 100 }, (_, i) => i)), { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+    }
     if (path === '/IncomingPhoneNumbers') return ok({ incoming_phone_numbers: [{ sid: 'PN1', phone_number: '+14155550100', friendly_name: 'Main line', capabilities: { sms: registry.numberSms, voice: true } }] });
     if (path.startsWith('/IncomingPhoneNumbers/')) return ok({ sid: 'PN1' });
     return ok({ message: 'not faked: ' + path }, 404);

@@ -388,9 +388,82 @@ try {
   r = await call('POST', '/sms/process');
   t('SMS queue honours hours', r.data.skipped === 'outside_hours', r);
 
-  // inbound call forwards to your phone
-  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101' });
-  t('inbound call rings your phone', hook.text.includes('<Dial timeout="20">+16505550199</Dial>'), hook.text);
+  // inbound calls: ring your phone, screen it, then take a message here instead of your personal voicemail
+  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101', CallSid: 'CAin1' });
+  const idOf = (txt) => /[?&]id=(\d+)/.exec(txt.replace(/&amp;/g, '&'))?.[1];
+  const inId1 = idOf(hook.text);
+  t('inbound call rings your phone with screening', /<Dial timeout="20" callerId="\+14155550100" answerOnBridge="true" action="[^"]*inbound-done[^"]*"/.test(hook.text) && /<Number url="[^"]*inbound-screen[^"]*" method="POST">\+16505550199<\/Number>/.test(hook.text) && inId1, hook.text);
+  hook = await be.webhook(`/hook/inbound-screen?id=${inId1}`, {});
+  t('screen reads who is calling and waits for 1', hook.text.includes('<Gather numDigits="1"') && /Call from [^<]*Press 1/.test(hook.text) && hook.text.includes('<Hangup/>'), hook.text);
+  hook = await be.webhook(`/hook/inbound-accept?id=${inId1}`, { Digits: '9' });
+  t('any key but 1 hangs up your leg', hook.text.includes('<Hangup/>'), hook.text);
+  hook = await be.webhook(`/hook/inbound-done?id=${inId1}`, { DialCallStatus: 'completed', DialCallDuration: '3' });
+  t('your voicemail answered (nobody pressed 1): caller gets the message prompt', hook.text.includes('<Say>Sorry, I cannot take your call') && /<Record maxLength="90"[^>]*inbound-recorded/.test(hook.text), hook.text);
+  hook = await be.webhook(`/hook/inbound-recorded?id=${inId1}`, { RecordingUrl: 'https://test.signalwire.com/api/laml/2010-04-01/Accounts/PJtest/Recordings/RE1', RecordingSid: 'RE1', RecordingDuration: '12' });
+  t('message saved', hook.text.includes('Thank you'), hook.text);
+  r = await call('GET', '/voicemails');
+  const vm1 = r.data.items.find((v) => v.id === Number(inId1));
+  t('voicemail listed with caller and audio', vm1 && vm1.status === 'voicemail' && vm1.rec_seconds === 12 && vm1.heard === false && /^\/vm\/[0-9a-f]{48}\.mp3$/.test(vm1.audio_path) && vm1.token === undefined, r.data);
+  r = await call('GET', '/stats');
+  t('stats count new voicemails', r.data.new_voicemails === 1, r.data);
+  let vmAudio = await fetch(WORKER_ORIGIN + vm1.audio_path);
+  t('message audio plays (proxied from SignalWire with your token)', vmAudio.status === 200 && vmAudio.headers.get('content-type') === 'audio/mpeg' && (await vmAudio.arrayBuffer()).byteLength === 100);
+  vmAudio = await fetch(WORKER_ORIGIN + vm1.audio_path, { headers: { Range: 'bytes=10-19' } });
+  t('audio supports Range (iPhone Safari needs it)', vmAudio.status === 206 && vmAudio.headers.get('content-range') === 'bytes 10-19/100' && (await vmAudio.arrayBuffer()).byteLength === 10);
+  vmAudio = await fetch(WORKER_ORIGIN + '/vm/' + '0'.repeat(48) + '.mp3');
+  t('unknown audio token is not found', vmAudio.status === 404);
+  r = await call('POST', `/voicemails/${inId1}/heard`, { heard: true });
+  r = await call('GET', '/stats');
+  t('heard clears the badge', r.data.new_voicemails === 0, r.data);
+
+  // answered with 1: no message taken
+  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101', CallSid: 'CAin2' });
+  const inId2 = idOf(hook.text);
+  hook = await be.webhook(`/hook/inbound-accept?id=${inId2}`, { Digits: '1' });
+  t('pressing 1 connects the call', hook.status === 200 && !hook.text.includes('Hangup') && !hook.text.includes('Say'), hook.text);
+  hook = await be.webhook(`/hook/inbound-done?id=${inId2}`, { DialCallStatus: 'completed', DialCallDuration: '95' });
+  t('answered call takes no message', hook.text.includes('<Hangup/>') && !hook.text.includes('Record'), hook.text);
+  r = await call('GET', '/voicemails');
+  t('answered call is logged', r.data.items.find((v) => v.id === Number(inId2))?.status === 'answered', r.data);
+
+  // custom greeting (contact hours are irrelevant for incoming calls, so switch them off first)
+  await call('PUT', '/settings', { enforce_hours: false });
+  r = await call('POST', '/recordings', { name: 'My greeting', mime: 'audio/wav', data: btoa('RIFFgreetWAVE'), seconds: 6 });
+  const greetId = r.data.id;
+  r = await call('PUT', '/settings', { inbound_greeting_id: 'deadbeef' });
+  t('greeting must be an existing recording', r.status === 400, r);
+  r = await call('PUT', '/settings', { inbound_greeting_id: greetId, inbound_ring_seconds: 99 });
+  t('greeting saved, ring time capped', r.status === 200 && r.data.inbound_greeting_id === greetId && r.data.inbound_ring_seconds === 45, r);
+  hook = await be.webhook('/hook/inbound-call', { From: '+19995550123', CallSid: 'CAin3' });
+  const inId3 = idOf(hook.text);
+  t('ring time follows the setting', hook.text.includes('<Dial timeout="45"'), hook.text);
+  hook = await be.webhook(`/hook/inbound-done?id=${inId3}`, { DialCallStatus: 'no-answer', DialCallDuration: '0' });
+  t('your own greeting is played before the beep', hook.text.includes(`<Play>${WORKER_ORIGIN}/audio/${greetId}.wav</Play><Record`), hook.text);
+  hook = await be.webhook(`/hook/inbound-recorded?id=${inId3}`, { RecordingDuration: '0' });
+  r = await call('GET', '/voicemails');
+  t('hang-up with no message is shown as missed', r.data.items.find((v) => v.id === Number(inId3))?.status === 'missed' && r.data.items.find((v) => v.id === Number(inId3))?.has_audio === false, r.data);
+  r = await call('POST', `/voicemails/${inId3}/contact`);
+  t('unknown caller can be saved as a contact', r.status === 200 && r.data.contact_id > 0, r);
+  const newContact = r.data.contact_id;
+  r = await call('POST', `/voicemails/${inId3}/contact`);
+  t('saving twice reuses the same contact', r.data.contact_id === newContact, r);
+  r = await call('DELETE', `/recordings/${greetId}`);
+  r = await call('GET', '/settings');
+  t('deleting the greeting recording falls back to the spoken greeting', r.data.inbound_greeting_id === '', r.data);
+
+  // screening off: if the call was answered and lasted, no message prompt
+  await call('PUT', '/settings', { inbound_screen: false });
+  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101', CallSid: 'CAin4' });
+  const inId4 = idOf(hook.text);
+  t('screening off dials the plain number', hook.text.includes('<Number>+16505550199</Number>') && !hook.text.includes('inbound-screen'), hook.text);
+  hook = await be.webhook(`/hook/inbound-done?id=${inId4}`, { DialCallStatus: 'completed', DialCallDuration: '40' });
+  t('screening off: a completed call takes no message', hook.text.includes('<Hangup/>'), hook.text);
+  await call('PUT', '/settings', { inbound_screen: true });
+
+  r = await call('DELETE', `/voicemails/${inId1}`);
+  t('deleting a message also deletes the recording at SignalWire', r.status === 200 && sw('/Recordings/RE1').some((l) => l.method === 'DELETE'), sw('/Recordings/RE1'));
+  hook = await be.webhook('/hook/inbound-call', { From: '+14155550101' }, { key: 'wrong' });
+  t('inbound webhook needs the secret key', hook.status === 403);
 
   r = await call('GET', '/stats');
   t('stats', r.data.contacts >= 7 && r.data.voicemails >= 1 && r.data.sms_sent >= 1, r.data);

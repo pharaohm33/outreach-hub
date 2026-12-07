@@ -63,7 +63,7 @@ function renderThread(keepScroll) {
       <div class="msg ${m.direction === 'out' ? 'out' : ''} ${m.status === 'failed' || m.status === 'undelivered' ? 'failed' : ''}">${esc(m.body)}
         <div class="when">${fmtDateTime(m.created_at)}${statusMark(m)}</div></div>`).join('') : '<div class="empty" style="margin:auto">No messages yet. Say hello below.</div>'}</div>
     <div class="composer">
-      <div style="flex:1"><textarea id="body" rows="1" placeholder="${c.sms_opt_out ? 'This contact opted out of texts' : 'Write a message (Enter to send, Shift+Enter for a new line)'}" ${c.sms_opt_out ? 'disabled' : ''}></textarea>
+      <div style="flex:1"><textarea id="body" rows="1" placeholder="${c.sms_opt_out ? 'This contact opted out of texts' : (window.matchMedia('(max-width: 900px)').matches ? 'Write a message' : 'Write a message (Enter to send, Shift+Enter for a new line)')}" ${c.sms_opt_out ? 'disabled' : ''}></textarea>
         <div class="muted small" id="seg"></div></div>
       <button class="btn primary" data-act="send" ${c.sms_opt_out ? 'disabled' : ''}>Send</button>
     </div>`;

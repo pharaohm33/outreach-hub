@@ -8,7 +8,7 @@ A small GoHighLevel-style outreach tool on **your own SignalWire account**:
 - **Follow-up texts**: add up to 5 follow-ups to a campaign, each sent after a delay you choose (minutes, hours or days) counted from the previous text. Anyone who replies or texts STOP drops out automatically
 - **Approval tracker**: the dashboard and a banner show whether your SignalWire Brand, Campaign and number are approved for texting, checked every time you open the app
 - **Power dialer**: dials one lead at a time, detects answering machines, and either connects a person to you or plays your recorded **voicemail drop** and moves on. Auto-dial next lead, call script, dispositions, manual "Drop voicemail" button
-- **Voicemails**: record in the browser or upload a file
+- **Recordings and voicemail**: record in the browser or upload a file for dialer drops and your incoming-call greeting; callers you miss leave messages in a **Voicemail** inbox (your personal voicemail stays empty)
 - Optional contact-hours window (off until you turn it on), max attempts, do-not-call list
 
 ## How it fits together
@@ -68,8 +68,32 @@ Open the page, enter the Worker URL and your `APP_PASSWORD`. Go to **Settings**,
 
 Then import contacts, record a voicemail, and open the Dialer.
 
+## Put it on your iPhone (home-screen app)
+
+The same site works as an app, so your phone and your computer always show the same data (both talk to your Worker).
+
+1. On the iPhone, open your Pages address in **Safari** (it must be Safari for the first install).
+2. Tap the **Share** button, then **Add to Home Screen**, then **Add**.
+3. Open **Outreach** from the home screen. It opens full screen with its own icon.
+4. Sign in once inside the app (Worker URL and password). The installed app keeps its own sign-in, separate from Safari's.
+
+On a phone the menu moves to a bar along the bottom (Inbox, Contacts, Campaigns, Dialer, More), conversations open full screen, and contacts show as cards.
+To update the app, just close it and open it again. It always loads the newest version when it has a connection.
+
+## Incoming calls and voicemail
+
+When someone calls your SignalWire number:
+
+1. Your cell phone rings (the number you saved in Settings). The call shows your hub number as the caller; when you answer, a voice says who is calling and you press **1** to take it.
+2. If you do not answer, hang up, or your phone company's voicemail would have picked up, the caller hears your greeting and leaves a message **here**. Nothing lands on your personal voicemail.
+3. Open **Voicemail** in the app to listen, call back, text, or delete. New messages show a number on the Voicemail tab.
+
+Set your own greeting on the **Recordings** page: record or upload it, then press **Use as my greeting** (or leave it on the computer voice). Change how long your phone rings, or turn the press-1 step off, under **Voicemail > Call settings**. Leave press-1 on: without it your phone company's voicemail "answers" and the caller never reaches the hub.
+
+After updating this app, deploy the new `worker/src/index.js` to your Worker (it creates the new table by itself). You do not need to reconnect your number.
+
 ## Using the dialer
-1. **Voicemails**: record or upload your message (20 to 30 seconds works best).
+1. **Recordings**: record or upload your message (20 to 30 seconds works best).
 2. **Dialer**: tick the consent box, **Start session**, answer your phone and stay on the line.
 3. Pick a list, **Load queue**, **Dial**. Turn on **Auto-dial** to roll straight to the next lead after each call.
 4. When a person answers you are connected on your phone. Hang up on the lead from the page (or they hang up), then tag the outcome (Interested, Call back, Do not call...). Do-not-call and wrong numbers are never dialed again.

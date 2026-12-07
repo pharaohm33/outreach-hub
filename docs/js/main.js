@@ -5,9 +5,10 @@ const VIEWS = {
   dashboard: { label: 'Dashboard', load: () => import('./views/dashboard.js') },
   contacts: { label: 'Contacts', load: () => import('./views/contacts.js') },
   inbox: { label: 'Inbox', load: () => import('./views/inbox.js') },
+  voicemail: { label: 'Voicemail', load: () => import('./views/voicemail.js') },
   campaigns: { label: 'SMS Campaigns', load: () => import('./views/campaigns.js') },
   dialer: { label: 'Dialer', load: () => import('./views/dialer.js') },
-  voicemails: { label: 'Voicemails', load: () => import('./views/voicemails.js') },
+  voicemails: { label: 'Recordings', load: () => import('./views/voicemails.js') },
   settings: { label: 'Settings', load: () => import('./views/settings.js') },
 };
 
@@ -16,6 +17,7 @@ const ctx = {
   status: null,
   registration: null,
   unread: 0,
+  newVoicemails: 0,
   go(hash) { location.hash = hash; },
   async refreshStatus() { ctx.status = await get('/status'); renderBanner(); return ctx.status; },
   /** Asks SignalWire whether your Brand, Campaign and number are approved for texting. */
@@ -30,6 +32,7 @@ const ctx = {
     renderBanner();
     return r;
   },
+  refreshNav() { renderNav(current?.name); },
   signOut() { config.clear(); showLogin(); },
 };
 let current = null; // { name, mod }
@@ -45,11 +48,41 @@ function showLogin(message = '') {
   if (c.url) f.url.value = c.url;
 }
 
+const badge = (k, tag = 'span') => {
+  const n = k === 'inbox' ? ctx.unread : k === 'voicemail' ? ctx.newVoicemails : 0;
+  return n ? `<${tag} class="pill">${n}</${tag}>` : '';
+};
+
 function renderNav(active) {
   $('#nav').innerHTML = Object.entries(VIEWS).map(([k, v]) =>
-    `<a href="#/${k}" class="${k === active ? 'active' : ''}">${esc(v.label)}${k === 'inbox' && ctx.unread ? `<span class="pill">${ctx.unread}</span>` : ''}</a>`).join('');
+    `<a href="#/${k}" class="${k === active ? 'active' : ''}">${esc(v.label)}${badge(k)}</a>`).join('');
   $('#conn').textContent = workerUrl().replace(/^https?:\/\//, '');
+  renderTabbar(active);
 }
+
+// Phone layout: five buttons along the bottom, the rest under "More".
+const ICONS = {
+  inbox: '<path d="M4 5h16a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1h-8l-4 3.5V17H4a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1z"/>',
+  contacts: '<circle cx="12" cy="8" r="3.5"/><path d="M5 20c0-3.6 3-6 7-6s7 2.4 7 6"/>',
+  campaigns: '<path d="M4 12l16-7-6 15-3-6-7-2z"/>',
+  voicemail: '<circle cx="7" cy="12" r="3.5"/><circle cx="17" cy="12" r="3.5"/><path d="M7 15.5h10"/>',
+  dialer: '<path d="M6 3h3l2 5-2.2 1.4a11 11 0 0 0 5.8 5.8L16 13l5 2v3a2 2 0 0 1-2 2A16 16 0 0 1 4 5a2 2 0 0 1 2-2z"/>',
+  more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
+};
+const TABS = ['inbox', 'voicemail', 'contacts', 'dialer'];
+const MORE = ['dashboard', 'campaigns', 'voicemails', 'settings'];
+
+function renderTabbar(active) {
+  const tab = (k) => `<a href="#/${k}" class="${k === active ? 'active' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg><span>${esc(VIEWS[k].label)}</span>${badge(k, 'b')}</a>`;
+  const moreActive = MORE.includes(active);
+  $('#tabbar').innerHTML = TABS.map(tab).join('') +
+    `<button type="button" id="more-btn" class="${moreActive ? 'active' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS.more}</svg><span>More</span></button>`;
+  $('#more-sheet .sheet').innerHTML = MORE.map((k) => `<a href="#/${k}" class="${k === active ? 'active' : ''}">${esc(VIEWS[k].label)}</a>`).join('') +
+    '<button type="button" data-close class="muted">Close</button>';
+}
+
+$('#tabbar').addEventListener('click', (e) => { if (e.target.closest('#more-btn')) $('#more-sheet').hidden = false; });
+$('#more-sheet').addEventListener('click', (e) => { if (e.target.id === 'more-sheet' || e.target.closest('a,[data-close]')) $('#more-sheet').hidden = true; });
 
 function renderBanner() {
   const s = ctx.status;
@@ -97,7 +130,7 @@ async function pollUnread() {
   if (document.hidden || $('#app').hidden) return;
   try {
     const st = await get('/stats');
-    if (st.unread !== ctx.unread) { ctx.unread = st.unread; renderNav(current?.name); }
+    if (st.unread !== ctx.unread || st.new_voicemails !== ctx.newVoicemails) { ctx.unread = st.unread; ctx.newVoicemails = st.new_voicemails || 0; renderNav(current?.name); }
   } catch { /* ignore transient errors */ }
 }
 
@@ -133,3 +166,20 @@ window.addEventListener('hashchange', route);
 setInterval(pollUnread, 20000);
 
 if (config.get().url) enter(); else showLogin();
+
+// Keeps the full-screen conversation above the iPhone keyboard.
+if (window.visualViewport) {
+  const sync = () => {
+    const r = document.documentElement.style;
+    r.setProperty('--vvh', window.visualViewport.height + 'px');
+    r.setProperty('--vvt', window.visualViewport.offsetTop + 'px');
+  };
+  window.visualViewport.addEventListener('resize', sync);
+  window.visualViewport.addEventListener('scroll', sync);
+  sync();
+}
+
+// Makes the app installable and lets it open with no signal. Skipped when opened as a plain file.
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(() => {}));
+}
