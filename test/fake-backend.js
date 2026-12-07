@@ -98,7 +98,12 @@ export async function createBackend() {
     const res = await fetch(full, { method: 'POST', body: new URLSearchParams(params) });
     return { status: res.status, text: await res.text() };
   }
+  // Simulate Telegram calling the Worker (JSON, like the real Bot API).
+  async function webhookJson(path, obj) {
+    const res = await fetch(WORKER_ORIGIN + path + `${path.includes('?') ? '&' : '?'}k=${webhookKey()}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(obj) });
+    return { status: res.status, text: await res.text() };
+  }
   const lastSid = (path) => swLog.filter((l) => l.path === path && l.sid).pop()?.sid;
 
-  return { env, worker, webhook, swLog, tgLog, tgFail, sdb, lastSid, registry };
+  return { env, worker, webhook, webhookJson, swLog, tgLog, tgFail, sdb, lastSid, registry };
 }

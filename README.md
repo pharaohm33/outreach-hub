@@ -104,6 +104,14 @@ Get a Telegram message when someone texts you, leaves a voicemail, or calls and 
 
 The three switches in that card choose which alerts you get. A Telegram problem never stops texting or calling.
 
+## Lists and deals
+
+Every contact can sit on one **list**: Do Not Call, Non-Responsive Buyer, Buyer Interested, Negotiation, Offer Accepted (Verbally), Under Contract or Closed. "Not interested" deliberately has no list. Pick a list from the drop-down at the top of a text conversation, from **Contacts** (select people, then **Move to list**), or by tapping a button under a Telegram alert. **Do Not Call** also blocks texts and calls to that number, and taking someone off it lifts the blocks unless they replied STOP themselves. People on any list are skipped by the dialer queue.
+
+A **deal** is a named group of buyers for one property (**More > Deals**). Add buyers by searching, or add everyone on a list at once. A buyer can be on several deals, and each deal shows where every buyer stands. Telegram alerts also have an **Add to a deal** button.
+
+For the Telegram buttons to work, press **Send test alert** once in Settings after deploying. That tells Telegram to send button taps to your Worker.
+
 ## Using the dialer
 1. **Recordings**: record or upload your message (20 to 30 seconds works best).
 2. **Dialer**: tick the consent box, **Start session**, answer your phone and stay on the line.

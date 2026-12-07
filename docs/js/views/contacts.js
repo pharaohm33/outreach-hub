@@ -1,6 +1,6 @@
 import { get, post, put, del, qs } from '../api.js';
 import { detectPhoneColumns, extractPhones } from '../phones.js';
-import { $, $$, esc, fmtPhone, fullName, initials, modal, confirmDialog, toast, parseCSV, toCSV, download, statusBadge, STATUS_LABELS } from '../util.js';
+import { $, $$, esc, fmtPhone, fullName, initials, modal, confirmDialog, toast, parseCSV, toCSV, download, statusBadge, STATUS_LABELS, listOptions } from '../util.js';
 
 const PAGE = 50;
 const FIELD_HINTS = {
@@ -100,7 +100,7 @@ function renderBulk() {
   const n = st.selected.size;
   el.hidden = !n;
   if (!n) return;
-  el.innerHTML = `<strong>${n} selected</strong><button class="btn sm" data-act="bulk-tag">Add tag</button><button class="btn sm" data-act="bulk-untag">Remove tag</button>
+  el.innerHTML = `<strong>${n} selected</strong><button class="btn sm" data-act="bulk-tag">Add tag</button><button class="btn sm" data-act="bulk-untag">Remove tag</button><button class="btn sm" data-act="bulk-list">Move to list</button>
     <button class="btn sm danger" data-act="bulk-delete">Delete</button><button class="btn sm" data-act="bulk-clear">Clear</button>
     ${n >= 90 ? '<span class="muted small">(bulk actions apply to 90 contacts at a time)</span>' : ''}`;
 }
@@ -260,6 +260,14 @@ async function onClick(e) {
       if (await confirmDialog('Delete contacts?', `${Math.min(st.selected.size, 90)} contacts and their text history will be removed.`, 'Delete', true)) {
         await post('/contacts/bulk', { ids: [...st.selected], action: 'delete' }); st.selected.clear(); await refreshTags(); await load();
       }
+    } else if (act === 'bulk-list') {
+      const m = modal({ title: 'Move to a list', body: `<label>List<select id="l">${listOptions('')}</select></label><div class="muted small" style="margin-top:6px">Do Not Call also stops texts and calls to these numbers. "No list" takes them off their current list.</div>`, actions: [
+        { label: 'Cancel' },
+        { label: 'Move', kind: 'primary', onClick: async () => {
+          await post('/contacts/bulk', { ids: [...st.selected], action: 'set_list', list: $('#l', m.el).value });
+          st.selected.clear(); renderShell(); await load();
+        } },
+      ] });
     } else if (act === 'bulk-tag' || act === 'bulk-untag') {
       const add = act === 'bulk-tag';
       const m = modal({ title: add ? 'Add tag' : 'Remove tag', body: '<label>Tag<input id="t" placeholder="subscribers" autofocus></label>', actions: [

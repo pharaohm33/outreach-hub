@@ -47,6 +47,11 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL, contact_id INTEGER, from_number TEXT NOT NULL DEFAULT '',
     call_sid TEXT, status TEXT NOT NULL DEFAULT 'ringing', rec_url TEXT, rec_sid TEXT, rec_seconds INTEGER NOT NULL DEFAULT 0,
     heard INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS deals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS deal_buyers (
+    deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (deal_id, contact_id))`,
   `CREATE TABLE IF NOT EXISTS recordings (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
     data TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -208,12 +213,12 @@ async function sw(env, method, path, params) {
 /* ---------- Telegram alerts ---------- */
 const telegramReady = (env) => !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
 /** Sends one Telegram message to you. Never throws: a Telegram problem must not break texting or calling. */
-async function sendTelegram(env, text) {
+async function sendTelegram(env, text, markup) {
   if (!telegramReady(env)) return { ok: false, error: 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID as secrets on your Worker first.' };
   try {
     const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
       method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000),
-      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: String(text).slice(0, 3500), disable_web_page_preview: true }),
+      body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: String(text).slice(0, 3500), disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) }),
     });
     const d = await r.json().catch(() => ({}));
     return d.ok ? { ok: true } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
@@ -222,13 +227,70 @@ async function sendTelegram(env, text) {
   }
 }
 /** Fire and forget when the platform allows it, otherwise wait (a few hundred ms). */
-function notify(env, ctx, text) {
+function notify(env, ctx, text, markup) {
   if (!telegramReady(env)) return;
-  const p = sendTelegram(env, text);
+  const p = sendTelegram(env, text, markup);
   if (ctx?.waitUntil) ctx.waitUntil(p); else return p;
 }
 const prettyPhone = (p) => { const d = String(p || '').replace(/\D/g, ''); const n = d.length === 11 && d[0] === '1' ? d.slice(1) : d; return n.length === 10 ? `(${n.slice(0, 3)}) ${n.slice(3, 6)}-${n.slice(6)}` : String(p || 'unknown number'); };
 const whoIs = (c, phone) => { const name = [c?.first_name, c?.last_name].filter(Boolean).join(' '); return name ? `${name} (${prettyPhone(phone)})` : prettyPhone(phone); };
+/** Tap-to-file buttons under an alert. "L|<contact id>|<list>" is what Telegram sends back when one is pressed. */
+const LIST_SHORT = { dnc: 'DNC', non_responsive_buyer: 'Non-Responsive', buyer_interested: 'Interested', negotiation: 'Negotiation', offer_accepted: 'Offer Accepted', under_contract: 'Under Contract', closed: 'Closed' };
+const activeDeals = (env) => all(env, "SELECT id, name FROM deals WHERE status = 'active' ORDER BY id DESC LIMIT 8");
+async function alertKeyboard(env, contactId, current) {
+  const btn = (k) => ({ text: (k === current ? '✅ ' : '') + (k === 'dnc' ? '🚫 ' : '') + LIST_SHORT[k], callback_data: `L|${contactId}|${k}` });
+  const rows = [['buyer_interested', 'negotiation'], ['offer_accepted', 'under_contract'], ['closed', 'non_responsive_buyer'], ['dnc']].map((r) => r.map(btn));
+  if (LISTS.includes(current)) rows.push([{ text: '↩️ Take off list', callback_data: `L|${contactId}|-` }]);
+  if ((await activeDeals(env)).length) rows.push([{ text: '📁 Add to a deal', callback_data: `DM|${contactId}` }]);
+  return { inline_keyboard: rows };
+}
+/** The deal picker: one button per open deal, ticked when this buyer is already on it. */
+async function dealKeyboard(env, contactId) {
+  const on = new Set(await dealsOf(env, contactId));
+  const rows = (await activeDeals(env)).map((d) => [{ text: (on.has(d.id) ? '✅ ' : '') + d.name.slice(0, 40), callback_data: `D|${contactId}|${d.id}` }]);
+  rows.push([{ text: '⬅️ Back', callback_data: `B|${contactId}` }]);
+  return { inline_keyboard: rows };
+}
+async function tgApi(env, method, payload) {
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, signal: AbortSignal.timeout(5000), body: JSON.stringify(payload) });
+    const d = await r.json().catch(() => ({}));
+    return d.ok ? { ok: true, result: d.result } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
+  } catch { return { ok: false, error: 'Could not reach Telegram.' }; }
+}
+/** A button was tapped in Telegram. Only your own chat may do this. */
+async function telegramTap(env, cq) {
+  const chat = String(cq.message?.chat?.id ?? cq.from?.id ?? '');
+  if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
+  const [kind, id, pick] = String(cq.data || '').split('|');
+  const cid = Number(id);
+  if (!['L', 'DM', 'D', 'B'].includes(kind) || !cid) return;
+  const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
+  const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
+  try {
+    if (kind === 'L') {
+      const list = pick === '-' ? '' : pick;
+      const c = await setList(env, cid, list);
+      await say(list ? `Moved to ${LIST_SHORT[list]}` : 'Taken off its list');
+      await edit(telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
+    } else if (kind === 'DM') {
+      await say('Pick a deal');
+      await edit(await dealKeyboard(env, cid));
+    } else if (kind === 'D') {
+      const dealId = Number(pick);
+      const has = (await dealsOf(env, cid)).includes(dealId);
+      await setDealMember(env, dealId, cid, !has);
+      const d = await first(env, 'SELECT name FROM deals WHERE id = ?', dealId);
+      await say(has ? `Taken off ${d?.name}` : `Added to ${d?.name}`);
+      await edit(await dealKeyboard(env, cid));
+    } else {
+      await say('');
+      await edit(await alertKeyboard(env, cid, (await getContact(env, cid)).status));
+    }
+  } catch (e) {
+    await say(e.message || 'Could not do that', true);
+  }
+}
 const appLink = (s, hash) => (s.app_url ? `\n${s.app_url.replace(/#.*$/, '')}#/${hash}` : '');
 
 /* ---------- SMS sending ---------- */
@@ -313,6 +375,35 @@ const DISPOSITIONS = {
   wrong_number: { status: 'wrong_number', dnc: 1 },
   dnc: { status: 'dnc', dnc: 1 },
 };
+/* Lists a contact can sit in (the pipeline). Stored in contacts.status; "no list" is the plain 'contacted' status. */
+const LISTS = ['dnc', 'non_responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed'];
+async function setList(env, id, list) {
+  const c = await getContact(env, id);
+  const now = Date.now();
+  if (list && !LISTS.includes(list)) throw new ApiError(400, 'Unknown list');
+  const wasDnc = c.status === 'dnc';
+  let dnc = c.dnc, optOut = c.sms_opt_out;
+  if (list === 'dnc') { dnc = 1; optOut = 1; }
+  else if (wasDnc) {
+    dnc = 0;
+    // Only lift the text block if the contact never replied STOP themselves.
+    const said = (await all(env, "SELECT body FROM messages WHERE contact_id = ? AND direction = 'in'", c.id)).some((m) => OPT_OUT.test(m.body));
+    if (!said) optOut = 0;
+  }
+  const status = list || (LISTS.includes(c.status) ? 'contacted' : c.status);
+  const stmts = [prep(env, 'UPDATE contacts SET status = ?, dnc = ?, sms_opt_out = ?, updated_at = ? WHERE id = ?', status, dnc ? 1 : 0, optOut ? 1 : 0, now, c.id)];
+  if (list === 'dnc') stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status IN ('queued', 'sending')", c.id));
+  await env.DB.batch(stmts);
+  return contactOut(await getContact(env, c.id));
+}
+/** Deals: a named group of buyers (a property you are selling). A buyer can be on many deals. */
+const dealsOf = async (env, contactId) => (await all(env, 'SELECT deal_id FROM deal_buyers WHERE contact_id = ?', contactId)).map((r) => r.deal_id);
+async function setDealMember(env, dealId, contactId, on) {
+  need(await first(env, 'SELECT id FROM deals WHERE id = ?', dealId), 'Deal not found');
+  need(await first(env, 'SELECT id FROM contacts WHERE id = ?', contactId), 'Contact not found');
+  await run(env, on ? 'INSERT OR IGNORE INTO deal_buyers(deal_id, contact_id, added_at) VALUES(?, ?, ?)' : 'DELETE FROM deal_buyers WHERE deal_id = ? AND contact_id = ? AND ? > 0',
+    dealId, contactId, Date.now());
+}
 async function applyDisposition(env, call, disposition, notes) {
   const d = DISPOSITIONS[disposition];
   if (!d) throw new ApiError(400, 'Unknown disposition');
@@ -320,7 +411,8 @@ async function applyDisposition(env, call, disposition, notes) {
   const c = call.contact_id ? await first(env, 'SELECT status, notes FROM contacts WHERE id = ?', call.contact_id) : null;
   if (c) {
     // "no answer" / "voicemail" must not overwrite a real outcome such as interested.
-    const status = d.soft && !['new', 'attempted', 'voicemailed'].includes(c.status) ? c.status : d.status;
+    const inList = LISTS.includes(c.status) && !d.dnc;
+    const status = inList || (d.soft && !['new', 'attempted', 'voicemailed'].includes(c.status)) ? c.status : d.status;
     const noteLog = notes ? (c.notes ? c.notes + '\n' + notes : notes) : c.notes;
     stmts.push(prep(env, 'UPDATE contacts SET last_disposition = ?, status = ?, dnc = CASE WHEN ? = 1 THEN 1 ELSE dnc END, notes = ?, updated_at = ? WHERE id = ?',
       disposition, status, d.dnc ? 1 : 0, noteLog, Date.now(), call.contact_id));
@@ -442,6 +534,11 @@ async function webhook(request, env, url, ctx) {
   if (request.method !== 'POST' && request.method !== 'GET') return new Response('Method not allowed', { status: 405 });
   const s = await getSettings(env);
   if (!(await safeEqual(url.searchParams.get('k') || '', s.webhook_key))) return new Response('Forbidden', { status: 403 });
+  if (url.pathname === '/hook/telegram') {
+    const upd = await request.json().catch(() => ({}));
+    if (upd.callback_query) { const p = telegramTap(env, upd.callback_query); if (ctx?.waitUntil) ctx.waitUntil(p); else await p; }
+    return new Response(null, { status: 200 });
+  }
   const params = {};
   if (request.method === 'POST') for (const [k, v] of (await request.formData()).entries()) params[k] = String(v);
   else for (const [k, v] of url.searchParams.entries()) params[k] = v;
@@ -477,7 +574,7 @@ async function webhook(request, env, url, ctx) {
     await env.DB.batch(stmts);
     if (s.tg_texts) {
       const stop = OPT_OUT.test(body);
-      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${appLink(s, 'inbox?c=' + c.id)}`);
+      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${appLink(s, 'inbox?c=' + c.id)}`, await alertKeyboard(env, c.id, c.status));
     }
     return cxml(reply);
   }
@@ -835,8 +932,11 @@ const ROUTES = [
       await env.DB.batch([
         prep(env, `DELETE FROM messages WHERE contact_id IN (${marks})`, ...ids),
         prep(env, `UPDATE calls SET contact_id = NULL WHERE contact_id IN (${marks})`, ...ids),
+        prep(env, `DELETE FROM deal_buyers WHERE contact_id IN (${marks})`, ...ids),
         prep(env, `DELETE FROM contacts WHERE id IN (${marks})`, ...ids),
       ]);
+    } else if (body.action === 'set_list') {
+      for (const id of ids) await setList(env, id, String(body.list || ''));
     } else if (body.action === 'add_tag' || body.action === 'remove_tag') {
       const tag = tagStr([body.tag]);
       if (!tag) throw new ApiError(400, 'Enter a tag');
@@ -877,20 +977,77 @@ const ROUTES = [
     await env.DB.batch([
       prep(env, 'DELETE FROM messages WHERE contact_id = ?', Number(args[0])),
       prep(env, 'UPDATE calls SET contact_id = NULL WHERE contact_id = ?', Number(args[0])),
+      prep(env, 'DELETE FROM deal_buyers WHERE contact_id = ?', Number(args[0])),
       prep(env, 'DELETE FROM contacts WHERE id = ?', Number(args[0])),
     ]);
     return { ok: true };
   }],
 
   /* inbox */
-  ['GET', /^\/conversations$/, async ({ env }) => (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.last_message_at,
+  ['GET', /^\/conversations$/, async ({ env }) => (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_body,
       (SELECT direction FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_dir
       FROM contacts c WHERE c.last_message_at IS NOT NULL ORDER BY c.last_message_at DESC LIMIT 200`))],
   ['GET', /^\/contacts\/(\d+)\/messages$/, async ({ env, args }) => ({
-    contact: contactOut(await getContact(env, args[0])),
+    contact: { ...contactOut(await getContact(env, args[0])), deal_ids: await dealsOf(env, Number(args[0])) },
     messages: await all(env, "SELECT * FROM messages WHERE contact_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 200", Number(args[0])).then((r) => r.reverse()),
   })],
+  /* deals */
+  ['GET', /^\/deals$/, async ({ env }) => all(env, `SELECT d.*, (SELECT count(*) FROM deal_buyers b WHERE b.deal_id = d.id) AS buyers,
+      (SELECT count(*) FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = d.id AND c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS engaged
+      FROM deals d ORDER BY (d.status = 'active') DESC, d.id DESC`)],
+  ['POST', /^\/deals$/, async ({ env, body }) => {
+    const name = String(body.name || '').trim().slice(0, 120);
+    if (!name) throw new ApiError(400, 'Give the deal a name, like the property address');
+    const r = await run(env, 'INSERT INTO deals(name, notes, created_at) VALUES(?, ?, ?)', name, String(body.notes || ''), Date.now());
+    return first(env, 'SELECT *, 0 AS buyers, 0 AS engaged FROM deals WHERE id = ?', r.meta.last_row_id);
+  }],
+  ['GET', /^\/deals\/(\d+)$/, async ({ env, args }) => ({
+    deal: need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'),
+    buyers: (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.company, c.status, c.dnc, c.sms_opt_out, c.last_message_at, b.added_at
+      FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = ? ORDER BY b.added_at DESC`, Number(args[0]))),
+  })],
+  ['PUT', /^\/deals\/(\d+)$/, async ({ env, args, body }) => {
+    need(await first(env, 'SELECT id FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
+    const sets = [], b = [];
+    if ('name' in body) { const n = String(body.name).trim().slice(0, 120); if (!n) throw new ApiError(400, 'The deal needs a name'); sets.push('name = ?'); b.push(n); }
+    if ('notes' in body) { sets.push('notes = ?'); b.push(String(body.notes)); }
+    if ('status' in body) { if (!['active', 'closed'].includes(body.status)) throw new ApiError(400, 'Status must be active or closed'); sets.push('status = ?'); b.push(body.status); }
+    if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, Number(args[0]));
+    return first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0]));
+  }],
+  ['DELETE', /^\/deals\/(\d+)$/, async ({ env, args }) => {
+    await env.DB.batch([prep(env, 'DELETE FROM deal_buyers WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deals WHERE id = ?', Number(args[0]))]);
+    return { ok: true };
+  }],
+  // Add buyers to a deal: by id, or everyone on a list (e.g. all "Buyer Interested").
+  ['POST', /^\/deals\/(\d+)\/buyers$/, async ({ env, args, body }) => {
+    const id = Number(args[0]);
+    need(await first(env, 'SELECT id FROM deals WHERE id = ?', id), 'Deal not found');
+    const before = (await first(env, 'SELECT count(*) AS n FROM deal_buyers WHERE deal_id = ?', id)).n;
+    const now = Date.now();
+    if (body.list) {
+      if (!LISTS.includes(body.list) || body.list === 'dnc') throw new ApiError(400, 'Pick a buyer list');
+      await run(env, 'INSERT OR IGNORE INTO deal_buyers(deal_id, contact_id, added_at) SELECT ?, id, ? FROM contacts WHERE status = ? AND dnc = 0 AND sms_opt_out = 0', id, now, body.list);
+    } else {
+      const ids = (Array.isArray(body.ids) ? body.ids : []).map(Number).filter(Boolean).slice(0, 500);
+      if (!ids.length) throw new ApiError(400, 'Nothing selected');
+      for (const cid of ids) await setDealMember(env, id, cid, true);
+    }
+    const after = (await first(env, 'SELECT count(*) AS n FROM deal_buyers WHERE deal_id = ?', id)).n;
+    return { ok: true, added: after - before, total: after };
+  }],
+  ['DELETE', /^\/deals\/(\d+)\/buyers\/(\d+)$/, async ({ env, args }) => { await setDealMember(env, Number(args[0]), Number(args[1]), false); return { ok: true }; }],
+  // Replace which deals one contact is on.
+  ['PUT', /^\/contacts\/(\d+)\/deals$/, async ({ env, args, body }) => {
+    const cid = Number(args[0]);
+    const want = new Set((Array.isArray(body.deal_ids) ? body.deal_ids : []).map(Number).filter(Boolean));
+    const have = new Set(await dealsOf(env, cid));
+    for (const d of want) if (!have.has(d)) await setDealMember(env, d, cid, true);
+    for (const d of have) if (!want.has(d)) await setDealMember(env, d, cid, false);
+    return { deal_ids: await dealsOf(env, cid) };
+  }],
+  ['PUT', /^\/contacts\/(\d+)\/list$/, async ({ env, args, body }) => setList(env, args[0], String(body.list || ''))],
   ['POST', /^\/contacts\/(\d+)\/read$/, async ({ env, args }) => { await run(env, 'UPDATE contacts SET unread = 0 WHERE id = ?', Number(args[0])); return { ok: true }; }],
   ['POST', /^\/contacts\/(\d+)\/messages$/, async ({ env, args, body, origin }) => {
     const c = await getContact(env, args[0]);
@@ -1003,12 +1160,14 @@ const ROUTES = [
   }],
 
   // Sends a test alert, and remembers the app's address so alerts can link straight to it.
-  ['POST', /^\/telegram\/test$/, async ({ env, body }) => {
+  ['POST', /^\/telegram\/test$/, async ({ env, body, origin }) => {
     if (/^https?:\/\/[^\s]+$/.test(String(body.app_url || ''))) await saveSettings(env, { app_url: String(body.app_url).replace(/#.*$/, '') });
     const s = await getSettings(env);
     const r = await sendTelegram(env, `✅ Outreach Hub alerts are working. You will get a message here when someone texts you or leaves a voicemail.${appLink(s, 'inbox')}`);
     if (!r.ok) throw new ApiError(400, r.error);
-    return { ok: true };
+    // Point Telegram's button taps at this Worker.
+    const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query'], drop_pending_updates: true });
+    return { ok: true, buttons: hook.ok, buttons_error: hook.ok ? undefined : hook.error };
   }],
 
   /* incoming calls and the messages people leave */
@@ -1092,7 +1251,7 @@ const ROUTES = [
   /* dialer */
   ['GET', /^\/dialer\/queue$/, async ({ env, query }) => {
     const s = await getSettings(env);
-    const w = ['dnc = 0', "status NOT IN ('not_interested', 'wrong_number', 'dnc', 'interested')", 'call_attempts < ?', '(last_called_at IS NULL OR last_called_at < ?)'];
+    const w = ['dnc = 0', "status NOT IN ('not_interested', 'wrong_number', 'dnc', 'interested', 'non_responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')", 'call_attempts < ?', '(last_called_at IS NULL OR last_called_at < ?)'];
     const maxAttempts = Number(query.max_attempts) || s.max_attempts || 3;
     const minHours = query.min_hours != null && query.min_hours !== '' ? Number(query.min_hours) : s.min_hours;
     const b = [maxAttempts, Date.now() - minHours * 3600000];

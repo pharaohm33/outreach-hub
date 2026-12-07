@@ -98,6 +98,11 @@ tbody tr.click:hover { background: var(--panel-2); }
 .badge.s-interested { background: var(--good-soft); color: var(--good); }
 .badge.s-callback { background: var(--warn-soft); color: var(--warn); }
 .badge.s-not_interested, .badge.s-wrong_number, .badge.s-dnc, .badge.red { background: var(--bad-soft); color: var(--bad); }
+.badge.s-buyer_interested, .badge.s-offer_accepted, .badge.s-closed { background: var(--good-soft); color: var(--good); }
+.badge.s-negotiation, .badge.s-under_contract { background: var(--warn-soft); color: var(--warn); }
+.badge.s-non_responsive_buyer { background: var(--panel-2); color: var(--muted); }
+.thread-head select.list-pick { width: auto; max-width: 190px; padding: 6px 8px; font-size: 13px; }
+.conv .list-tag { margin-top: 3px; }
 .badge.s-voicemailed, .badge.s-attempted { background: var(--brand-soft); color: var(--brand); }
 .badge.green { background: var(--good-soft); color: var(--good); }
 .chip { display: inline-block; background: var(--panel-2); border-radius: 6px; padding: 1px 7px; font-size: 12px; margin-right: 4px; }

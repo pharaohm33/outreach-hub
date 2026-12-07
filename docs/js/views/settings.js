@@ -136,8 +136,9 @@ export default {
           await ctx.refreshStatus();
         } else if (act === 'tgtest') {
           b.disabled = true;
-          await post('/telegram/test', { app_url: location.origin + location.pathname });
-          toast('Test alert sent. Check Telegram.', 'success');
+          const tg = await post('/telegram/test', { app_url: location.origin + location.pathname });
+          if (tg.buttons) toast('Test alert sent. List buttons on text alerts are on.', 'success');
+          else toast(`Alert sent, but the list buttons did not connect: ${tg.buttons_error || 'unknown reason'}`, 'error');
           b.disabled = false;
         } else if (act === 'signout') ctx.signOut();
       } catch (err) { toast(err.message, 'error'); if (b) b.disabled = false; }
