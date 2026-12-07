@@ -21,9 +21,9 @@ function render() {
           </ul>
           <label style="margin-top:8px">Your cell phone <small>The dialer rings this number and connects each answered lead to you there.</small>
             <input id="agent_phone" type="tel" value="${esc(s.agent_phone)}" placeholder="(415) 555-0100"></label>
-          <div class="row"><button class="btn" data-act="numbers" ${st.configured ? '' : 'disabled'}>${s.from_number ? 'Change number' : 'Load my SignalWire numbers'}</button></div>
+          <div class="row"><button class="btn" data-act="numbers" ${st.configured ? '' : 'disabled'}>${s.from_number ? 'Scan for new numbers' : 'Load my SignalWire numbers'}</button></div>
           <div id="numbers" style="margin-top:12px"></div>
-          <p class="muted small" style="margin:12px 0 0">Connecting a number points its texting and calling webhooks at your Worker, replacing whatever they pointed to before. Use a number that is not in use elsewhere. US numbers also need 10DLC registration in SignalWire before carriers deliver marketing texts.</p>
+          <p class="muted small" style="margin:12px 0 0">Connecting a number points its texting and calling webhooks at your Worker, replacing whatever they pointed to before. Added a number in SignalWire? Press Scan, then Connect. Under Use, choose how each number is used: only when you pick it, in the auto-rotate pool (texts spread evenly), or reserved for one deal. Use a number that is not in use elsewhere. US numbers also need 10DLC registration in SignalWire before carriers deliver marketing texts.</p>
         </div>
 
         <div class="card">
@@ -94,13 +94,22 @@ const val = (id) => { const el = $('#' + id, root); return el.type === 'checkbox
 
 async function loadNumbers() {
   const box = $('#numbers', root);
-  box.textContent = 'Loading…';
-  const nums = await get('/numbers');
+  box.textContent = 'Scanning your SignalWire account…';
+  const [nums, deals] = await Promise.all([get('/numbers'), get('/deals').catch(() => [])]);
   if (!nums.length) { box.innerHTML = '<div class="alert">No phone numbers on this SignalWire project yet. Buy one in your SignalWire dashboard first.</div>'; return; }
-  const cur = ctx.status.settings.from_number;
-  box.innerHTML = nums.map((n) => `<label class="inline" style="display:flex;margin-bottom:8px"><input type="radio" name="num" value="${n.sid}" data-phone="${esc(n.phone_number)}" ${n.phone_number === cur ? 'checked' : ''}>
-    ${esc(fmtPhone(n.phone_number))} <span class="muted small">${esc(n.name)} ${n.sms ? '' : '(no SMS)'} ${n.voice ? '' : '(no voice)'}</span></label>`).join('')
-    + '<button class="btn primary" data-act="connect" style="margin-top:6px">Connect this number</button>';
+  const fresh = nums.filter((n) => !n.connected && !n.is_default).length;
+  box.innerHTML = `<div class="muted small" style="margin-bottom:8px">${nums.length} number${nums.length === 1 ? '' : 's'} found${fresh ? `, <strong>${fresh} not connected yet</strong>` : ', all connected'}.</div>`
+    + nums.map((n) => `<div class="row" style="margin-bottom:8px;flex-wrap:wrap">
+      <strong>${esc(fmtPhone(n.phone_number))}</strong> <span class="muted small">${esc(n.name)}${n.sms ? '' : ' (no SMS)'}${n.voice ? '' : ' (no voice)'}</span>
+      ${n.is_default ? '<span class="badge green">Default sender</span>' : ''}
+      ${n.connected || n.is_default ? '<span class="badge green">Receiving texts and calls</span>' : '<span class="badge red">New: not connected</span>'}
+      <span class="spacer"></span>
+      ${n.sms ? `<label class="small muted" style="display:flex;align-items:center;gap:6px">Use <select data-act="rule" data-phone="${esc(n.phone_number)}" style="width:auto;padding:5px 8px;font-size:13px">
+        <option value="general" ${n.mode === 'general' ? 'selected' : ''}>Only when I pick it</option>
+        <option value="rotate" ${n.mode === 'rotate' ? 'selected' : ''}>Auto-rotate pool</option>
+        ${deals.filter((d) => d.status === 'active' || d.id === n.deal_id).map((d) => `<option value="deal:${d.id}" ${n.mode === 'deal' && n.deal_id === d.id ? 'selected' : ''}>Reserved for: ${esc(d.name)}</option>`).join('')}</select></label>` : ''}
+      ${n.connected || n.is_default ? '' : `<button class="btn sm primary" data-act="connect-num" data-sid="${esc(n.sid)}">Connect</button>`}
+      ${n.is_default ? '' : `<button class="btn sm" data-act="default-num" data-sid="${esc(n.sid)}" data-phone="${esc(n.phone_number)}">Make default sender</button>`}</div>`).join('');
 }
 
 export default {
@@ -109,7 +118,14 @@ export default {
     await ctx.refreshStatus();
     render();
     root.onchange = async (e) => {
-      if (e.target.id === 'enforce_hours') $('#hours-fields', root).style.opacity = e.target.checked ? '' : '.5';
+      if (e.target.matches('select[data-act=rule]')) {
+        const [mode, dealId] = e.target.value.split(':');
+        try {
+          await put('/numbers/rule', { phone_number: e.target.dataset.phone, mode, deal_id: dealId ? Number(dealId) : undefined });
+          toast('Saved', 'success');
+          await loadNumbers();
+        } catch (err) { toast(err.message, 'error'); await loadNumbers(); }
+      } else if (e.target.id === 'enforce_hours') $('#hours-fields', root).style.opacity = e.target.checked ? '' : '.5';
       else if (/^tg_/.test(e.target.id)) { // alert switches save as soon as you flip them
         try { ctx.status.settings = await put('/settings', { [e.target.id]: e.target.checked }); toast('Saved', 'success'); } catch (err) { toast(err.message, 'error'); e.target.checked = !e.target.checked; }
       }
@@ -120,14 +136,18 @@ export default {
       const act = b.dataset.act;
       try {
         if (act === 'numbers') await loadNumbers();
-        else if (act === 'connect') {
-          const pick = root.querySelector('input[name=num]:checked');
-          if (!pick) return toast('Pick a number', 'error');
+        else if (act === 'connect-num') {
           b.disabled = true;
-          await post('/setup', { phone_sid: pick.value, phone_number: pick.dataset.phone, agent_phone: $('#agent_phone', root).value.trim() });
-          toast('Number connected. Texting and calling are ready.', 'success');
+          await post('/numbers/connect', { phone_sid: b.dataset.sid });
+          toast('Connected. Texts and calls to that number now reach this app.', 'success');
+          await loadNumbers();
+        } else if (act === 'default-num') {
+          b.disabled = true;
+          await post('/setup', { phone_sid: b.dataset.sid, phone_number: b.dataset.phone, agent_phone: $('#agent_phone', root).value.trim() });
+          toast('Default sender changed.', 'success');
           await ctx.refreshStatus();
           render();
+          await loadNumbers();
         } else if (act === 'save') {
           const body = {};
           for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script', 'tg_texts', 'tg_voicemails', 'tg_missed']) body[id] = val(id);

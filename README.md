@@ -112,6 +112,16 @@ A **deal** is a named group of buyers for one property (**More > Deals**). Add b
 
 For the Telegram buttons to work, press **Send test alert** once in Settings after deploying. That tells Telegram to send button taps to your Worker.
 
+## Several numbers
+
+Add a number in SignalWire, then press **Scan for new numbers** in Settings. New numbers are flagged, and **Connect** points their texts and calls at your Worker. Next to each number, **Use** sets how it is used:
+
+- **Only when I pick it**: nothing sends from it unless you choose it for a campaign.
+- **Auto-rotate pool**: a campaign set to Auto-rotate spreads its texts evenly across the pool (the number that has sent the fewest in the last 24 hours goes next).
+- **Reserved for a deal**: the first text to a buyer on that deal comes from it, and a campaign aimed at that deal can use "The chosen deal's own number".
+
+A thread never changes number: replies go out from the number the person last texted or was texted from, and follow-ups stay on the number that sent the first text. A campaign can also target one deal's buyers.
+
 ## Using the dialer
 1. **Recordings**: record or upload your message (20 to 30 seconds works best).
 2. **Dialer**: tick the consent box, **Start session**, answer your phone and stay on the line.

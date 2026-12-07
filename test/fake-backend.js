@@ -40,6 +40,13 @@ export async function createBackend() {
   const tgFail = { on: false };
   // Mutable fake of SignalWire's 10DLC registry so tests can move through the approval stages.
   const registry = { brands: [], campaigns: [], assignments: [], numberSms: true, fail: 0 };
+  // The SignalWire numbers on the fake account; sms_url fills in once a number is hooked up to the Worker.
+  const numbers = [
+    { sid: 'PN1', phone_number: '+14155550100', friendly_name: 'Main line', sms_url: '' },
+    { sid: 'PN2', phone_number: '+14155550200', friendly_name: 'Second line', sms_url: '' },
+    { sid: 'PN3', phone_number: '+14155550300', friendly_name: 'Third line', sms_url: '' },
+    { sid: 'PN4', phone_number: '+14155550400', friendly_name: 'Fourth line', sms_url: '' },
+  ];
   const realFetch = window.fetch.bind(window);
   let n = 1000;
   const fakeSignalWire = async (url, init) => {
@@ -70,8 +77,12 @@ export async function createBackend() {
       if (init?.method === 'DELETE') return new Response(null, { status: 204 });
       return new Response(new Uint8Array(Array.from({ length: 100 }, (_, i) => i)), { status: 200, headers: { 'content-type': 'audio/mpeg' } });
     }
-    if (path === '/IncomingPhoneNumbers') return ok({ incoming_phone_numbers: [{ sid: 'PN1', phone_number: '+14155550100', friendly_name: 'Main line', capabilities: { sms: registry.numberSms, voice: true } }] });
-    if (path.startsWith('/IncomingPhoneNumbers/')) return ok({ sid: 'PN1' });
+    if (path === '/IncomingPhoneNumbers') return ok({ incoming_phone_numbers: numbers.map((x) => ({ ...x, capabilities: { sms: registry.numberSms, voice: true } })) });
+    if (path.startsWith('/IncomingPhoneNumbers/')) {
+      const num = numbers.find((x) => x.sid === path.split('/')[2]);
+      if (num && params.SmsUrl) num.sms_url = params.SmsUrl;
+      return ok({ sid: num?.sid || 'PN1' });
+    }
     return ok({ message: 'not faked: ' + path }, 404);
   };
 
@@ -105,5 +116,5 @@ export async function createBackend() {
   }
   const lastSid = (path) => swLog.filter((l) => l.path === path && l.sid).pop()?.sid;
 
-  return { env, worker, webhook, webhookJson, swLog, tgLog, tgFail, sdb, lastSid, registry };
+  return { env, worker, webhook, webhookJson, numbers, swLog, tgLog, tgFail, sdb, lastSid, registry };
 }

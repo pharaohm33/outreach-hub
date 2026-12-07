@@ -586,6 +586,79 @@ try {
   r = await call('GET', '/calls');
   t('calls log', r.data.length >= 3 && r.data[0].first_name !== undefined, r.data.length);
 
+  // several numbers
+  r = await call('GET', '/numbers');
+  t('scan: second number shows up, not hooked up yet', r.data.length === 4 && r.data[1].phone_number === '+14155550200' && r.data[1].connected === false && r.data[0].is_default === true, r.data);
+  r = await call('POST', '/numbers/connect', { phone_sid: 'PN2' });
+  t('connect an extra number points its webhooks at the Worker', r.status === 200 && /\/hook\/sms\?k=/.test(be.numbers[1].sms_url), { r, u: be.numbers[1].sms_url });
+  r = await call('GET', '/numbers');
+  t('scan: it now shows as connected, default unchanged', r.data[1].connected === true && r.data[1].is_default === false, r.data);
+  r = await call('POST', '/numbers/connect', { phone_sid: 'PNX' });
+  t('connect an unknown number is refused', r.status === 400, r);
+  r = await call('POST', '/campaigns', { name: 'Second line blast', body: 'Hi {{first_name}}', tag: 'vip', from_number: '+14155559999' });
+  t('campaign with a number that is not yours is refused', r.status === 400, r);
+  be.numbers[1].sms_url = '';
+  r = await call('POST', '/campaigns', { name: 'Second line blast', body: 'Hi {{first_name}}', tag: 'vip', from_number: '(415) 555-0200' });
+  const campNum = r.data;
+  t('campaign picks its own number and hooks it up if needed', r.status === 200 && /\/hook\/sms\?k=/.test(be.numbers[1].sms_url), { r, u: be.numbers[1].sms_url });
+  r = await call('GET', '/campaigns');
+  t('campaign list shows its number', r.data.find((c) => c.id === campNum.id)?.from_number === '+14155550200', r.data[0]);
+  await call('POST', '/sms/process');
+  const sent2 = sw('/Messages').filter((m) => m.params.From === '+14155550200');
+  t('campaign texts go out from that number', sent2.length >= 1, sw('/Messages').slice(-3));
+  r = await call('GET', '/contacts?q=0101');
+  const annSender = r.data.contacts[0];
+  r = await call('POST', `/contacts/${annSender.id}/messages`, { body: 'Following up from the same line' });
+  t('a reply goes out from the number they were last texted from', sw('/Messages').pop().params.From === '+14155550200', sw('/Messages').pop());
+  hook = await be.webhook('/hook/sms', { From: '+14155550101', To: '+14155550100', Body: 'texting the main line now', MessageSid: 'SMns1' });
+  r = await call('POST', `/contacts/${annSender.id}/messages`, { body: 'Back on the main line' });
+  t('texting another of your numbers moves the thread to it', sw('/Messages').pop().params.From === '+14155550100', sw('/Messages').pop());
+  hook = await be.webhook('/hook/sms', { From: '+14155550101', To: '+14155550200', Body: 'now the second line', MessageSid: 'SMns2' });
+  t('alert says which number was texted when it is not your default', /↳ sent to \(415\) 555-0200/.test(be.tgLog.at(-1)?.text || ''), be.tgLog.at(-1));
+  await call('PUT', `/contacts/${annSender.id}`, { status: 'contacted' });
+
+  // how numbers are used: rotation pool and deal-reserved numbers
+  r = await call('PUT', '/numbers/rule', { phone_number: '+19999999999', mode: 'rotate' });
+  t('number rule: unknown number refused', r.status === 400, r);
+  r = await call('PUT', '/numbers/rule', { phone_number: '+14155550200', mode: 'deal' });
+  t('number rule: deal use needs a deal', r.status === 400, r);
+  r = await call('POST', '/campaigns', { name: 'Nobody in the pool', body: 'Hi', tag: 'vip', from_number: 'rotate' });
+  t('rotate campaign refused while the pool is empty', r.status === 400 && /rotate/.test(r.data.error), r);
+  be.numbers[2].sms_url = ''; be.numbers[3].sms_url = '';
+  r = await call('PUT', '/numbers/rule', { phone_number: '+14155550300', mode: 'rotate' });
+  await call('PUT', '/numbers/rule', { phone_number: '+14155550400', mode: 'rotate' });
+  t('number rule: rotate hooks the number up', r.status === 200 && /\/hook\/sms\?k=/.test(be.numbers[2].sms_url), r);
+  r = await call('GET', '/numbers');
+  t('numbers list shows how each is used', r.data[2].mode === 'rotate' && r.data[0].mode === 'general', r.data.map((n) => n.mode));
+  await call('POST', '/contacts/import', { tags: ['rot'], contacts: [1, 2, 3, 4].map((i) => ({ first_name: 'Rot' + i, phone: '415555080' + i })) });
+  r = await call('POST', '/campaigns', { name: 'Rotating', body: 'Hello {{first_name}}', tag: 'rot', from_number: 'rotate' });
+  await call('POST', '/sms/process');
+  const rotSent = sw('/Messages').filter((m) => /^Hello Rot/.test(m.params.Body));
+  const by = (n) => rotSent.filter((m) => m.params.From === n).length;
+  t('rotation spreads texts evenly across the pool', r.status === 200 && rotSent.length === 4 && by('+14155550300') === 2 && by('+14155550400') === 2, rotSent.map((m) => m.params.From));
+  // a deal's own number
+  r = await call('PUT', '/numbers/rule', { phone_number: '+14155550200', mode: 'deal', deal_id: deal1.id });
+  t('number rule: reserve a number for a deal', r.status === 200, r);
+  r = await call('GET', '/numbers');
+  t('numbers list names the deal', r.data[1].mode === 'deal' && r.data[1].deal_name === '123 Main St', r.data[1]);
+  r = await call('POST', '/contacts', { first_name: 'Deal', last_name: 'Buyer', phone: '415-555-0777' });
+  const dbuyer = r.data;
+  await call('POST', `/deals/${deal1.id}/buyers`, { ids: [dbuyer.id] });
+  r = await call('POST', `/contacts/${dbuyer.id}/messages`, { body: 'About 123 Main St' });
+  t('first text to a deal buyer comes from the deal number', sw('/Messages').pop().params.From === '+14155550200', sw('/Messages').pop());
+  r = await call('POST', '/campaigns', { name: 'Main St blast', body: 'Main St is available', deal: deal1.id, from_number: 'deal' });
+  t('campaign can target a deal and use its number', r.status === 200 && r.data.total >= 1, r);
+  await call('POST', '/sms/process');
+  const dealSent = sw('/Messages').filter((m) => m.params.Body.startsWith('Main St is available'));
+  t('only that deal\'s buyers get it, from the deal number', dealSent.length >= 1 && dealSent.every((m) => m.params.From === '+14155550200') && dealSent.every((m) => m.params.To !== '+14155550101' || deal1), dealSent.map((m) => m.params.To));
+  r = await call('GET', `/contacts?deal=${deal1.id}`);
+  t('contacts can be filtered by deal', r.data.contacts.some((c) => c.id === dbuyer.id), r.data.total);
+  r = await call('POST', '/campaigns', { name: 'No deal picked', body: 'x', from_number: 'deal' });
+  t('"deal number" without a deal is refused', r.status === 400, r);
+  await call('PUT', '/numbers/rule', { phone_number: '+14155550200', mode: 'general' });
+  await call('PUT', '/numbers/rule', { phone_number: '+14155550300', mode: 'general' });
+  await call('PUT', '/numbers/rule', { phone_number: '+14155550400', mode: 'general' });
+
   // lists (pipeline)
   r = await call('PUT', `/contacts/${ann.id}/list`, { list: 'negotiation' });
   t('list: put on Negotiation', r.status === 200 && r.data.status === 'negotiation' && !r.data.dnc, r);

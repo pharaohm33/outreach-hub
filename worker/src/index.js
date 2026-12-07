@@ -52,6 +52,8 @@ const SCHEMA = [
     status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS deal_buyers (
     deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (deal_id, contact_id))`,
+  `CREATE TABLE IF NOT EXISTS number_rules (
+    phone TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'general', deal_id INTEGER)`,
   `CREATE TABLE IF NOT EXISTS recordings (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
     data TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -73,6 +75,10 @@ const COLUMNS = [
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
   ['contacts', 'alt_phones', "TEXT NOT NULL DEFAULT ''"],
+  ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
+  ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
+  ['campaigns', 'from_number', "TEXT NOT NULL DEFAULT ''"], // which of your numbers a campaign sends from ('' = the default number)
+  ['contacts', 'sender', "TEXT NOT NULL DEFAULT ''"], // the number of yours this person last texted or was texted from, so replies come from the same number
 ];
 
 const DEFAULTS = {
@@ -272,7 +278,7 @@ async function telegramTap(env, cq) {
       const list = pick === '-' ? '' : pick;
       const c = await setList(env, cid, list);
       await say(list ? `Moved to ${LIST_SHORT[list]}` : 'Taken off its list');
-      await edit(telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
+      await edit(await alertKeyboard(env, c.id, c.status));
     } else if (kind === 'DM') {
       await say('Pick a deal');
       await edit(await dealKeyboard(env, cid));
@@ -293,17 +299,48 @@ async function telegramTap(env, cq) {
 }
 const appLink = (s, hash) => (s.app_url ? `\n${s.app_url.replace(/#.*$/, '')}#/${hash}` : '');
 
+/* ---------- which of your numbers sends a text ---------- */
+/**
+ * Number rules: 'general' (only used when picked), 'rotate' (in the auto-rotate pool) or 'deal' (reserved for one deal).
+ * A campaign sends from a number you pick, from the rotation pool, or from the number reserved for its deal.
+ * A text to someone you already talk to stays on the number they last used, so a thread never jumps numbers.
+ */
+async function pickSender(env, s, { campaignId, contact, step = 0 }) {
+  const rules = await all(env, 'SELECT phone, mode, deal_id FROM number_rules');
+  const rotate = async () => {
+    const pool = rules.filter((r) => r.mode === 'rotate').map((r) => r.phone);
+    if (!pool.length) return '';
+    if (step > 0 && pool.includes(contact.sender)) return contact.sender; // follow-ups stay on the number that sent the first text
+    const used = await all(env, "SELECT from_number AS p, count(*) AS n FROM messages WHERE direction = 'out' AND from_number != '' AND sent_at > ? GROUP BY from_number", Date.now() - 86400000);
+    const n = Object.fromEntries(used.map((u) => [u.p, u.n]));
+    return pool.slice().sort((a, b) => (n[a] || 0) - (n[b] || 0))[0]; // the number that has sent the fewest in the last 24 hours
+  };
+  if (campaignId) {
+    const ca = await first(env, 'SELECT from_number, deal_id FROM campaigns WHERE id = ?', campaignId);
+    const mode = ca?.from_number || '';
+    if (mode.startsWith('+')) return mode;
+    if (mode === 'deal') return rules.find((r) => r.mode === 'deal' && r.deal_id === ca.deal_id)?.phone || rotate();
+    if (mode === 'rotate') return rotate();
+    return '';
+  }
+  if (contact.sender) return contact.sender;
+  const mine = await dealsOf(env, contact.id);
+  return rules.find((r) => r.mode === 'deal' && mine.includes(r.deal_id))?.phone || '';
+}
+
 /* ---------- SMS sending ---------- */
 async function sendOne(env, msg, contact, s, origin) {
   const params = { To: contact.phone, Body: msg.body, StatusCallback: hookUrl(origin, s, 'sms-status') };
-  if (s.messaging_service_sid) params.MessagingServiceSid = s.messaging_service_sid;
+  const from = await pickSender(env, s, { campaignId: msg.campaign_id, contact, step: msg.step });
+  if (from) params.From = from;
+  else if (s.messaging_service_sid) params.MessagingServiceSid = s.messaging_service_sid;
   else params.From = s.from_number;
   const now = Date.now();
   try {
     const d = await sw(env, 'POST', '/Messages', params);
     const stmts = [
-      prep(env, "UPDATE messages SET status = 'sent', provider_sid = ?, sent_at = ?, error = NULL WHERE id = ?", d.sid, now, msg.id),
-      prep(env, 'UPDATE contacts SET last_message_at = ?, updated_at = ? WHERE id = ?', now, now, contact.id),
+      prep(env, "UPDATE messages SET status = 'sent', provider_sid = ?, sent_at = ?, error = NULL, from_number = ? WHERE id = ?", d.sid, now, from || s.from_number || '', msg.id),
+      prep(env, "UPDATE contacts SET last_message_at = ?, updated_at = ?, sender = CASE WHEN ? != '' THEN ? ELSE sender END WHERE id = ?", now, now, from, from, contact.id),
     ];
     // The next follow-up in the sequence is due `delay` after THIS text actually went out.
     if (msg.campaign_id) stmts.push(prep(env, "UPDATE messages SET send_at = ? + delay_ms WHERE campaign_id = ? AND contact_id = ? AND step = ? AND status = 'queued'", now, msg.campaign_id, contact.id, (msg.step || 0) + 1));
@@ -557,9 +594,10 @@ async function webhook(request, env, url, ctx) {
       c = { id: r.meta.last_row_id, first_name: '', last_name: '' };
     }
     const body = params.Body || (Number(params.NumMedia) ? '[media message]' : '');
+    const toNum = normPhone(params.To) || '';
     const stmts = [
       prep(env, "INSERT INTO messages(contact_id, direction, body, status, provider_sid, created_at) VALUES(?, 'in', ?, 'received', ?, ?)", c.id, body, params.MessageSid || null, now),
-      prep(env, 'UPDATE contacts SET last_message_at = ?, unread = unread + 1, updated_at = ? WHERE id = ?', now, now, c.id),
+      prep(env, "UPDATE contacts SET last_message_at = ?, unread = unread + 1, updated_at = ?, sender = CASE WHEN ? != '' THEN ? ELSE sender END WHERE id = ?", now, now, toNum, toNum, c.id),
     ];
     // Anyone who writes back drops out of follow-up sequences that are set to stop on reply.
     stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status = 'queued' AND step > 0 AND campaign_id IN (SELECT id FROM campaigns WHERE stop_on_reply = 1)", c.id));
@@ -574,7 +612,7 @@ async function webhook(request, env, url, ctx) {
     await env.DB.batch(stmts);
     if (s.tg_texts) {
       const stop = OPT_OUT.test(body);
-      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${appLink(s, 'inbox?c=' + c.id)}`, await alertKeyboard(env, c.id, c.status));
+      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
     }
     return cxml(reply);
   }
@@ -728,6 +766,7 @@ function contactFilter(q) {
   }
   if (q.tag) { w.push('instr(tags, ?) > 0'); b.push(`,${String(q.tag).toLowerCase()},`); }
   if (q.status) { w.push('status = ?'); b.push(q.status); }
+  if (q.deal) { w.push('id IN (SELECT contact_id FROM deal_buyers WHERE deal_id = ?)'); b.push(Number(q.deal)); }
   return { where: w.length ? 'WHERE ' + w.join(' AND ') : '', b };
 }
 
@@ -744,11 +783,23 @@ async function swRegistry(env, path) {
   if (!r.ok) throw new ApiError(502, `SignalWire registry answered ${r.status}.`);
   return r.json();
 }
-async function listNumbers(env) {
+async function listNumbers(env, s, origin) {
   const d = await sw(env, 'GET', '/IncomingPhoneNumbers?PageSize=100');
   const list = d.incoming_phone_numbers || d.data || [];
-  return list.map((n) => ({ sid: n.sid || n.id, phone_number: n.phone_number || n.number, name: n.friendly_name || n.name || '', sms: n.capabilities ? !!n.capabilities.sms : true, voice: n.capabilities ? !!n.capabilities.voice : true }));
+  return list.map((n) => {
+    const phone = n.phone_number || n.number;
+    const smsUrl = n.sms_url || n.message_request_url || '';
+    return {
+      sid: n.sid || n.id, phone_number: phone, name: n.friendly_name || n.name || '', sms: n.capabilities ? !!n.capabilities.sms : true, voice: n.capabilities ? !!n.capabilities.voice : true,
+      // "connected" = its incoming-text webhook already points at this Worker.
+      connected: !!origin && smsUrl.startsWith(`${origin}/hook/sms`), is_default: !!s && phone === s.from_number,
+    };
+  });
 }
+/** Points a number's incoming text and call webhooks at this Worker. */
+const wireNumber = (env, s, origin, sid) => sw(env, 'POST', `/IncomingPhoneNumbers/${sid}`, {
+  SmsUrl: hookUrl(origin, s, 'sms'), SmsMethod: 'POST', VoiceUrl: hookUrl(origin, s, 'inbound-call'), VoiceMethod: 'POST',
+});
 
 /** Reads brand, campaign and number-assignment states and boils them down to one overall stage. */
 async function registrationStatus(env, s) {
@@ -852,7 +903,38 @@ const ROUTES = [
   }],
 
   // One-click wiring: point the number's text and call webhooks at this Worker and remember your own phone.
-  ['GET', /^\/numbers$/, async ({ env }) => listNumbers(env)],
+  ['GET', /^\/numbers$/, async ({ env, origin }) => {
+    const rules = new Map((await all(env, 'SELECT r.phone, r.mode, r.deal_id, d.name AS deal_name FROM number_rules r LEFT JOIN deals d ON d.id = r.deal_id')).map((r) => [r.phone, r]));
+    return (await listNumbers(env, await getSettings(env), origin)).map((n) => ({ ...n, mode: rules.get(n.phone_number)?.mode || 'general', deal_id: rules.get(n.phone_number)?.deal_id ?? null, deal_name: rules.get(n.phone_number)?.deal_name || '' }));
+  }],
+  // How a number is used: only when picked (general), in the auto-rotate pool, or reserved for one deal.
+  ['PUT', /^\/numbers\/rule$/, async ({ env, body, origin }) => {
+    const s = await getSettings(env);
+    const phone = normPhone(body.phone_number);
+    const n = phone && (await listNumbers(env, s, origin)).find((x) => x.phone_number === phone);
+    if (!n) throw new ApiError(400, 'That number is not on your SignalWire project. Press Scan again.');
+    const mode = String(body.mode || 'general');
+    if (!['general', 'rotate', 'deal'].includes(mode)) throw new ApiError(400, 'Unknown number use');
+    let dealId = null;
+    if (mode === 'deal') {
+      dealId = Number(body.deal_id);
+      if (!dealId || !(await first(env, 'SELECT id FROM deals WHERE id = ?', dealId))) throw new ApiError(400, 'Pick a deal for this number');
+    }
+    if (mode !== 'general') {
+      if (!n.sms) throw new ApiError(400, `${prettyPhone(phone)} cannot send texts.`);
+      if (!n.connected && !n.is_default) await wireNumber(env, s, origin, n.sid);
+    }
+    await run(env, 'INSERT INTO number_rules(phone, mode, deal_id) VALUES(?, ?, ?) ON CONFLICT(phone) DO UPDATE SET mode = excluded.mode, deal_id = excluded.deal_id', phone, mode, dealId);
+    return { ok: true };
+  }],
+  // Hook up an extra number so texts and calls to it reach this app. Does not change your default sending number.
+  ['POST', /^\/numbers\/connect$/, async ({ env, body, origin }) => {
+    const s = await getSettings(env);
+    const n = (await listNumbers(env, s, origin)).find((x) => x.sid === body.phone_sid);
+    if (!n) throw new ApiError(400, 'That number is not on your SignalWire project. Press Scan again.');
+    await wireNumber(env, s, origin, n.sid);
+    return { ok: true, phone_number: n.phone_number };
+  }],
   ['POST', /^\/setup$/, async ({ env, body, origin }) => {
     const phone = normPhone(body.phone_number);
     const agent = normPhone(body.agent_phone);
@@ -860,10 +942,7 @@ const ROUTES = [
     if (!agent) throw new ApiError(400, 'Enter your own cell phone number (the dialer will call you there).');
     if (agent === phone) throw new ApiError(400, 'Your own phone must be different from the SignalWire number.');
     const s = await getSettings(env);
-    await sw(env, 'POST', `/IncomingPhoneNumbers/${body.phone_sid}`, {
-      SmsUrl: hookUrl(origin, s, 'sms'), SmsMethod: 'POST',
-      VoiceUrl: hookUrl(origin, s, 'inbound-call'), VoiceMethod: 'POST',
-    });
+    await wireNumber(env, s, origin, body.phone_sid);
     await saveSettings(env, { from_number: phone, agent_phone: agent, public_url: origin });
     return { ok: true, from_number: phone };
   }],
@@ -1073,7 +1152,7 @@ const ROUTES = [
       (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step > 0 AND status IN ('sent', 'delivered')) AS followups_sent,
       (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND r.contact_id IN (SELECT contact_id FROM messages WHERE campaign_id = ca.id AND sent_at IS NOT NULL) AND r.created_at >= ca.created_at) AS replies
       FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`)],
-  ['POST', /^\/campaigns$/, async ({ env, body }) => {
+  ['POST', /^\/campaigns$/, async ({ env, body, origin }) => {
     const name = String(body.name || '').trim() || 'Campaign';
     let text = String(body.body || '').trim();
     if (!text) throw new ApiError(400, 'Write the message first');
@@ -1082,8 +1161,27 @@ const ROUTES = [
     if (body.append_footer ?? s.append_footer) {
       if (s.sms_footer && !text.toLowerCase().includes('stop')) text += '\n' + s.sms_footer;
     }
-    const f = contactFilter({ tag: body.tag, status: body.status });
-    const where = (f.where ? f.where.replace(/^WHERE /, 'WHERE c.sms_opt_out = 0 AND ').replace(/\b(tags|status)\b/g, 'c.$1') : 'WHERE c.sms_opt_out = 0');
+    // A campaign can send from any of your numbers. A number that is not hooked up yet gets hooked up now.
+    let fromNum = '';
+    let dealId = null;
+    if (body.deal) { dealId = Number(body.deal); need(await first(env, 'SELECT id FROM deals WHERE id = ?', dealId), 'Deal not found'); }
+    if (body.from_number === 'rotate') {
+      if (!(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'rotate'"))) throw new ApiError(400, 'No numbers are in the auto-rotate pool yet. Set that on each number in Settings.');
+      fromNum = 'rotate';
+    } else if (body.from_number === 'deal') {
+      if (!dealId) throw new ApiError(400, 'Pick the deal first, so its number can be used.');
+      if (!(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'deal' AND deal_id = ?", dealId)) && !(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'rotate'"))) throw new ApiError(400, 'No number is reserved for that deal yet. Set that on a number in Settings.');
+      fromNum = 'deal';
+    } else if (body.from_number && normPhone(body.from_number) !== s.from_number) {
+      const want = normPhone(body.from_number);
+      const n = want && (await listNumbers(env, s, origin)).find((x) => x.phone_number === want);
+      if (!n) throw new ApiError(400, 'That number is not on your SignalWire project. Press Scan for new numbers and pick it again.');
+      if (!n.sms) throw new ApiError(400, `${prettyPhone(want)} cannot send texts.`);
+      if (!n.connected) await wireNumber(env, s, origin, n.sid);
+      fromNum = want;
+    }
+    const f = contactFilter({ tag: body.tag, status: body.status, deal: dealId });
+    const where = (f.where ? f.where.replace(/^WHERE /, 'WHERE c.sms_opt_out = 0 AND ').replace(/\b(tags|status|id)\b/g, 'c.$1') : 'WHERE c.sms_opt_out = 0');
     const now = Date.now();
     const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400)); // 0 = no drip, send in fast batches
     const withFooter = (b) => (body.append_footer ?? s.append_footer) && s.sms_footer && !b.toLowerCase().includes('stop') ? b + '\n' + s.sms_footer : b;
@@ -1094,8 +1192,8 @@ const ROUTES = [
       if (!fu.body) throw new ApiError(400, 'Every follow-up needs a message.');
       if (!(fu.delay_ms >= 60000) || fu.delay_ms > 90 * 86400000) throw new ApiError(400, 'Follow-up delays must be between 1 minute and 90 days.');
     }
-    const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?)',
-      name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`].filter(Boolean).join(' ') || 'all', 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now);
+    const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
+      name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`, dealId && `deal:${dealId}`].filter(Boolean).join(' ') || 'all', 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now, fromNum, dealId);
     const id = created.meta.last_row_id;
     const sendAt = drip ? `${now} + (ROW_NUMBER() OVER (ORDER BY c.id) - 1) * ${drip * 1000}` : `${now}`;
     const ins = await run(env, `INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, send_at)

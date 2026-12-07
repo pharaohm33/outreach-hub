@@ -1,5 +1,5 @@
 import { get, post, qs } from '../api.js';
-import { $, esc, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, STATUS_LABELS } from '../util.js';
+import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer;
 const UNITS = [[1, 'minutes'], [60, 'hours'], [1440, 'days']];
@@ -22,8 +22,8 @@ const fmtSpan = (sec) => (sec < 90 ? `${Math.round(sec)} seconds` : sec < 5400 ?
 const STATUS_BADGE = { running: 'green', paused: '', done: '', cancelled: 'red' };
 
 async function refreshAudience() {
-  const tag = $('#tag', root).value, status = $('#status', root).value;
-  const r = await get('/contacts' + qs({ tag, status, limit: 1 }));
+  const tag = $('#tag', root).value, status = $('#status', root).value, deal = $('#deal', root).value;
+  const r = await get('/contacts' + qs({ tag, status, deal, limit: 1 }));
   st.audience = r.total;
   st.sample = r.contacts[0] || { first_name: 'Alex', company: 'Acme' };
   renderPreview();
@@ -45,6 +45,31 @@ function renderPreview() {
   $('#aud', root).textContent = st.audience == null ? '' : `${st.audience.toLocaleString()} contact${st.audience === 1 ? '' : 's'} match (anyone who replied STOP is skipped automatically)`;
 }
 
+/** Fills the "Send from" menu with every number on the SignalWire account. A number not connected yet is hooked up when the campaign is created. */
+async function loadNumbers(announce) {
+  const sel = $('#from', root);
+  if (!sel) return;
+  const keep = sel.value;
+  try {
+    const nums = (await get('/numbers')).filter((n) => n.sms);
+    const def = nums.find((n) => n.is_default);
+    const pool = nums.filter((n) => n.mode === 'rotate').length;
+    const use = (n) => (n.mode === 'rotate' ? ' - in rotation' : n.mode === 'deal' ? ` - reserved for ${n.deal_name}` : '');
+    sel.innerHTML = `<option value="">${def ? `Default: ${esc(fmtPhone(def.phone_number))}` : 'Default number'}</option>`
+      + (pool ? `<option value="rotate">Auto-rotate (${pool} number${pool === 1 ? '' : 's'}, spread evenly)</option>` : '')
+      + '<option value="deal">The chosen deal\'s own number</option>'
+      + nums.filter((n) => !n.is_default).map((n) => `<option value="${esc(n.phone_number)}">${esc(fmtPhone(n.phone_number))}${n.name ? ' (' + esc(n.name) + ')' : ''}${n.connected ? '' : ' - new, will be connected'}${esc(use(n))}</option>`).join('');
+    if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+    if (announce) {
+      const fresh = nums.filter((n) => !n.is_default && !n.connected).length;
+      toast(fresh ? `Found ${fresh} new number${fresh === 1 ? '' : 's'}. Pick it under Send from.` : `${nums.length} number${nums.length === 1 ? '' : 's'} found, nothing new.`, 'success');
+    }
+  } catch (e) {
+    sel.innerHTML = '<option value="">Default number</option>';
+    if (announce) toast(e.message, 'error');
+  }
+}
+
 async function loadList() {
   const list = await get('/campaigns');
   const el = $('#list', root);
@@ -53,7 +78,7 @@ async function loadList() {
     const pct = (n) => (c.total ? (n / c.total) * 100 : 0);
     return `<div class="card" style="margin-bottom:12px">
       <div class="row"><strong>${esc(c.name)}</strong><span class="badge ${STATUS_BADGE[c.status] ?? ''}">${esc(c.status)}</span><span class="spacer"></span><span class="muted small">${fmtDateTime(c.created_at)}</span></div>
-      <div class="muted small" style="margin:4px 0 8px">Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
+      <div class="muted small" style="margin:4px 0 8px">${c.from_number ? `From ${c.from_number === 'rotate' ? 'auto-rotate' : c.from_number === 'deal' ? "the deal's number" : esc(fmtPhone(c.from_number))} &middot; ` : ''}Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
       <div class="progress" title="${c.sent} sent, ${c.queued} queued, ${c.failed} failed"><i style="width:${pct(c.sent)}%"></i><i class="f" style="width:${pct(c.failed)}%"></i><i class="q" style="width:${pct(c.queued)}%"></i></div>
       <div class="row small muted" style="margin-top:8px"><span>${c.total} total</span><span>${c.sent} sent</span><span>${c.delivered} delivered</span><span>${c.queued} waiting</span><span>${c.failed} failed</span>${c.followup_count ? `<span>${c.followups_sent} follow-ups sent</span><span>${c.followups_waiting} scheduled</span>` : ''}<span><strong>${c.replies} replied</strong></span>
         <span class="spacer"></span>
@@ -94,7 +119,7 @@ async function launch() {
   btn.disabled = true;
   try {
     const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip,
-      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked });
+      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, from_number: $('#from', root).value, deal: $('#deal', root).value || undefined });
     toast(`${r.total} texts queued`, 'success');
     post('/sms/process').catch(() => {});
     $('#body', root).value = '';
@@ -111,6 +136,7 @@ export default {
     st = { audience: null, sample: null };
     const s = c.status.settings;
     const tags = await get('/tags');
+    const deals = (await get('/deals').catch(() => [])).filter((d) => d.status === 'active');
     root.innerHTML = `
       <div class="page-head"><div><h1>SMS Campaigns</h1><div class="sub">Bulk texts that send in the background, even with this page closed</div></div>
         <button class="btn" data-act="process" title="Sends whatever is due right now">Send what is due now</button></div>
@@ -119,8 +145,10 @@ export default {
         <div class="card">
           <h2>New campaign</h2>
           <label>Name<input id="name" placeholder="October promo"></label>
+          <label>Send from <span class="muted small">(your numbers)</span><div class="row" style="gap:6px"><select id="from" style="flex:1"></select><button type="button" class="btn sm" data-act="scan-nums" title="Look for numbers you just added in SignalWire">Scan</button></div></label>
           <div class="field-row">
-            <label>Tag<select id="tag"><option value="">Everyone</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
+            <label>Deal <span class="muted small">(only that deal's buyers)</span><select id="deal"><option value="">Any</option>${deals.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></label>
+          <label>Tag<select id="tag"><option value="">Everyone</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
             <label>Status<select id="status"><option value="">Any</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           </div>
           <div class="muted small" id="aud" style="margin:-6px 0 12px"></div>
@@ -149,6 +177,7 @@ export default {
       const act = b.dataset.act;
       try {
         if (act === 'launch') await launch();
+        else if (act === 'scan-nums') { b.disabled = true; await loadNumbers(true); b.disabled = false; }
         else if (act === 'add-fu') {
           const n = root.querySelectorAll('.fu').length;
           if (n >= 5) return toast('Up to 5 follow-ups per campaign.', 'error');
@@ -175,8 +204,8 @@ export default {
       } catch (err) { toast(err.message, 'error'); }
     };
     root.oninput = (e) => { if (['body', 'footer', 'drip', 'drip-s'].includes(e.target.id)) renderPreview(); };
-    root.onchange = (e) => { if (e.target.id === 'tag' || e.target.id === 'status') refreshAudience().catch((x) => toast(x.message, 'error')); };
-    await Promise.all([refreshAudience(), loadList()]);
+    root.onchange = (e) => { if (e.target.id === 'tag' || e.target.id === 'status' || e.target.id === 'deal') refreshAudience().catch((x) => toast(x.message, 'error')); };
+    await Promise.all([refreshAudience(), loadList(), loadNumbers(false)]);
   },
   unmount() { clearTimeout(timer); root.onclick = root.oninput = root.onchange = null; },
 };
