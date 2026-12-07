@@ -110,6 +110,8 @@ Every contact can sit on one **list**: Do Not Call, Non-Responsive Buyer, Buyer 
 
 A **deal** is a named group of buyers for one property (**More > Deals**). Add buyers by searching, or add everyone on a list at once. A buyer can be on several deals, and each deal shows where every buyer stands. Telegram alerts also have an **Add to a deal** button.
 
+**Deals sync with sendmybuyer.com.** The browser agent (`./run.sh hub install` in the browser-agent folder) reads the site's deals every 10 minutes and posts only each deal's id, code, city, state, status, type and price to `POST /api/deals/sync` (never the address or source link). A new Active listing becomes a deal named like `AZ-3 · Tucson, AZ` (tagged SendMyBuyer); a deal that goes Dead or Sold on the site is closed here, and reopened if it goes Active again. A deal you closed or renamed yourself is left alone until the site changes it, and nothing is ever deleted. The Deals screen shows when it last synced.
+
 For the Telegram buttons to work, press **Send test alert** once in Settings after deploying. That tells Telegram to send button taps to your Worker.
 
 ## Several numbers

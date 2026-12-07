@@ -683,6 +683,36 @@ try {
   r = await call('POST', '/contacts/bulk', { ids: [bob.id], action: 'delete' });
   r = await call('GET', '/contacts');
   t('bulk delete', !r.data.contacts.some((c) => c.id === bob.id));
+
+  // sendmybuyer.com deal sync
+  const smbA = { id: 'uuid-a', code: 'AZ-3', city: 'Tucson', state: 'AZ', status: 'Active', type: 'SFH', price: 185000 };
+  const smbB = { id: 'uuid-b', code: 'FL-3', city: 'Tampa', state: 'FL', status: 'Dead' };
+  r = await call('POST', '/deals/sync', { deals: 'nope' });
+  t('sync: needs a list of deals', r.status === 400, r);
+  r = await call('POST', '/deals/sync', { deals: [smbA, smbB, { code: 'X' }] });
+  t('sync: new live deal created, dead never-seen deal and id-less row skipped', r.status === 200 && r.data.created === 1 && r.data.skipped === 2, r.data);
+  r = await call('GET', '/deals');
+  const sd = r.data.find((d) => d.smb_id === 'uuid-a');
+  t('sync: named code + city, notes carry type and price, open', sd && sd.name === 'AZ-3 · Tucson, AZ' && sd.status === 'active' && sd.notes === 'SFH · Asking $185,000', sd);
+  t('sync: dead never-seen deal did not appear', !r.data.some((d) => d.smb_id === 'uuid-b'), r.data.map((d) => d.name));
+  r = await call('POST', '/deals/sync', { deals: [smbA] });
+  t('sync: same data again changes nothing and makes no duplicate', r.data.unchanged === 1 && r.data.created === 0 && (await call('GET', '/deals')).data.filter((d) => d.smb_id === 'uuid-a').length === 1, r.data);
+  r = await call('POST', '/deals/sync', { deals: [{ ...smbA, status: 'Dead' }] });
+  t('sync: site marks it dead, the hub deal closes', r.data.closed === 1 && (await call('GET', `/deals/${sd.id}`)).data.deal.status === 'closed', r.data);
+  await call('PUT', `/deals/${sd.id}`, { status: 'active' });
+  r = await call('POST', '/deals/sync', { deals: [{ ...smbA, status: 'Dead' }] });
+  t('sync: a deal you reopened yourself stays open while the site status has not changed', r.data.closed === 0 && (await call('GET', `/deals/${sd.id}`)).data.deal.status === 'active', r.data);
+  r = await call('POST', '/deals/sync', { deals: [smbA] });
+  r = await call('POST', '/deals/sync', { deals: [{ ...smbA, status: 'Sold' }] });
+  t('sync: any non-Active site status closes it', r.data.closed === 1, r.data);
+  r = await call('POST', '/deals/sync', { deals: [smbA] });
+  t('sync: back to Active on the site reopens it', r.data.reopened === 1 && (await call('GET', `/deals/${sd.id}`)).data.deal.status === 'active', r.data);
+  await call('PUT', `/deals/${sd.id}`, { name: 'My own name' });
+  r = await call('POST', '/deals/sync', { deals: [{ ...smbA, city: 'Phoenix' }] });
+  t('sync: a name you changed is kept', r.data.renamed === 0 && (await call('GET', `/deals/${sd.id}`)).data.deal.name === 'My own name', r.data);
+  r = await call('GET', '/settings');
+  t('sync: remembers when it last ran', r.data.smb_synced_at > 0, r.data.smb_synced_at);
+  await call('DELETE', `/deals/${sd.id}`);
 } catch (e) {
   fail++;
   out.textContent += 'EXCEPTION ' + (e.stack || e) + '\n';

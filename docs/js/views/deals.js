@@ -8,12 +8,16 @@ const BUYER_LISTS = LISTS.filter((k) => k !== 'dnc');
 async function loadList() {
   st.deals = await get('/deals');
   renderList();
+  // when the browser agent last brought the deals in step with sendmybuyer.com
+  const s = await get('/settings').catch(() => ({}));
+  const el = $('#synced', root);
+  if (el) el.textContent = s.smb_synced_at ? `Synced with SendMyBuyer ${timeAgo(s.smb_synced_at)}` : 'Not synced with SendMyBuyer yet';
 }
 
 function renderList() {
   const open = st.deals.filter((d) => d.status === 'active'), done = st.deals.filter((d) => d.status !== 'active');
   const card = (d) => `<div class="card clickable" data-act="open" data-id="${d.id}" style="margin-bottom:12px;cursor:pointer">
-      <div class="row"><strong>${esc(d.name)}</strong>${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}<span class="spacer"></span>
+      <div class="row"><strong>${esc(d.name)}</strong>${d.smb_id ? '<span class="badge s-voicemailed">SendMyBuyer</span>' : ''}${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}<span class="spacer"></span>
       <span class="muted small">${d.buyers} buyer${d.buyers === 1 ? '' : 's'} &middot; ${d.engaged} engaged</span></div>
       ${d.notes ? `<div class="muted small" style="margin-top:6px">${esc(d.notes)}</div>` : ''}</div>`;
   $('#body', root).innerHTML = (open.length ? open.map(card).join('') : '<div class="card empty">No deals yet. Press New deal, name it after the property, then add buyers to it.</div>')
@@ -107,7 +111,7 @@ export default {
   async mount(r, c, params) {
     root = r; ctx = c;
     st = { deals: [], deal: null, buyers: [] };
-    root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div></div><button class="btn primary" data-act="new">New deal</button></div><div id="body"></div>`;
+    root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div><div class="sub" id="synced"></div></div><button class="btn primary" data-act="new">New deal</button></div><div id="body"></div>`;
     root.onclick = onClick;
     root.onchange = async (e) => {
       if (!e.target.matches('select[data-act=pick]')) return;

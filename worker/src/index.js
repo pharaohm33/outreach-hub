@@ -79,6 +79,8 @@ const COLUMNS = [
   ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
   ['campaigns', 'from_number', "TEXT NOT NULL DEFAULT ''"], // which of your numbers a campaign sends from ('' = the default number)
   ['contacts', 'sender', "TEXT NOT NULL DEFAULT ''"], // the number of yours this person last texted or was texted from, so replies come from the same number
+  // deals that came from sendmybuyer.com: its DealID, plus the name and status last synced (so a rename or manual close of yours is not undone)
+  ['deals', 'smb_id', "TEXT NOT NULL DEFAULT ''"], ['deals', 'smb_name', "TEXT NOT NULL DEFAULT ''"], ['deals', 'smb_status', "TEXT NOT NULL DEFAULT ''"],
 ];
 
 const DEFAULTS = {
@@ -433,6 +435,42 @@ async function setList(env, id, list) {
   await env.DB.batch(stmts);
   return contactOut(await getContact(env, c.id));
 }
+/** Keep deals in step with sendmybuyer.com. The browser agent posts each deal's id, code, city, state, status (and type, price); nothing else (no address, no source link).
+ *  New live deal -> new hub deal. Site status changes -> the hub deal closes or reopens. A deal you closed or renamed yourself stays that way until the site changes it again.
+ *  A deal never seen that is already off the market is skipped, so old dead deals do not fill the list. Nothing is ever deleted. */
+async function syncSmbDeals(env, list) {
+  const out = { created: 0, renamed: 0, closed: 0, reopened: 0, unchanged: 0, skipped: 0 };
+  const clip = (v, n) => String(v ?? '').trim().slice(0, n);
+  for (const d of list) {
+    const id = clip(d && d.id, 64);
+    if (!id) { out.skipped++; continue; }
+    const live = clip(d.status, 20).toLowerCase() === 'active', want = live ? 'active' : 'closed';
+    const name = [clip(d.code, 40), [clip(d.city, 60), clip(d.state, 20)].filter(Boolean).join(', ')].filter(Boolean).join(' · ') || id.slice(0, 8);
+    const row = await first(env, 'SELECT * FROM deals WHERE smb_id = ?', id);
+    if (!row) {
+      if (!live) { out.skipped++; continue; }
+      const price = Number(d.price) > 0 ? `Asking $${Math.round(Number(d.price)).toLocaleString('en-US')}` : '';
+      await run(env, 'INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status) VALUES(?, ?, ?, ?, ?, ?, ?)',
+        name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active');
+      out.created++;
+      continue;
+    }
+    const sets = [], b = [];
+    if (name !== row.smb_name) {
+      if (row.name === row.smb_name) { sets.push('name = ?'); b.push(name); out.renamed++; }
+      sets.push('smb_name = ?'); b.push(name);
+    }
+    if (want !== row.smb_status) {
+      sets.push('smb_status = ?'); b.push(want);
+      if (row.status !== want) { sets.push('status = ?'); b.push(want); out[live ? 'reopened' : 'closed']++; }
+    }
+    if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, row.id);
+    else out.unchanged++;
+  }
+  await saveSettings(env, { smb_synced_at: Date.now() });
+  return out;
+}
+
 /** Deals: a named group of buyers (a property you are selling). A buyer can be on many deals. */
 const dealsOf = async (env, contactId) => (await all(env, 'SELECT deal_id FROM deal_buyers WHERE contact_id = ?', contactId)).map((r) => r.deal_id);
 async function setDealMember(env, dealId, contactId, on) {
@@ -1080,6 +1118,11 @@ const ROUTES = [
     if (!name) throw new ApiError(400, 'Give the deal a name, like the property address');
     const r = await run(env, 'INSERT INTO deals(name, notes, created_at) VALUES(?, ?, ?)', name, String(body.notes || ''), Date.now());
     return first(env, 'SELECT *, 0 AS buyers, 0 AS engaged FROM deals WHERE id = ?', r.meta.last_row_id);
+  }],
+  ['POST', /^\/deals\/sync$/, async ({ env, body }) => {
+    if (!Array.isArray(body.deals)) throw new ApiError(400, 'Send {"deals": [...]}');
+    if (body.deals.length > 1000) throw new ApiError(400, 'Too many deals in one sync');
+    return syncSmbDeals(env, body.deals);
   }],
   ['GET', /^\/deals\/(\d+)$/, async ({ env, args }) => ({
     deal: need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'),
