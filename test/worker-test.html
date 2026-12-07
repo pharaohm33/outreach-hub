@@ -713,6 +713,12 @@ try {
   r = await call('GET', '/settings');
   t('sync: remembers when it last ran', r.data.smb_synced_at > 0, r.data.smb_synced_at);
   await call('DELETE', `/deals/${sd.id}`);
+  r = await call('GET', '/settings');
+  t('sync on open: off by default', r.data.smb_sync_on_open === false, r.data.smb_sync_on_open);
+  r = await call('PUT', '/settings', { smb_sync_on_open: true });
+  r = await call('GET', '/settings');
+  t('sync on open: can be turned on, other settings untouched', r.data.smb_sync_on_open === true && r.data.drip_seconds > 0, r.data.smb_sync_on_open);
+  await call('PUT', '/settings', { smb_sync_on_open: false });
 } catch (e) {
   fail++;
   out.textContent += 'EXCEPTION ' + (e.stack || e) + '\n';

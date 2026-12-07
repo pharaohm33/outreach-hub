@@ -147,6 +147,7 @@ async function enter() {
   ctx.refreshRegistration().catch(() => {}); // does not hold up the page
   await route();
   pollUnread();
+  import('./dealsync.js').then((m) => m.autoSync()).catch(() => {}); // only does anything if you turned on "sync deals when I open the hub"
   return true;
 }
 

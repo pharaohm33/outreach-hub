@@ -12,6 +12,8 @@ async function loadList() {
   const s = await get('/settings').catch(() => ({}));
   const el = $('#synced', root);
   if (el) el.textContent = s.smb_synced_at ? `Synced with SendMyBuyer ${timeAgo(s.smb_synced_at)}` : 'Not synced with SendMyBuyer yet';
+  const box = $('#smb-auto', root);
+  if (box) box.checked = !!s.smb_sync_on_open;
 }
 
 function renderList() {
@@ -61,7 +63,14 @@ async function onClick(e) {
   if (!b || b.tagName === 'SELECT') return;
   const act = b.dataset.act, id = Number(b.dataset.id);
   try {
-    if (act === 'new') {
+    if (act === 'sync') {
+      b.disabled = true; b.textContent = 'Syncing...';
+      const { syncNow, summary } = await import('../dealsync.js');
+      const res = await syncNow();
+      b.disabled = false; b.textContent = 'Sync now';
+      if (!res.ok) toast(res.error, 'error');
+      else { const sum = summary(res); toast(sum ? 'SendMyBuyer deals: ' + sum : 'Deals are already up to date'); await loadList(); }
+    } else if (act === 'new') {
       const m = modal({ title: 'New deal', body: dealForm(), actions: [{ label: 'Cancel' }, { label: 'Create', kind: 'primary', onClick: async () => {
         const d = await post('/deals', { name: $('#dn', m.el).value, notes: $('#dt', m.el).value });
         await openDeal(d.id);
@@ -111,9 +120,14 @@ export default {
   async mount(r, c, params) {
     root = r; ctx = c;
     st = { deals: [], deal: null, buyers: [] };
-    root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div><div class="sub" id="synced"></div></div><button class="btn primary" data-act="new">New deal</button></div><div id="body"></div>`;
+    root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div><div class="sub" id="synced"></div></div><div class="row"><button class="btn" data-act="sync">Sync now</button><button class="btn primary" data-act="new">New deal</button></div></div>
+      <label class="inline small" style="display:flex;margin-bottom:12px"><input type="checkbox" id="smb-auto"> Sync with SendMyBuyer when I open the hub (needs the deal helper on your Mac)</label><div id="body"></div>`;
     root.onclick = onClick;
     root.onchange = async (e) => {
+      if (e.target.id === 'smb-auto') {
+        try { await put('/settings', { smb_sync_on_open: e.target.checked }); toast(e.target.checked ? 'Deals will sync when you open the hub' : 'Deals will not sync by themselves'); } catch (err) { e.target.checked = !e.target.checked; toast(err.message, 'error'); }
+        return;
+      }
       if (!e.target.matches('select[data-act=pick]')) return;
       try { await put(`/contacts/${e.target.dataset.id}/list`, { list: e.target.value }); await openDeal(st.deal.id); toast('List updated'); } catch (err) { toast(err.message, 'error'); await openDeal(st.deal.id); }
     };

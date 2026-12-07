@@ -93,7 +93,7 @@ const DEFAULTS = {
   inbound_screen: true, inbound_ring_seconds: 20, inbound_greeting_id: '',
   inbound_greeting_text: 'Sorry, I cannot take your call right now. Please leave a message after the beep, or send a text.',
   // Telegram alerts (needs the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID secrets)
-  tg_texts: true, tg_voicemails: true, tg_missed: true, app_url: '',
+  tg_texts: true, tg_voicemails: true, tg_missed: true, app_url: '', smb_sync_on_open: false,
   // internal, never sent to the browser
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
@@ -103,6 +103,7 @@ const SETTING_TYPES = {
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
+  smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
