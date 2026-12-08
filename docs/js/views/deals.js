@@ -16,12 +16,32 @@ async function loadList() {
   if (box) box.checked = !!s.smb_sync_on_open;
 }
 
+/** The site's buyer-profit summary for a deal (copied from the listing, words as the listing wrote them). Only you see the hub, like the site's admin screens. */
+function numbers(d) { try { return d.smb_numbers ? JSON.parse(d.smb_numbers) : null; } catch { return null; } }
+function numbersHtml(d) {
+  const n = numbers(d);
+  if (!n) return '';
+  const bits = [[n.flipper, n.landlord].filter(Boolean).join(' · '),
+    n.flip_profit_pct != null ? `Flip: ${n.flip_result || ''} ${n.flip_profit_pct}% of ARV${n.flip_profit != null ? ' ($' + Math.round(n.flip_profit).toLocaleString('en-US') + ')' : ''}`.replace('  ', ' ') : '',
+    n.rental_cap_rate != null ? `Rental: ${n.rental_result || ''} ${n.rental_cap_rate}% cap rate${n.rental_cash_flow_month != null ? ' (' + (n.rental_cash_flow_month < 0 ? '-' : '') + '$' + Math.abs(Math.round(n.rental_cash_flow_month)).toLocaleString('en-US') + ' a month)' : ''}`.replace('  ', ' ') : '',
+    n.exit_risk ? `Exit risk ${n.exit_risk}` : '', n.listed ? `Listed ${n.listed}` : ''].filter(Boolean);
+  return bits.length ? `<div class="small" style="margin-top:6px"><span class="badge">Buyer profit check</span> ${bits.map(esc).join(' &nbsp;|&nbsp; ')}</div>` : '';
+}
+// best deals first: the order is by the flip profit (% of ARV) or the rental cap rate; a deal without that number goes last
+const ORDERS = { new: null, listed: (d) => { const v = numbers(d)?.listed_days; return typeof v === 'number' ? -v : undefined; }, flip: (d) => numbers(d)?.flip_profit_pct, rental: (d) => numbers(d)?.rental_cap_rate };
+function inOrder(list) {
+  const key = ORDERS[st.order];
+  if (!key) return list;
+  const val = (d) => { const v = key(d); return typeof v === 'number' ? v : -Infinity; };
+  return list.slice().sort((a, b) => val(b) - val(a));
+}
+
 function renderList() {
-  const open = st.deals.filter((d) => d.status === 'active'), done = st.deals.filter((d) => d.status !== 'active');
+  const open = inOrder(st.deals.filter((d) => d.status === 'active')), done = st.deals.filter((d) => d.status !== 'active');
   const card = (d) => `<div class="card clickable" data-act="open" data-id="${d.id}" style="margin-bottom:12px;cursor:pointer">
       <div class="row"><strong>${esc(d.name)}</strong>${d.smb_id ? '<span class="badge s-voicemailed">SendMyBuyer</span>' : ''}${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}<span class="spacer"></span>
       <span class="muted small">${d.buyers} buyer${d.buyers === 1 ? '' : 's'} &middot; ${d.engaged} engaged</span></div>
-      ${d.notes ? `<div class="muted small" style="margin-top:6px">${esc(d.notes)}</div>` : ''}</div>`;
+      ${d.notes ? `<div class="muted small" style="margin-top:6px">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}</div>`;
   $('#body', root).innerHTML = (open.length ? open.map(card).join('') : '<div class="card empty">No deals yet. Press New deal, name it after the property, then add buyers to it.</div>')
     + (done.length ? `<h2 style="margin:20px 0 10px">Closed deals</h2>${done.map(card).join('')}` : '');
 }
@@ -43,7 +63,7 @@ function renderDeal() {
       <button class="btn sm" data-act="toggle">${d.status === 'active' ? 'Close deal' : 'Reopen deal'}</button>
       <button class="btn sm danger" data-act="delete">Delete</button></div>
     <div class="card" style="margin-bottom:12px"><h2 style="margin:0">${esc(d.name)} ${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}</h2>
-      ${d.notes ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap">${esc(d.notes)}</div>` : ''}
+      ${d.notes ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}
       <div class="muted small" style="margin-top:8px">${buyers.length} buyer${buyers.length === 1 ? '' : 's'}${summary ? ' &middot; ' + summary : ''}</div>
       <div class="row" style="margin-top:12px"><button class="btn primary sm" data-act="add-list">Add buyers from a list</button><button class="btn sm" data-act="add-find">Find a buyer to add</button></div></div>
     <div class="card flush">${buyers.length ? `<table class="table"><thead><tr><th>Buyer</th><th>List</th><th></th></tr></thead><tbody>${buyers.map((b) => `
@@ -119,15 +139,17 @@ async function onClick(e) {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { deals: [], deal: null, buyers: [] };
+    st = { deals: [], deal: null, buyers: [], order: 'new' };
     root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div><div class="sub" id="synced"></div></div><div class="row"><button class="btn" data-act="sync">Sync now</button><button class="btn primary" data-act="new">New deal</button></div></div>
-      <label class="inline small" style="display:flex;margin-bottom:12px"><input type="checkbox" id="smb-auto"> Sync with SendMyBuyer when I open the hub (needs the deal helper on your Mac)</label><div id="body"></div>`;
+      <label class="inline small" style="display:flex;margin-bottom:12px"><input type="checkbox" id="smb-auto"> Sync with SendMyBuyer when I open the hub (needs the deal helper on your Mac)</label>
+      <label class="inline small" style="display:flex;margin-bottom:12px;gap:8px;align-items:center">Order open deals by <select id="order"><option value="new">Newest first</option><option value="listed">Listed the shortest time first</option><option value="flip">Best flip first (profit % of ARV)</option><option value="rental">Best rental first (cap rate)</option></select></label><div id="body"></div>`;
     root.onclick = onClick;
     root.onchange = async (e) => {
       if (e.target.id === 'smb-auto') {
         try { await put('/settings', { smb_sync_on_open: e.target.checked }); toast(e.target.checked ? 'Deals will sync when you open the hub' : 'Deals will not sync by themselves'); } catch (err) { e.target.checked = !e.target.checked; toast(err.message, 'error'); }
         return;
       }
+      if (e.target.id === 'order') { st.order = e.target.value; renderList(); return; }
       if (!e.target.matches('select[data-act=pick]')) return;
       try { await put(`/contacts/${e.target.dataset.id}/list`, { list: e.target.value }); await openDeal(st.deal.id); toast('List updated'); } catch (err) { toast(err.message, 'error'); await openDeal(st.deal.id); }
     };

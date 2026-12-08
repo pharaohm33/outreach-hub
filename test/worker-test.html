@@ -710,6 +710,30 @@ try {
   await call('PUT', `/deals/${sd.id}`, { name: 'My own name' });
   r = await call('POST', '/deals/sync', { deals: [{ ...smbA, city: 'Phoenix' }] });
   t('sync: a name you changed is kept', r.data.renamed === 0 && (await call('GET', `/deals/${sd.id}`)).data.deal.name === 'My own name', r.data);
+  // buyer-profit summary (words and numbers copied from the listing by the agent)
+  const smbN = { id: 'uuid-n', code: 'FL-9', city: 'Lakeland', state: 'FL', status: 'Active', type: 'SFH', price: 250000,
+    buyer: { flipper: 'Tight for flippers', landlord: 'Landlords would lose money', flip_result: 'Tight', flip_profit_pct: 4, flip_profit: 13321, rental_result: 'Loses money', rental_cap_rate: 4.8, rental_cash_flow_month: -142, exit_risk: 'Medium', listed: '6 days ago', listed_days: 6, address: '1 Main St', junk: 'x' } };
+  r = await call('POST', '/deals/sync', { deals: [smbN] });
+  let nd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-n');
+  let nn = nd && nd.smb_numbers ? JSON.parse(nd.smb_numbers) : null;
+  t('numbers: a new deal stores the summary as sent', r.data.created === 1 && nn && nn.flipper === 'Tight for flippers' && nn.flip_profit_pct === 4 && nn.rental_cash_flow_month === -142 && nn.exit_risk === 'Medium' && nn.listed === '6 days ago' && nn.listed_days === 6, nd);
+  t('numbers: only the known keys are kept (no address, no junk)', nn && !('address' in nn) && !('junk' in nn), nn);
+  r = await call('POST', '/deals/sync', { deals: [smbN] });
+  t('numbers: the same data again changes nothing', r.data.unchanged === 1 && r.data.numbers === 0, r.data);
+  r = await call('POST', '/deals/sync', { deals: [{ ...smbN, buyer: { ...smbN.buyer, flip_profit_pct: 9.5, flip_result: 'Works', flipper: 'Works for flippers' } }] });
+  nd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-n');
+  t('numbers: a changed summary is updated on the next sync', r.data.numbers === 1 && JSON.parse(nd.smb_numbers).flip_profit_pct === 9.5 && JSON.parse(nd.smb_numbers).flipper === 'Works for flippers', nd);
+  r = await call('POST', '/deals/sync', { deals: [{ id: 'uuid-n', code: 'FL-9', city: 'Lakeland', state: 'FL', status: 'Active' }] });
+  nd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-n');
+  t('numbers: a sender that does not mention them leaves what is stored', r.data.numbers === 0 && JSON.parse(nd.smb_numbers).flip_profit_pct === 9.5, nd);
+  r = await call('POST', '/deals/sync', { deals: [{ id: 'uuid-n', code: 'FL-9', city: 'Lakeland', state: 'FL', status: 'Active', buyer: null }] });
+  nd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-n');
+  t('numbers: the site no longer having them clears them', r.data.numbers === 1 && nd.smb_numbers === '', nd);
+  r = await call('POST', '/deals/sync', { deals: [{ id: 'uuid-n', code: 'FL-9', city: 'Lakeland', state: 'FL', status: 'Active', buyer: { flip_profit_pct: 'lots', flipper: 7, exit_risk: 'x'.repeat(200) } }] });
+  nd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-n');
+  nn = JSON.parse(nd.smb_numbers);
+  t('numbers: values of the wrong type are dropped and long words are cut', !('flip_profit_pct' in nn) && !('flipper' in nn) && nn.exit_risk.length === 80, nn);
+  await call('DELETE', `/deals/${nd.id}`);
   r = await call('GET', '/settings');
   t('sync: remembers when it last ran', r.data.smb_synced_at > 0, r.data.smb_synced_at);
   await call('DELETE', `/deals/${sd.id}`);
