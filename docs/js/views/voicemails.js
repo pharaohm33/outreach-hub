@@ -34,12 +34,14 @@ function showDraft(draft) {
   if (draft.seconds > MAX_SECONDS) toast(`That is ${Math.round(draft.seconds)}s long. Keep it under ${MAX_SECONDS}s.`, 'error');
 }
 
+// No file-type filter on the picker (a filter made the computer grey out some .wav files). The file is checked by decoding it instead.
 async function useBlob(blob) {
   try {
     showDraft(await audioToWav(blob));
   } catch (e) {
     console.error(e);
-    toast('Could not read that audio. Try a WAV, MP3 or M4A file, or record again.', 'error');
+    const n = blob.name ? `"${blob.name}"` : 'that file';
+    toast(`Could not read ${n} as audio. Try a WAV, MP3 or M4A file, or record again.`, 'error');
   }
 }
 
@@ -65,7 +67,7 @@ async function startRecording() {
 function renderRecorder() {
   $('#rec-ui', root).innerHTML = rec
     ? `<span class="rec-dot"></span> Recording <strong id="timer">0:00</strong> <button class="btn danger" data-act="stop">Stop</button>`
-    : `<button class="btn primary" data-act="record">&#9679; Record</button> <span class="muted">or</span> <label class="btn" style="margin:0">Upload audio<input type="file" id="file" accept="audio/*" hidden></label>`;
+    : `<button class="btn primary" data-act="record">&#9679; Record</button> <span class="muted">or</span> <label class="btn" style="margin:0">Upload a WAV, MP3 or M4A<input type="file" id="file" hidden></label>`;
 }
 
 async function save() {
@@ -132,11 +134,24 @@ export default {
         }
       } catch (err) { toast(err.message, 'error'); }
     };
-    root.onchange = (e) => { if (e.target.id === 'file' && e.target.files[0]) useBlob(e.target.files[0]); };
+    root.onchange = async (e) => {
+      if (e.target.id !== 'file' || !e.target.files[0]) return;
+      const f = e.target.files[0];
+      e.target.value = ''; // so picking the same file again still works
+      await useBlob(f);
+    };
+    // Dragging a .wav (or any audio file) from Finder onto the page works too, and skips the file picker.
+    root.ondragover = (e) => { if (e.dataTransfer?.types?.includes('Files')) e.preventDefault(); };
+    root.ondrop = (e) => {
+      const f = e.dataTransfer?.files?.[0];
+      if (!f) return;
+      e.preventDefault();
+      useBlob(f);
+    };
     await load();
   },
   unmount() {
     if (rec) { rec.mr.onstop = null; try { rec.mr.stream.getTracks().forEach((t) => t.stop()); rec.mr.stop(); } catch { /* already stopped */ } clearInterval(rec.tick); rec = null; }
-    root.onclick = root.onchange = null;
+    root.onclick = root.onchange = root.ondragover = root.ondrop = null;
   },
 };
