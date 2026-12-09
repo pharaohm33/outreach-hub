@@ -8,7 +8,17 @@
 // conference; a machine gets your recorded voicemail after the beep and is hung up on.
 
 const MAX_AUDIO_B64 = 1_800_000; // keeps one D1 row under its 2 MB limit (~85 s of 8 kHz WAV)
-const OPT_OUT = /^\s*(stop|stopall|unsubscribe|cancel|end|quit)\s*[.!]*\s*$/i;
+const OPT_OUT = /^\s*(stop|stopall|unsubscribe|cancel|end|quit)(\s+(please|pls|now|all|it|this))?\s*[.!]*\s*$/i;
+// A plain request to stop ("please stop texting me", "don't text me again", "take me off your list", "remove me"). Needs the request itself, so "stop by the house" or "don't call, text me" are not caught.
+const STOP_ASK = [
+  /\b(stop|quit|cease)\s+(all\s+|the\s+)?(text(ing|s)?|messag(e|es|ing)|contact(ing)?|call(ing|s)?|send(ing)?|email(ing|s)?|bother(ing)?|harass(ing)?)\b/i,
+  /\b(do\s*not|don'?t|dont|never)\s+(ever\s+)?(text|message|contact|call|email)\s+(me|us)\b/i,
+  /\b(remove|delete|drop)\s+(me|my\s+(phone\s+)?number|this\s+number)\b/i,
+  /\btake\s+(me|my\s+(phone\s+)?number|this\s+number)\s+(off|out|from)\b/i,
+  /\b(unsubscribe|opt[\s-]?out|leave\s+me\s+alone|lose\s+(my|this)\s+number)\b/i,
+];
+/** Did they ask us to stop texting? The carrier words alone (STOP, QUIT...) or a plain request. Either way they go on our own do-not-text list. */
+const asksToStop = (body) => OPT_OUT.test(String(body || '')) || STOP_ASK.some((re) => re.test(String(body || '')));
 const OPT_IN = /^\s*(start|unstop|yes)\s*[.!]*\s*$/i;
 const MACHINE = /^(machine|fax)/;
 const NOT_YET = 9000000000000000; // send_at of a follow-up whose earlier text has not gone out yet
@@ -378,7 +388,7 @@ async function sendOne(env, msg, contact, s, origin) {
     return { ...msg, status: 'sent', provider_sid: d.sid, sent_at: now };
   } catch (e) {
     const stmts = [prep(env, "UPDATE messages SET status = 'failed', error = ?, sent_at = ? WHERE id = ?", e.message, now, msg.id)];
-    if (e.code === 21610) stmts.push(prep(env, 'UPDATE contacts SET sms_opt_out = 1, updated_at = ? WHERE id = ?', now, contact.id)); // recipient replied STOP
+    if (e.code === 21610) stmts.push(prep(env, "UPDATE contacts SET sms_opt_out = 1, dnc = 1, status = 'dnc', updated_at = ? WHERE id = ?", now, contact.id)); // recipient replied STOP
     await env.DB.batch(stmts);
     return { ...msg, status: 'failed', error: e.message };
   }
@@ -399,7 +409,7 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
   const now = Date.now();
   await env.DB.batch([
     prep(env, "UPDATE messages SET status = 'queued' WHERE status = 'sending' AND sent_at < ?", now - 300000), // recover crashed claims
-    prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1)"),
+    prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1 OR dnc = 1)"),
     // A follow-up is pointless if the text before it failed or was cancelled.
     prep(env, `UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND step > 0 AND EXISTS (SELECT 1 FROM messages p
       WHERE p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
@@ -407,7 +417,7 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
       LEFT JOIN campaigns ca ON ca.id = m.campaign_id
-      WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND (ca.id IS NULL OR ca.status = 'running')
+      WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND (ca.id IS NULL OR ca.status = 'running')
       ORDER BY m.send_at, m.id LIMIT ?)
       RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, n).all()).results;
   let sent = 0, failed = 0;
@@ -419,7 +429,7 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
       if (wait > 0) {
         await sleep(Math.min(wait, horizon));
         // They may have replied STOP, or the campaign may have been paused or cancelled, while we waited.
-        const chk = await first(env, `SELECT c.sms_opt_out AS opt, ca.status AS cs FROM contacts c LEFT JOIN campaigns ca ON ca.id = ? WHERE c.id = ?`, m.campaign_id, m.contact_id);
+        const chk = await first(env, `SELECT (c.sms_opt_out OR c.dnc) AS opt, ca.status AS cs FROM contacts c LEFT JOIN campaigns ca ON ca.id = ? WHERE c.id = ?`, m.campaign_id, m.contact_id);
         if (chk?.opt) { await run(env, "UPDATE messages SET status = 'cancelled' WHERE id = ?", m.id); continue; }
         if (m.campaign_id && chk?.cs !== 'running') { await run(env, "UPDATE messages SET status = ? WHERE id = ?", chk?.cs === 'cancelled' ? 'cancelled' : 'queued', m.id); continue; }
       }
@@ -454,7 +464,7 @@ async function setList(env, id, list) {
   else if (wasDnc) {
     dnc = 0;
     // Only lift the text block if the contact never replied STOP themselves.
-    const said = (await all(env, "SELECT body FROM messages WHERE contact_id = ? AND direction = 'in'", c.id)).some((m) => OPT_OUT.test(m.body));
+    const said = (await all(env, "SELECT body FROM messages WHERE contact_id = ? AND direction = 'in'", c.id)).some((m) => asksToStop(m.body));
     if (!said) optOut = 0;
   }
   const status = list || (LISTS.includes(c.status) ? 'contacted' : c.status);
@@ -697,19 +707,20 @@ async function webhook(request, env, url, ctx) {
     // Anyone who writes back drops out of follow-up sequences that are set to stop on reply.
     stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status = 'queued' AND step > 0 AND campaign_id IN (SELECT id FROM campaigns WHERE stop_on_reply = 1)", c.id));
     let reply = '';
-    if (OPT_OUT.test(body)) {
-      stmts.push(prep(env, 'UPDATE contacts SET sms_opt_out = 1 WHERE id = ?', c.id));
+    if (asksToStop(body)) {
+      // Our own do-not-text list (dnc), as well as the carrier-level opt-out: nothing automatic ever texts them again, even if a file or a later re-import lists their number as fine.
+      stmts.push(prep(env, "UPDATE contacts SET sms_opt_out = 1, dnc = 1, status = 'dnc', updated_at = ? WHERE id = ?", now, c.id));
       stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status IN ('queued', 'sending')", c.id));
-      reply = '<Message>You have been unsubscribed and will not receive more texts. Reply START to resubscribe.</Message>';
+      reply = OPT_OUT.test(body) ? '<Message>You have been unsubscribed and will not receive more texts. Reply START to resubscribe.</Message>' : '<Message>Understood, you are removed and will not receive more texts from us.</Message>';
     } else if (OPT_IN.test(body)) {
       stmts.push(prep(env, 'UPDATE contacts SET sms_opt_out = 0 WHERE id = ?', c.id));
     }
     await env.DB.batch(stmts);
     if (s.tg_texts) {
-      const stop = OPT_OUT.test(body);
-      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
+      const stop = asksToStop(body);
+      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
     }
-    if (!OPT_OUT.test(body) && !OPT_IN.test(body)) await handleDealReply(env, ctx, c, body, s).catch(() => {});
+    if (!asksToStop(body) && !OPT_IN.test(body)) await handleDealReply(env, ctx, c, body, s).catch(() => {});
     return cxml(reply);
   }
 
@@ -1109,7 +1120,7 @@ async function sendReplyDraft(env, replyId, text) {
   const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id);
   const body = String(text ?? r.draft).trim();
   if (!c || !body) { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ?", replyId); return null; }
-  if (c.sms_opt_out) { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ?", replyId); throw new ApiError(400, 'They opted out of texts, so nothing was sent.'); }
+  if (c.sms_opt_out || c.dnc) { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ?", replyId); throw new ApiError(400, 'They opted out of texts, so nothing was sent.'); }
   const now = Date.now();
   const dealId = (await first(env, 'SELECT deal_id FROM campaigns WHERE id = ?', r.campaign_id))?.deal_id;
   await env.DB.batch([
@@ -1539,7 +1550,7 @@ const ROUTES = [
     const c = await getContact(env, args[0]);
     const text = String(body.body || '').trim();
     if (!text) throw new ApiError(400, 'Write a message first');
-    if (c.sms_opt_out) throw new ApiError(400, 'This contact opted out of texts. Sending is blocked.');
+    if (c.sms_opt_out || c.dnc) throw new ApiError(400, 'This contact opted out of texts. Sending is blocked.');
     const s = await getSettings(env);
     if (!s.from_number && !s.messaging_service_sid) throw new ApiError(400, 'Choose your SignalWire number in Settings first.');
     const now = Date.now();

@@ -155,6 +155,32 @@ try {
   t('STOP opts out', bob.sms_opt_out === 1, bob);
   r = await call('POST', `/contacts/${bob.id}/messages`, { body: 'hello' });
   t('send to opted-out blocked', r.status === 400, r);
+  t('plain STOP also puts them on our own do-not-text list', bob.dnc === 1 && bob.status === 'dnc', bob);
+  // asking to stop in plain words is the same: our internal do-not-text list
+  const asks = ['please stop texting me', "Don't text me again", 'take me off your list', 'Remove me', 'unsubscribe me please', 'STOP please', 'stop calling me!!', 'leave me alone', 'delete my number'];
+  const fine = ["Don't call, text me instead", 'stop by the house tomorrow?', 'Send me the address', 'I want to stop by and see it', 'Not interested right now, maybe next month', 'yes please'];
+  let k = 0;
+  for (const msg of asks) {
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts', { phone: ph, first_name: 'Ask' + k });
+    const h = await be.webhook('/hook/sms', { From: ph, Body: msg, MessageSid: 'SMask' + k });
+    const c = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t(`asks to stop: "${msg}"`, c.dnc === 1 && c.sms_opt_out === 1 && c.status === 'dnc' && /<Message>/.test(h.text || ''), c);
+    k++;
+  }
+  for (const msg of fine) {
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts', { phone: ph, first_name: 'Fine' + k });
+    await be.webhook('/hook/sms', { From: ph, Body: msg, MessageSid: 'SMfine' + k });
+    const c = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t(`not a stop request: "${msg}"`, c.dnc === 0 && c.sms_opt_out === 0, c);
+    k++;
+  }
+  hook = await be.webhook('/hook/sms', { From: '+14155550102', Body: 'yes', MessageSid: 'SMin2b' });
+  t('a later YES does not lift our own do-not-text list', (await call('GET', '/contacts?q=0102')).data.contacts[0].dnc === 1);
+  r = await call('POST', `/contacts/${bob.id}/messages`, { body: 'hello' });
+  t('and sending to them stays blocked', r.status === 400, r);
+  await call('PUT', `/contacts/${bob.id}`, { dnc: 0, sms_opt_out: 1, status: 'new' });   // put Bob back as he was (opted out of texts, callable) for the tests below
   hook = await be.webhook('/hook/sms', { From: '+16505550999', Body: 'who is this', MessageSid: 'SMin3' });
   r = await call('GET', '/contacts?tag=inbound');
   t('unknown sender becomes contact', r.data.total === 1);

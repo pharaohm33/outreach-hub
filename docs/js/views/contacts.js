@@ -219,7 +219,7 @@ function openImport() {
     ],
   });
   get('/deals').then((ds) => { $('#ideal', m.el).insertAdjacentHTML('beforeend', ds.filter((d) => d.status === 'active').map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')); }).catch(() => {});
-  const plan = () => buildPeople(parsed, mapping, { skipDnc: $('#skip-dnc', m.el)?.checked ?? true, skipLitigator: $('#skip-lit', m.el)?.checked ?? true,
+  const plan = () => buildPeople(parsed, mapping, { skipDnc: $('#skip-dnc', m.el)?.checked ?? false, skipLitigator: $('#skip-lit', m.el)?.checked ?? true,
     mobileFirst: $('#mobile-first', m.el)?.checked ?? true, perNumber: $('input[name=multi]:checked', m.el)?.value === 'each' });
   /** The line that says exactly what Import will do with the current choices. */
   const summarize = () => {
@@ -250,7 +250,7 @@ function openImport() {
         <strong>Phone number columns *</strong>
         <div class="muted small" style="margin-bottom:6px">Tick every column that holds a number (Phone 1, Phone 2, Mobile...). ${mapping.phones.length ? `Found ${mapping.phones.length}.` : 'None were found automatically.'}</div>
         <div class="row" id="ph-cols">${parsed[0].map((h, i) => `<label class="inline"><input type="checkbox" class="ph-col" value="${i}" ${mapping.phones.includes(i) ? 'checked' : ''}> ${esc(h || 'Column ' + (i + 1))}</label>`).join('')}</div>
-        <div style="margin-top:8px"><label class="inline"><input type="checkbox" id="skip-dnc" checked> Leave out numbers marked do-not-call (needs a DNC column next to each phone)</label></div>
+        <div style="margin-top:8px"><label class="inline"><input type="checkbox" id="skip-dnc"> Leave out numbers marked do-not-call in the file (off = they stay in; anyone who asks us to stop is put on our own do-not-text list and never texted again)</label></div>
         <div><label class="inline"><input type="checkbox" id="skip-lit" checked> Leave out numbers marked litigator (people known to sue over texts)</label></div>
         <div><label class="inline"><input type="checkbox" id="mobile-first" checked> Put mobile numbers first</label></div>
         <div style="margin-top:8px" class="muted small">When a person has several numbers:</div>
