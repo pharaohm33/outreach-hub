@@ -855,11 +855,11 @@ try {
   const pv = r.data;
   t('preview: shows the first 3 of the deal\'s buyers', r.status === 200 && pv.total === 4 && pv.previews.length === 3, pv);
   t('preview: greeting, Suede Buffalo disclosure, the deal and the quit line, nothing left in {{braces}}', pv.previews.every((p) => /^Hi (Greta|Hal|Ivy)/.test(p.text) && /Suede Buffalo/.test(p.text) && /Point Harbor, NC/.test(p.text) && /Reply QUIT to opt out\.$/.test(p.text) && !/\{\{/.test(p.text)), pv.previews);
-  t('preview: shows what a yes will get (price, ARV, rehab, we-have-address-and-photos, link, interested question, opt-out; the street address itself is held back)', /Asking \$225,000\. ARV \$310,000\. Est\. rehab \$45,000\./.test(pv.reply_preview) && /We have the address and photos ready/.test(pv.reply_preview) && !/Beachcomber/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
-  t('intro text: has the basic numbers, the due-diligence line, no "looks like what you have been buying", and the quit line last', pv.previews.every((p) => /Asking \$225,000\. ARV \$310,000\. Est\. rehab \$45,000\. All numbers are estimates\. Please verify everything with your own due diligence; you are responsible for your own analysis\. Want more details\?/.test(p.text) && !/looks like/.test(p.text)), pv.previews[0]);
+  t('preview: shows what a yes will get (price, ARV, rehab, we-have-address-and-photos, link, interested question, opt-out; the street address itself is held back)', /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details:\nhttps:\/\/[^\s]+uuid-ph\.html\n\nLet us know/.test(pv.reply_preview) && /We have the address and photos ready/.test(pv.reply_preview) && !/Beachcomber/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
+  t('intro text: has the basic numbers, the due-diligence line, no "looks like what you have been buying", and the quit line last', pv.previews.every((p) => /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\. Please verify everything with your own due diligence\.\n\nWant more details\?/.test(p.text) && !/looks like/.test(p.text)), pv.previews[0]);
   t('follow-up: the profit numbers come with the due-diligence line, once', /Flip profit/.test(pv.reply_preview) ? (pv.reply_preview.match(/due diligence/g) || []).length === 1 : true, pv.reply_preview);
   r = await call('POST', '/campaigns/preview', { body: 'Deal numbers: {{numbers}}', deal: phd.id, append_footer: false, limit: 1 });
-  t('a text that shows the figures always gets the due-diligence line, even when you leave out {{disclaimer}}', /^Deal numbers: Asking \$225,000\. ARV \$310,000\. Est\. rehab \$45,000\. All numbers are estimates\./.test(r.data.previews[0].text), r.data.previews[0]);
+  t('a text that shows the figures always gets the due-diligence line, even when you leave out {{disclaimer}}', /^Deal numbers: Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\./.test(r.data.previews[0].text), r.data.previews[0]);
   r = await call('POST', '/campaigns/preview', { body: 'Hi {{first_name}}, a deal in {{city}}.', deal: phd.id, append_footer: false, limit: 1 });
   t('a text with no figures is left alone (no due-diligence line)', r.data.previews[0].text === 'Hi Greta, a deal in Point Harbor.' || !/due diligence/.test(r.data.previews[0].text), r.data.previews[0]);
   r = await call('POST', '/campaigns', { name: 'No deal', body: 'Hi {{first_name}}, {{numbers}}', tag: 'kh-deal' });
@@ -896,10 +896,10 @@ try {
   let tg = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage'));
   const draftMsg = tg.find((x) => /Follow-up ready/.test(x.text));
   const draftBtns = draftMsg?.reply_markup?.inline_keyboard.flat() || [];
-  t('manual: a yes puts the drafted follow-up in Telegram with Send and Skip buttons', draftMsg && /Asking \$225,000/.test(draftMsg.text) && draftBtns.some((b) => /^RA\|\d+$/.test(b.callback_data)) && draftBtns.some((b) => /^RS\|\d+$/.test(b.callback_data)), tg);
+  t('manual: a yes puts the drafted follow-up in Telegram with Send and Skip buttons', draftMsg && /Asking: \$225,000/.test(draftMsg.text) && draftBtns.some((b) => /^RA\|\d+$/.test(b.callback_data)) && draftBtns.some((b) => /^RS\|\d+$/.test(b.callback_data)), tg);
   t('manual: nothing was sent to the buyer yet', (await call('GET', `/contacts/${greta.id}/messages`)).data.messages.filter((m) => m.direction === 'out').length === 1);
   r = await call('GET', '/replies');
-  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /ARV \$310,000/.test(r.data[0].draft), r.data);
+  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /ARV: \$310,000/.test(r.data[0].draft), r.data);
   const tap2 = (data) => be.webhookJson('/hook/telegram', { update_id: 2, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 11 } } });
   await tap2(draftBtns.find((b) => /^RA/.test(b.callback_data)).callback_data);
   await call('POST', '/sms/process');
@@ -937,7 +937,7 @@ try {
   nT = be.tgLog.length;
   await be.webhook('/hook/sms', { From: au.A1.phone, Body: 'yes interested', MessageSid: 'SMau1' });
   await call('POST', '/sms/process');
-  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking \$300,000\. ARV \$400,000\./.test((await outs(au.A1))[1].body) && /We have the address ready/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && !/Dune/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
+  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking: \$300,000\nARV: \$400,000/.test((await outs(au.A1))[1].body) && /We have the address ready/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && !/Dune/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
   t('auto: that buyer joined the deal and nothing waits in the hub', (await call('GET', '/replies')).data.length === 0);
   await be.webhook('/hook/sms', { From: au.A2.phone, Body: 'what about taxes', MessageSid: 'SMau2' });
   t('auto without DeepSeek set up: an unclear answer waits for your OK', (await call('GET', '/replies')).data.length === 1 && be.dsLog.length === 0, be.dsLog);
@@ -968,7 +968,7 @@ try {
   let x = await pf('uuid-pf1');
   t('profit under $30,000 is left out (buyer makes their own offer) and you are told why', !/Flip profit/.test(x.text) && /under your minimum/.test(x.warn), x);
   x = await pf('uuid-pf2');
-  t('profit of $40,000 on a $200,000 deal is shown, with the due-diligence line', /^Profit: Flip profit about [\d.]+% of ARV \(\$40,000\) with 15% down\. All numbers are estimates/.test(x.text), x);
+  t('profit of $40,000 on a $200,000 deal is shown, with the due-diligence line', /^Profit: Flip profit about [\d.]+% of ARV \(\$40,000\) with 15% down\.\n\nAll numbers are estimates/.test(x.text), x);
   x = await pf('uuid-pf3');
   t('$40,000 on a $5,000,000 deal is under 1% of the price, so it is left out', !/Flip profit/.test(x.text), x);
   x = await pf('uuid-pf4');
@@ -984,7 +984,7 @@ try {
   await call('POST', '/deals/sync', { deals: [rent('uuid-rn1', 200000, 500), rent('uuid-rn2', 200000, 200), rent('uuid-rn3', 200000, -140), rent('uuid-rn4', 200000, 500)] });
   await call('PUT', `/deals/${(await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-rn4').id}`, { rehab: 60000 });
   x = await pf('uuid-rn1');
-  t('buy and hold above 8% cash-on-cash is shown ($500/mo on $50,000 down = 12%)', /Buy and hold: about 12% cash-on-cash return \(\$500\/mo cash flow, 25% down\)\. All numbers are estimates/.test(x.text), x);
+  t('buy and hold above 8% cash-on-cash is shown ($500/mo on $50,000 down = 12%)', /Buy and hold: about 12% cash-on-cash return \(\$500\/mo cash flow, 25% down\)\.\n\nAll numbers are estimates/.test(x.text), x);
   x = await pf('uuid-rn2');
   t('buy and hold at 4.8% cash-on-cash is left out', !/Buy and hold/.test(x.text) && /under your minimums/.test(x.warn), x);
   x = await pf('uuid-rn3');
@@ -1018,7 +1018,7 @@ try {
   // the loan rates the listing used show up with the breakdown (and only there)
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-rt1', 200000, 60000), buyer: { flip_profit: 60000, flip_profit_pct: 30, hard_money_rate: 12, hard_money_points: 2, dscr_rate: 7, dscr_years: 30 } }, { ...pdeal('uuid-rt2', 200000, 5000), buyer: { flip_profit: 5000, hard_money_rate: 12, hard_money_points: 2, dscr_rate: 7, dscr_years: 30 } }] });
   x = await pf('uuid-rt1');
-  t('breakdown shows the hard money rate against the DSCR rate, as the listing used them', /Rates used: hard money 12% \+ 2 points vs DSCR 7% \(30 yr\)\./.test(x.text), x);
+  t('breakdown shows the hard money rate against the DSCR rate, as the listing used them', /Example rates used: hard money 12% \+ 2 points vs DSCR 7% \(30 yr\)\./.test(x.text), x);
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-il1', 200000, 60000), buyer: { flip_result: 'Tight', flip_profit: 60000, flip_profit_pct: 30, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }, { ...pdeal('uuid-il2', 200000, 2000), buyer: { flip_profit: 2000, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }] });
   x = await pf('uuid-il1');
   t('the flip says the down payment the listing used (20%), even for a tight deal', /\(\$60,000\) with 20% down\./.test(x.text), x);
@@ -1026,12 +1026,12 @@ try {
   t('buy and hold uses the listing\'s down payment too ($500/mo on 20% of $200,000 = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)/.test(x.text), x);
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-ft1', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Works for landlords', flip_profit: 40000, rental_cash_flow_month: 600 } }, { ...pdeal('uuid-ft4', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Works for landlords', flip_profit: 40000, rental_cash_flow_month: 150 } }, { ...pdeal('uuid-ft2', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Landlords would lose money', flip_profit: 40000 } }, { ...pdeal('uuid-ft3', 150000, 40000), buyer: { flipper: 'Tight for flippers', landlord: 'Works for landlords' } }] });
   const intro = async (smb) => { const d = (await call('GET', '/deals')).data.find((q) => q.smb_id === smb); return (await call('POST', '/campaigns/preview', { body: tpl, deal: d.id, append_footer: false, limit: 1 })).data.previews[0].text; };
-  t('works for both flip and hold: the first text says so', /We have a SFH deal in Duck, NC\. It works for both flip and buy-and-hold investors\. Asking \$150,000\./.test(await intro('uuid-ft1')), await intro('uuid-ft1'));
+  t('works for both flip and hold: the first text says so', /We have a SFH deal in Duck, NC\. It works for both flip and buy-and-hold investors\.\n\nAsking: \$150,000/.test(await intro('uuid-ft1')), await intro('uuid-ft1'));
   t('works for only one buyer type, or the hold return is under 8%: nothing is said about it', !/works for both/i.test(await intro('uuid-ft2')) && !/works for both/i.test(await intro('uuid-ft4')) && !/works for both/i.test(await intro('uuid-ft3')), [await intro('uuid-ft2'), await intro('uuid-ft3'), await intro('uuid-ft4')]);
   x = await pf('uuid-rt2');
   t('no profit line shown, no rates line either (rates only come with a breakdown)', !/Rates used/.test(x.text), x);
   const rpv = await call('POST', '/campaigns/preview', { body: tpl, deal: (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-rt1').id, reply_body: fu, append_footer: false, limit: 1 });
-  t('the rates sit in the second text (the follow-up), never in the first', !/Rates used|hard money|DSCR/.test(rpv.data.previews[0].text) && /Rates used: hard money 12% \+ 2 points vs DSCR 7%/.test(rpv.data.reply_preview), rpv.data);
+  t('the rates sit in the second text (the follow-up), never in the first', !/Rates used|hard money|DSCR/.test(rpv.data.previews[0].text) && /Example rates used: hard money 12% \+ 2 points vs DSCR 7%/.test(rpv.data.reply_preview), rpv.data);
   t('skip already-texted: a second campaign about the same deal only queues the new buyer (and follow-ups would still line up)', r.data.total === 1, r.data);
   be.dsAnswer.text = 'NO';
   await be.webhook('/hook/sms', { From: au.A4.phone, Body: 'what about the school district', MessageSid: 'SMau4' });

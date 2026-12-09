@@ -116,8 +116,8 @@ const DEFAULTS = {
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
-  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}}. {{fit}} {{numbers}} {{disclaimer}} Want more details?',
-  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{disclaimer}} {{extras}} Full details: {{link}} Let us know if you are interested.',
+  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}.\n\nWe have a {{type}} deal in {{city}}, {{state}}. {{fit}}\n\n{{numbers}}\n\n{{disclaimer}}\n\nWant more details?',
+  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\n{{extras}}\n\nFull details:\n{{link}}\n\nLet us know if you are interested.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
@@ -991,12 +991,12 @@ function dealBreakdown(deal, s = {}) {
   return [
     n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}) with ${fd}% down.` : `Flip profit about ${money(n.flip_profit)} with ${fd}% down.`),
     r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, ${r.down}% down).`,
-    (hm || dscr) && `Rates used: ${[hm, dscr].filter(Boolean).join(' vs ')}.`,
-  ].filter(Boolean).join(' ');
+    (hm || dscr) && `Example rates used: ${[hm, dscr].filter(Boolean).join(' vs ')}.`,
+  ].filter(Boolean).join('\n');
 }
-/** "Asking $225,000. ARV $300,000. Est. rehab $40,000." with only the figures the deal has. */
+/** One figure per line ("Asking: $225,000", "ARV: $300,000", "Est. rehab: $40,000"), only the figures the deal has. */
 function dealNumbers(deal) {
-  return [Number(deal.price) > 0 && `Asking ${money(deal.price)}.`, Number(deal.arv) > 0 && `ARV ${money(deal.arv)}.`, Number(deal.rehab) > 0 && `Est. rehab ${money(deal.rehab)}.`].filter(Boolean).join(' ');
+  return [Number(deal.price) > 0 && `Asking: ${money(deal.price)}`, Number(deal.arv) > 0 && `ARV: ${money(deal.arv)}`, Number(deal.rehab) > 0 && `Est. rehab: ${money(deal.rehab)}`].filter(Boolean).join('\n');
 }
 /** When InvestorLift says the deal works for flippers AND for landlords, and the buy-and-hold cash-on-cash return is above coc_min percent (8% by default), the first text says so. */
 function dealFit(deal, s = {}) {
@@ -1013,7 +1013,7 @@ function dealExtras(deal) {
   return addr && pics ? 'We have the address and photos ready for you.' : addr ? 'We have the address ready for you.' : pics ? 'We have photos ready for you.' : '';
 }
 /** Said whenever a text shows figures about a deal: the buyer checks everything and owns their own decision. */
-const DISCLAIMER = 'All numbers are estimates. Please verify everything with your own due diligence; you are responsible for your own analysis.';
+const DISCLAIMER = 'All numbers are estimates. Please verify everything with your own due diligence.';
 const hasFigures = (deal, s) => !!(dealNumbers(deal) || dealBreakdown(deal, s));
 /** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
 function dealTokens(deal, s) {
@@ -1029,12 +1029,12 @@ const DEAL_WORDS = /\{\{(address|city|state|county|price|arv|rehab|numbers|extra
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
 function fillDeal(text, deal, s) {
   let out = fillTokens(text, dealTokens(deal, s));
-  if (hasFigures(deal, s) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal, s)].some((f) => f && out.includes(f))) out += ' ' + DISCLAIMER;
+  if (hasFigures(deal, s) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal, s)].some((f) => f && out.includes(f))) out += '\n\n' + DISCLAIMER;
   return out;
 }
 /** What the same four contact tokens do in SQL (see POST /campaigns), done in JS for previews and replies. */
 const contactTokens = (c) => ({ first_name: c.first_name || 'there', last_name: c.last_name || '', company: c.company || '', name: `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'there' });
-const fillTokens = (text, tokens) => String(text).replace(/\{\{(\w+)\}\}/g, (m, k) => (k in tokens ? String(tokens[k]) : m)).replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
+const fillTokens = (text, tokens) => String(text).replace(/\{\{(\w+)\}\}/g, (m, k) => (k in tokens ? String(tokens[k]) : m)).replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n').trim();
 /** The opt-out line goes on unless the text already says "stop" or "quit". (STOP and QUIT both opt a person out when they reply, whichever the line mentions.) */
 const addFooter = (text, s, on) => (on && s.sms_footer && !/stop|quit/i.test(text) ? text + '\n' + s.sms_footer : text);
 /** Problems worth showing before sending: tokens the deal has nothing for. */
