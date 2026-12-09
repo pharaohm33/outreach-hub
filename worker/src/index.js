@@ -466,7 +466,7 @@ async function setList(env, id, list) {
 /** Keep deals in step with sendmybuyer.com. The browser agent posts each deal's id, code, city, state, status (and type, price); nothing else (no address, no source link).
  *  New live deal -> new hub deal. Site status changes -> the hub deal closes or reopens. A deal you closed or renamed yourself stays that way until the site changes it again.
  *  A deal never seen that is already off the market is skipped, so old dead deals do not fill the list. Nothing is ever deleted. */
-const SMB_NUMBER_KEYS = { flipper: 's', landlord: 's', flip_result: 's', rental_result: 's', exit_risk: 's', flip_profit_pct: 'n', flip_profit: 'n', rental_cap_rate: 'n', rental_cash_flow_month: 'n', listed: 's', listed_days: 'n' };
+const SMB_NUMBER_KEYS = { flipper: 's', landlord: 's', flip_result: 's', rental_result: 's', exit_risk: 's', flip_profit_pct: 'n', flip_profit: 'n', rental_cap_rate: 'n', rental_cash_flow_month: 'n', hard_money_rate: 'n', hard_money_points: 'n', dscr_rate: 'n', dscr_years: 'n', il_flip_down: 'n', il_hold_down: 'n', listed: 's', listed_days: 'n' };
 /** The buyer-profit summary of one deal as stored text: only the known keys, words cut to 80 characters, numbers kept only when they are numbers. '' when there is nothing. */
 function smbNumbers(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return '';
@@ -949,17 +949,18 @@ function profitShown(deal, s = {}) {
   const p = n.flip_profit;
   return typeof p === 'number' && p >= minAmt && (!(price > 0) || p > (price * minPct) / 100) ? n : null;
 }
-/** The down payment a flipper is assumed to put in: flip_down_pct (15%), or the lower flip_down_tight_pct (10%) when the listing calls the flip tight. */
+/** The down payment a flipper is assumed to put in: what the listing's own math used, else flip_down_pct (15%), or the lower flip_down_tight_pct (10%) when the listing calls the flip tight. */
 function flipDownPct(deal, s = {}) {
   let n = {};
   try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
+  if (typeof n.il_flip_down === 'number') return n.il_flip_down; // whatever the listing's own math used
   return /tight/i.test(`${n.flip_result || ''} ${n.flipper || ''}`) ? Number(s.flip_down_tight_pct ?? 10) : Number(s.flip_down_pct ?? 15);
 }
 /** Buy and hold: cash-on-cash return = a year of cash flow / the cash a buyer puts in (hold_down_pct of the price, usually 25%, plus the rehab estimate). Shown only above coc_min percent, and only when it beats what flipping the deal would make (flip profit / the cash a flipper puts in: flip_down_pct of the price, usually 10-15%, plus rehab). */
 function rentalShown(deal, s = {}) {
   let n = {};
   try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
-  const monthly = n.rental_cash_flow_month, price = Number(deal.price) || 0, rehab = Number(deal.rehab) || 0, holdDown = Number(s.hold_down_pct ?? 25), flipDown = flipDownPct(deal, s), cash = (price * holdDown) / 100 + rehab;
+  const monthly = n.rental_cash_flow_month, price = Number(deal.price) || 0, rehab = Number(deal.rehab) || 0, holdDown = typeof n.il_hold_down === 'number' ? n.il_hold_down : Number(s.hold_down_pct ?? 25), flipDown = flipDownPct(deal, s), cash = (price * holdDown) / 100 + rehab;
   if (typeof monthly !== 'number' || !(monthly > 0) || !(price > 0)) return null;
   const coc = Math.round(((monthly * 12) / cash) * 1000) / 10;
   // only when holding makes more money than flipping: the rental's cash-on-cash has to beat the flip's return on the (smaller) cash a flipper puts in
@@ -967,13 +968,19 @@ function rentalShown(deal, s = {}) {
   const flipPct = typeof n.flip_profit === 'number' && n.flip_profit > 0 && flipCash > 0 ? (n.flip_profit / flipCash) * 100 : 0;
   return coc > Number(s.coc_min ?? 8) && coc > flipPct ? { coc, monthly, down: holdDown } : null;
 }
-/** The profit lines the listing supports, only the ones worth showing: the flip profit (see profitShown) and the buy-and-hold return (see rentalShown). Figures only, never the listing's own wording. */
+/** The profit lines the listing supports, only the ones worth showing: the flip profit (see profitShown) and the buy-and-hold return (see rentalShown), then the loan rates the listing used for them (hard money for the flip, DSCR for the hold). Figures only, never the listing's own wording. */
 function dealBreakdown(deal, s = {}) {
   const n = profitShown(deal, s), r = rentalShown(deal, s);
+  if (!n && !r) return '';
+  let all = {};
+  try { all = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { all = {}; }
+  const hm = typeof all.hard_money_rate === 'number' ? `hard money ${all.hard_money_rate}%${typeof all.hard_money_points === 'number' ? ` + ${all.hard_money_points} points` : ''}` : '';
+  const dscr = typeof all.dscr_rate === 'number' ? `DSCR ${all.dscr_rate}%${typeof all.dscr_years === 'number' ? ` (${all.dscr_years} yr)` : ''}` : '';
   const fd = flipDownPct(deal, s);
   return [
     n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}) with ${fd}% down.` : `Flip profit about ${money(n.flip_profit)} with ${fd}% down.`),
     r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, ${r.down}% down).`,
+    (hm || dscr) && `Rates used: ${[hm, dscr].filter(Boolean).join(' vs ')}.`,
   ].filter(Boolean).join(' ');
 }
 /** "Asking $225,000. ARV $300,000. Est. rehab $40,000." with only the figures the deal has. */

@@ -989,6 +989,19 @@ try {
   t('a tight flip shows only 10% down', /Flip profit about 9% of ARV \(\$45,000\) with 10% down\./.test(x.text), x);
   x = await pf('uuid-tt2');
   t('a flip that is not tight shows 15% down', /\(\$45,000\) with 15% down\./.test(x.text), x);
+  // the loan rates the listing used show up with the breakdown (and only there)
+  await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-rt1', 200000, 60000), buyer: { flip_profit: 60000, flip_profit_pct: 30, hard_money_rate: 12, hard_money_points: 2, dscr_rate: 7, dscr_years: 30 } }, { ...pdeal('uuid-rt2', 200000, 5000), buyer: { flip_profit: 5000, hard_money_rate: 12, hard_money_points: 2, dscr_rate: 7, dscr_years: 30 } }] });
+  x = await pf('uuid-rt1');
+  t('breakdown shows the hard money rate against the DSCR rate, as the listing used them', /Rates used: hard money 12% \+ 2 points vs DSCR 7% \(30 yr\)\./.test(x.text), x);
+  await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-il1', 200000, 60000), buyer: { flip_result: 'Tight', flip_profit: 60000, flip_profit_pct: 30, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }, { ...pdeal('uuid-il2', 200000, 2000), buyer: { flip_profit: 2000, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }] });
+  x = await pf('uuid-il1');
+  t('the flip says the down payment the listing used (20%), even for a tight deal', /\(\$60,000\) with 20% down\./.test(x.text), x);
+  x = await pf('uuid-il2');
+  t('buy and hold uses the listing\'s down payment too ($500/mo on 20% of $200,000 = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)/.test(x.text), x);
+  x = await pf('uuid-rt2');
+  t('no profit line shown, no rates line either (rates only come with a breakdown)', !/Rates used/.test(x.text), x);
+  const rpv = await call('POST', '/campaigns/preview', { body: tpl, deal: (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-rt1').id, reply_body: fu, append_footer: false, limit: 1 });
+  t('the rates sit in the second text (the follow-up), never in the first', !/Rates used|hard money|DSCR/.test(rpv.data.previews[0].text) && /Rates used: hard money 12% \+ 2 points vs DSCR 7%/.test(rpv.data.reply_preview), rpv.data);
   t('skip already-texted: a second campaign about the same deal only queues the new buyer (and follow-ups would still line up)', r.data.total === 1, r.data);
   be.dsAnswer.text = 'NO';
   await be.webhook('/hook/sms', { From: au.A4.phone, Body: 'what about the school district', MessageSid: 'SMau4' });
