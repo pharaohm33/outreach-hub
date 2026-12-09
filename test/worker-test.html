@@ -942,7 +942,7 @@ try {
   let x = await pf('uuid-pf1');
   t('profit under $30,000 is left out (buyer makes their own offer) and you are told why', !/Flip profit/.test(x.text) && /under your minimum/.test(x.warn), x);
   x = await pf('uuid-pf2');
-  t('profit of $40,000 on a $200,000 deal is shown, with the due-diligence line', /^Profit: Flip profit about [\d.]+% of ARV \(\$40,000\)\. All numbers are estimates/.test(x.text), x);
+  t('profit of $40,000 on a $200,000 deal is shown, with the due-diligence line', /^Profit: Flip profit about [\d.]+% of ARV \(\$40,000\) with 15% down\. All numbers are estimates/.test(x.text), x);
   x = await pf('uuid-pf3');
   t('$40,000 on a $5,000,000 deal is under 1% of the price, so it is left out', !/Flip profit/.test(x.text), x);
   x = await pf('uuid-pf4');
@@ -973,7 +973,7 @@ try {
   const both = (id, flip) => ({ id, code: id.toUpperCase(), city: 'Duck', state: 'NC', status: 'Active', type: 'SFH', price: 200000, buyer: { flip_profit: flip, rental_cash_flow_month: 500 } });
   await call('POST', '/deals/sync', { deals: [both('uuid-bh1', 60000), both('uuid-bh2', 2000), both('uuid-bh3', -5000)] });
   x = await pf('uuid-bh1');
-  t('flip makes more ($60,000 on a flipper\'s $25,000 in beats a 12% rental): show the flip, leave the buy and hold out', /Flip profit/.test(x.text) && !/Buy and hold/.test(x.text), x);
+  t('flip makes more ($60,000 on a flipper\'s $30,000 in beats a 12% rental): show the flip, leave the buy and hold out', /Flip profit/.test(x.text) && !/Buy and hold/.test(x.text), x);
   x = await pf('uuid-bh2');
   t('hold makes more (flip only $2,000 = 8% on the cash in; rental 12%): show buy and hold, no flip line (under the minimum)', /Buy and hold: about 12%/.test(x.text) && !/Flip profit/.test(x.text), x);
   x = await pf('uuid-bh3');
@@ -981,7 +981,14 @@ try {
   await call('PUT', '/settings', { hold_down_pct: 20, flip_down_pct: 10 });
   x = await pf('uuid-bh2');
   t('the down payments are yours to change (20% down: $500/mo on $40,000 = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)/.test(x.text), x);
-  await call('PUT', '/settings', { hold_down_pct: 25, flip_down_pct: 12.5 });
+  await call('PUT', '/settings', { hold_down_pct: 25, flip_down_pct: 15 });
+  // a tight flip shows 10% down instead of 15%
+  const tight = (id, flip) => ({ id, code: id.toUpperCase(), city: 'Duck', state: 'NC', status: 'Active', type: 'SFH', price: 400000, buyer: { flip_result: 'Tight', flipper: 'Tight for flippers', flip_profit: flip, flip_profit_pct: 9 } });
+  await call('POST', '/deals/sync', { deals: [tight('uuid-tt1', 45000), pdeal('uuid-tt2', 400000, 45000)] });
+  x = await pf('uuid-tt1');
+  t('a tight flip shows only 10% down', /Flip profit about 9% of ARV \(\$45,000\) with 10% down\./.test(x.text), x);
+  x = await pf('uuid-tt2');
+  t('a flip that is not tight shows 15% down', /\(\$45,000\) with 15% down\./.test(x.text), x);
   t('skip already-texted: a second campaign about the same deal only queues the new buyer (and follow-ups would still line up)', r.data.total === 1, r.data);
   be.dsAnswer.text = 'NO';
   await be.webhook('/hook/sms', { From: au.A4.phone, Body: 'what about the school district', MessageSid: 'SMau4' });
