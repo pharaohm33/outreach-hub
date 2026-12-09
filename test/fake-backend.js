@@ -63,6 +63,7 @@ export async function createBackend() {
       if ((m = /^\/campaigns\/([^/]+)\/numbers$/.exec(rp))) return data(registry.assignments.filter((a) => a.campaign_id === m[1]).map((a) => ({ id: 'A1', state: a.state, campaign_id: a.campaign_id, phone_number: { id: 'P1', number: a.number } })));
       return new Response('{}', { status: 404 });
     }
+    if (u.pathname === '/api/space/balance') return new Response(JSON.stringify({ type: 'balance', balance_in_microdollars: 41270000, current_balance: 41.27, low_balance_threshold_in_microdollars: 5000000, low_balance_threshold: 5, auto_topup_enabled: false }), { status: 200 });
     const params = Object.fromEntries(new URLSearchParams(init?.body || ''));
     const path = u.pathname.replace(/^\/api\/laml\/2010-04-01\/Accounts\/PJtest/, '');
     const entry = { method: init?.method, path, params, sid: null };
@@ -83,7 +84,6 @@ export async function createBackend() {
         { direction: 'inbound', from: '+14155559999', num_segments: '1', price: '-0.00400', date_sent: at(3), status: 'received' },
       ], next_page_uri: null });
     }
-    if (path === '/Balance.json') return ok({ balance: '41.27', currency_code: 'USD' });
     if (path === '/Calls') return ok({ sid: (entry.sid = 'CA' + n++), status: 'queued' }, 201);
     if (path.startsWith('/Calls/')) return ok({ sid: path.split('/')[2] });
     if (path.startsWith('/Recordings/')) {

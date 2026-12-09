@@ -1066,11 +1066,14 @@ try {
   await be.webhook('/hook/sms', { From: au.A5.phone, Body: 'hmm what else do you have', MessageSid: 'SMau5' });
   t('auto with DeepSeek: UNSURE waits for your OK', (await call('GET', '/replies')).data.length === 1, be.dsLog.length);
   // usage and cost: SignalWire's own prices (failed and inbound texts are not counted), an estimate for an unpriced one, DeepSeek only for calls it really made
+  const noPat = (await call('GET', '/usage')).data;
+  t('usage: without a SignalWire Personal Access Token it says what to add instead of showing a wrong balance', noPat.sms.balance.amount === null && noPat.sms.balance.needs_token === true, noPat.sms.balance);
+  be.env.SIGNALWIRE_PAT = 'swpat_test';
   const us = (await call('GET', '/usage')).data;
   const near = (x, y) => Math.abs(x - y) < 1e-9;
   t('usage: texts, cost and average per text for 24 hours, 7 days and 30 days (failed and received texts left out, an unpriced one estimated)', us.sms.source === 'signalwire' && us.sms.periods['24h'].count === 2 && near(us.sms.periods['24h'].cost, 0.0165) && us.sms.periods['24h'].estimated === 1 && near(us.sms.periods['24h'].avg, 0.00825) && us.sms.periods['7d'].count === 3 && near(us.sms.periods['7d'].cost, 0.0325) && us.sms.periods['30d'].count === 4 && near(us.sms.periods['30d'].avg, 0.010625), us.sms.periods);
   t('usage: average cost per text for each of your numbers', us.sms.by_number.length === 2 && near(us.sms.by_number.find((n) => n.number === '+14155550001').avg, 0.012) && near(us.sms.by_number.find((n) => n.number === '+14155550002').avg, 0.00925), us.sms.by_number);
-  t('usage: SignalWire and DeepSeek available funds', us.sms.balance.amount === 41.27 && us.deepseek.balance.amount === 7.5 && us.deepseek.balance.configured, [us.sms.balance, us.deepseek.balance]);
+  t('usage: SignalWire and DeepSeek available funds', us.sms.balance.amount === 41.27 && us.sms.balance.auto_topup === false && us.deepseek.balance.amount === 7.5 && us.deepseek.balance.configured, [us.sms.balance, us.deepseek.balance]);
   const dsCalls = us.deepseek.periods['30d'].calls;
   t('usage: DeepSeek counts only the calls it really made, with the tokens it reported', us.deepseek.used && dsCalls === be.dsLog.length && dsCalls > 0 && us.deepseek.periods['30d'].tokens === dsCalls * 121 && near(us.deepseek.periods['30d'].cost, dsCalls * (120 / 1e6 * 0.28 + 1 / 1e6 * 0.42)), us.deepseek);
   nT = be.tgLog.length;

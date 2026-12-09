@@ -11,8 +11,8 @@ const CALL_LABEL = (c) => {
 
 const usd = (n, d = 2) => (n == null ? 'n/a' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
 const PERIODS = [['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
-const balText = (b, name, where) => (b && b.amount != null ? `${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : usd(b.amount)}${b.available === false ? ' (not available for use)' : ''}`
-  : b && b.configured === false ? 'Not set up' : b && b.missing ? 'Not set up' : b && b.error ? esc(b.error) : `Not shown by ${name}'s API. Check ${where}.`);
+const balText = (b, name, where) => (b && b.amount != null ? `${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : usd(b.amount)}${b.available === false ? ' (not available for use)' : ''}${b.low_threshold != null && b.amount < b.low_threshold ? ' (below your low-balance alert)' : ''}`
+  : b && b.configured === false ? 'Not set up' : b && b.missing ? 'Not set up' : b && b.error ? esc(b.error) : b && b.needs_token ? `Add a Personal Access Token as the Worker secret <code>SIGNALWIRE_PAT</code> to show it, or check ${where}.` : `Not shown by ${name}'s API. Check ${where}.`);
 function usageCard(u) {
   if (!u) return '<h2>Usage and cost</h2><p class="muted">Loading&hellip;</p>';
   if (u.error) return `<h2>Usage and cost</h2><p class="muted">${esc(u.error)}</p>`;

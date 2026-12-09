@@ -1212,23 +1212,16 @@ async function sentTexts(env, since) {
     return { source: 'estimate', error: e.message, list: rows.map((m) => ({ at: m.sent_at, from: m.from_number || '', segs: segmentsOf(m.body), price: null })) };
   }
 }
-/** Money left on the SignalWire account, if its API will say. Tries the usual places; says so plainly when it will not. */
+/** Money left on the SignalWire space. SignalWire only answers this for a Personal Access Token (not the project token the texts use): add one as the Worker secret SIGNALWIRE_PAT (it must belong to an owner or admin of the space). */
 async function swBalance(env) {
-  const tried = [];
-  const find = (o, depth = 0) => {
-    if (!o || typeof o !== 'object' || depth > 3) return null;
-    for (const [k, v] of Object.entries(o)) if (/^(balance|credit|credits|remaining_balance|available_balance|available_credit)$/i.test(k) && v !== null && v !== '' && Number.isFinite(Number(v))) return { amount: Number(v), currency: String(o.currency || o.currency_code || o.balance_currency || 'USD') };
-    for (const v of Object.values(o)) { const f = find(v, depth + 1); if (f) return f; }
-    return null;
-  };
-  for (const path of ['/Balance.json', '.json']) {
-    try {
-      const f = find(await sw(env, 'GET', path));
-      tried.push(`${path}: ${f ? 'found' : 'no balance in the answer'}`);
-      if (f) return { ...f, tried };
-    } catch (e) { tried.push(`${path}: ${String(e.message).slice(0, 80)}`); }
-  }
-  return { amount: null, tried };
+  if (!env.SIGNALWIRE_PAT) return { amount: null, needs_token: true };
+  try {
+    const r = await fetch(`https://${swHost(env)}/api/space/balance`, { headers: { Authorization: 'Basic ' + btoa(`:${env.SIGNALWIRE_PAT}`), Accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return { amount: null, error: r.status === 401 ? 'SignalWire rejected the SIGNALWIRE_PAT token (it must be a Personal Access Token from an owner or admin of the space).' : `SignalWire answered ${r.status}.` };
+    const amount = Number(d.current_balance ?? (Number(d.balance_in_microdollars) / 1e6));
+    return Number.isFinite(amount) ? { amount, currency: 'USD', low_threshold: d.low_balance_threshold ?? null, auto_topup: !!d.auto_topup_enabled } : { amount: null, error: 'SignalWire did not return a balance.' };
+  } catch { return { amount: null, error: 'Could not reach SignalWire.' }; }
 }
 async function deepseekBalance(env) {
   if (!env.DEEPSEEK_API_KEY) return { configured: false };
@@ -1245,7 +1238,7 @@ async function buildUsage(env, s) {
   const rate = Number(s.sms_rate_est ?? 0.0085), inP = Number(s.deepseek_in_per_m ?? 0.28), outP = Number(s.deepseek_out_per_m ?? 0.42);
   const [sent, swBal, dsBal, ai] = await Promise.all([
     sentTexts(env, since),
-    env.SIGNALWIRE_PROJECT_ID && env.SIGNALWIRE_API_TOKEN && env.SIGNALWIRE_SPACE ? swBalance(env).catch(() => ({ amount: null, tried: [] })) : Promise.resolve({ amount: null, tried: [], missing: true }),
+    env.SIGNALWIRE_SPACE ? swBalance(env) : Promise.resolve({ amount: null, missing: true }),
     deepseekBalance(env),
     all(env, 'SELECT at, prompt_tokens, completion_tokens FROM ai_usage WHERE at >= ?', since),
   ]);
@@ -1266,7 +1259,7 @@ async function buildUsage(env, s) {
   deepseek.used = deepseek.periods['30d'].calls > 0;
   return { sms, deepseek, rates: { sms_estimate: rate, deepseek_in_per_m: inP, deepseek_out_per_m: outP } };
 }
-const balanceLine = (b, name, dashboard) => b?.amount != null ? `${name} balance: ${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : cents(b.amount)}${b.available === false ? ' (not available for use)' : ''}` : `${name} balance: ${b?.configured === false ? 'not set up' : b?.missing ? 'not set up' : b?.error ? b.error : `not shown by ${name}'s API, check ${dashboard}`}`;
+const balanceLine = (b, name, dashboard) => b?.amount != null ? `${name} balance: ${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : cents(b.amount)}${b.available === false ? ' (not available for use)' : ''}${b.low_threshold != null && b.amount < b.low_threshold ? ' ⚠️ below your low-balance alert' : ''}` : `${name} balance: ${b?.configured === false ? 'not set up' : b?.missing ? 'not set up' : b?.error ? b.error : b?.needs_token ? `add a Personal Access Token as the Worker secret SIGNALWIRE_PAT to show it (or check ${dashboard})` : `not shown by ${name}'s API, check ${dashboard}`}`;
 /** The Usage report as a short text (Telegram /usage). */
 function usageText(u) {
   const lines = ['📊 Usage and cost', '', `📱 Texts (SignalWire)${u.sms.source === 'estimate' ? ' (estimated, SignalWire prices unavailable)' : ''}`];
