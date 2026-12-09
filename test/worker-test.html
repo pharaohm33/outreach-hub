@@ -1023,7 +1023,7 @@ try {
   x = await pf('uuid-hd2');
   t('a long hold is said in months', /holding \(about 12 months\) and closing costs\./.test(x.text), x);
   x = await pf('uuid-rt1');
-  t('breakdown shows the hard money rate against the DSCR rate, as the listing used them', /Example rates used: hard money 12% \+ 2 points vs DSCR 7% \(30 yr\)\./.test(x.text), x);
+  t('breakdown shows the hard money rate against the DSCR rate, as the listing used them', /Example rates used: hard money 12% interest \+ 2 points vs DSCR 7% interest \(30 yr\)\./.test(x.text), x);
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-il1', 200000, 60000), buyer: { flip_result: 'Tight', flip_profit: 60000, flip_profit_pct: 30, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }, { ...pdeal('uuid-il2', 200000, 2000), buyer: { flip_profit: 2000, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }] });
   x = await pf('uuid-il1');
   t('the flip says the down payment the listing used (20%), even for a tight deal', /\(\$60,000\) with 20% down\./.test(x.text), x);
@@ -1036,7 +1036,7 @@ try {
   x = await pf('uuid-rt2');
   t('no profit line shown, no rates line either (rates only come with a breakdown)', !/Rates used/.test(x.text), x);
   const rpv = await call('POST', '/campaigns/preview', { body: tpl, deal: (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-rt1').id, reply_body: fu, append_footer: false, limit: 1 });
-  t('the rates sit in the second text (the follow-up), never in the first', !/Rates used|hard money|DSCR/.test(rpv.data.previews[0].text) && /Example rates used: hard money 12% \+ 2 points vs DSCR 7%/.test(rpv.data.reply_preview), rpv.data);
+  t('the rates sit in the second text (the follow-up), never in the first', !/Rates used|hard money|DSCR/.test(rpv.data.previews[0].text) && /Example rates used: hard money 12% interest \+ 2 points vs DSCR 7% interest/.test(rpv.data.reply_preview), rpv.data);
   t('skip already-texted: a second campaign about the same deal only queues the new buyer (and follow-ups would still line up)', r.data.total === 1, r.data);
   be.dsAnswer.text = 'NO';
   await be.webhook('/hook/sms', { From: au.A4.phone, Body: 'what about the school district', MessageSid: 'SMau4' });

@@ -985,8 +985,8 @@ function dealBreakdown(deal, s = {}) {
   if (!n && !r) return '';
   let all = {};
   try { all = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { all = {}; }
-  const hm = typeof all.hard_money_rate === 'number' ? `hard money ${all.hard_money_rate}%${typeof all.hard_money_points === 'number' ? ` + ${all.hard_money_points} points` : ''}` : '';
-  const dscr = typeof all.dscr_rate === 'number' ? `DSCR ${all.dscr_rate}%${typeof all.dscr_years === 'number' ? ` (${all.dscr_years} yr)` : ''}` : '';
+  const hm = typeof all.hard_money_rate === 'number' ? `hard money ${all.hard_money_rate}% interest${typeof all.hard_money_points === 'number' ? ` + ${all.hard_money_points} points` : ''}` : '';
+  const dscr = typeof all.dscr_rate === 'number' ? `DSCR ${all.dscr_rate}% interest${typeof all.dscr_years === 'number' ? ` (${all.dscr_years} yr)` : ''}` : '';
   const fd = flipDownPct(deal, s);
   return [
     n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}) with ${fd}% down.` : `Flip profit about ${money(n.flip_profit)} with ${fd}% down.`),
