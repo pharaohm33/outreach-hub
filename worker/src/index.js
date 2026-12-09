@@ -987,11 +987,14 @@ function dealBreakdown(deal, s = {}) {
 function dealNumbers(deal) {
   return [Number(deal.price) > 0 && `Asking ${money(deal.price)}.`, Number(deal.arv) > 0 && `ARV ${money(deal.arv)}.`, Number(deal.rehab) > 0 && `Est. rehab ${money(deal.rehab)}.`].filter(Boolean).join(' ');
 }
-/** When InvestorLift says the deal works for flippers AND for landlords, the first text says so (its verdict words, nothing more). */
-function dealFit(deal) {
+/** When InvestorLift says the deal works for flippers AND for landlords, and the buy-and-hold cash-on-cash return is above coc_min percent (8% by default), the first text says so. */
+function dealFit(deal, s = {}) {
   let n = {};
   try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
-  return /^works/i.test(n.flipper || '') && /^works/i.test(n.landlord || '') ? 'It works for both flip and buy-and-hold investors.' : '';
+  if (!(/^works/i.test(n.flipper || '') && /^works/i.test(n.landlord || ''))) return '';
+  const price = Number(deal.price) || 0, holdDown = typeof n.il_hold_down === 'number' ? n.il_hold_down : Number(s.hold_down_pct ?? 25), cash = (price * holdDown) / 100 + (Number(deal.rehab) || 0);
+  const coc = typeof n.rental_cash_flow_month === 'number' && cash > 0 ? ((n.rental_cash_flow_month * 12) / cash) * 100 : 0;
+  return coc > Number(s.coc_min ?? 8) ? 'It works for both flip and buy-and-hold investors.' : '';
 }
 /** Tells the buyer what else we can send, only for what we really have (a real street address, photos). */
 function dealExtras(deal) {
@@ -1007,7 +1010,7 @@ function dealTokens(deal, s) {
   return {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
-    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal),
+    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
 }
