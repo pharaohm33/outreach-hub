@@ -7,7 +7,7 @@
 import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
-import { sortDeals, profitTier, dealBrief, SORTS } from '../docs/js/dealsort.js';
+import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
 const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate } = worker.__test;
 
 const out = document.getElementById('out');
@@ -42,6 +42,16 @@ try {
     t('sorting never changes the list you pass in, and an unknown order leaves it as it is', ids(all) === 'ABCDEF' && ids(sortDeals(all, 'nonsense', now)) === 'ABCDEF');
     t('profit tiers: 30%+, 20-30, 10-20, under 10, none', [A, C, D, F, E].map(profitTier).join('') === '01234');
     t('deal brief tells deals apart: flip profit and how old', dealBrief(A, now) === 'flip 35% · 20 days old' && dealBrief(D, now) === 'flip 12% · new today' && dealBrief(E, now) === 'new today' && Object.keys(SORTS).length === 5, [dealBrief(A, now), dealBrief(D, now), dealBrief(E, now)]);
+  }
+  {
+    const dl = [['A', 'Austin', 'TX'], ['B', 'Austin', 'tx'], ['C', 'Dallas', 'TX'], ['D', 'Raleigh', 'NC'], ['E', '', ''], ['F', 'austin', 'NC']].map(([name, city, state], i) => ({ id: i + 1, name, city, state }));
+    const nm = (l) => l.map((d) => d.name).join('');
+    t('filter by state ignores case and leaves out deals with no place', nm(filterDeals(dl, { state: 'tx' })) === 'ABC' && nm(filterDeals(dl, { state: 'NC' })) === 'DF');
+    t('filter by city (and state together)', nm(filterDeals(dl, { city: 'AUSTIN' })) === 'ABF' && nm(filterDeals(dl, { state: 'TX', city: 'Austin' })) === 'AB' && nm(filterDeals(dl, {})) === 'ABCDEF');
+    const po = placeOptions(dl, 'TX');
+    t('state and city boxes list only real places, most deals first, cities narrowed to the chosen state', JSON.stringify(po.states) === '[["TX",3],["NC",2]]' && JSON.stringify(po.cities) === '[["Austin",2],["Dallas",1]]' && placeOptions(dl, '').cities.length === 3, po);
+    const ph = placeSelectHtml(dl, { state: 'TX', city: 'Dallas' });
+    t('the boxes mark what is chosen and show counts', /<option value="TX" selected>TX \(3\)<\/option>/.test(ph.states) && /<option value="Dallas" selected>Dallas \(1\)<\/option>/.test(ph.cities) && /Any state/.test(ph.states) && /Any city/.test(ph.cities), ph);
   }
   // phone normalising
   t('normPhone 10 digits', normPhone('(415) 555-2671') === '+14155552671');

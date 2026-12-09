@@ -1,5 +1,5 @@
 import { get, post, put, del, qs } from '../api.js';
-import { SORTS, savedSort, saveSort, sortDeals, dealBrief } from '../dealsort.js';
+import { SORTS, savedSort, saveSort, sortDeals, dealBrief, filterDeals, placeSelectHtml } from '../dealsort.js';
 import { $, esc, fmtPhone, fullName, initials, timeAgo, modal, confirmDialog, toast, statusBadge, listOptions, LISTS, STATUS_LABELS } from '../util.js';
 
 let root, ctx, st;
@@ -29,14 +29,23 @@ function numbersHtml(d) {
   return bits.length ? `<div class="small" style="margin-top:6px"><span class="badge">Buyer profit check</span> ${bits.map(esc).join(' &nbsp;|&nbsp; ')}</div>` : '';
 }
 const inOrder = (list) => sortDeals(list, st.order);
+/** The State and City boxes: only places your deals are in, with how many each has. Picking a state narrows the cities. */
+function renderPlaces() {
+  const h = placeSelectHtml(st.deals, st.filter);
+  const a = $('#f-state', root), b = $('#f-city', root);
+  if (a) a.innerHTML = h.states;
+  if (b) b.innerHTML = h.cities;
+}
 
 function renderList() {
-  const open = inOrder(st.deals.filter((d) => d.status === 'active')), done = st.deals.filter((d) => d.status !== 'active');
+  renderPlaces();
+  const shown = filterDeals(st.deals, st.filter);
+  const open = inOrder(shown.filter((d) => d.status === 'active')), done = shown.filter((d) => d.status !== 'active');
   const card = (d) => `<div class="card clickable" data-act="open" data-id="${d.id}" style="margin-bottom:12px;cursor:pointer">
       <div class="row"><strong>${esc(d.name)}</strong>${d.smb_id ? '<span class="badge s-voicemailed">SendMyBuyer</span>' : ''}${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}<span class="spacer"></span>
       <span class="muted small">${dealBrief(d) ? esc(dealBrief(d)) + ' &middot; ' : ''}${d.buyers} buyer${d.buyers === 1 ? '' : 's'} &middot; ${d.texted || 0} texted &middot; ${d.replied || 0} replied${d.waiting ? ` &middot; <strong>${d.waiting} need your OK</strong>` : ''} &middot; ${d.engaged} engaged</span></div>
       ${d.notes ? `<div class="muted small" style="margin-top:6px">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}</div>`;
-  $('#body', root).innerHTML = (open.length ? open.map(card).join('') : '<div class="card empty">No deals yet. Press New deal, name it after the property, then add buyers to it.</div>')
+  $('#body', root).innerHTML = (open.length ? open.map(card).join('') : `<div class="card empty">${st.filter.state || st.filter.city ? 'No open deals in that place. Pick Any state / Any city to see them all.' : 'No deals yet. Press New deal, name it after the property, then add buyers to it.'}</div>`)
     + (done.length ? `<h2 style="margin:20px 0 10px">Closed deals</h2>${done.map(card).join('')}` : '');
 }
 
@@ -191,16 +200,18 @@ async function onClick(e) {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { deals: [], deal: null, buyers: [], order: savedSort() };
+    st = { deals: [], deal: null, buyers: [], order: savedSort(), filter: { state: '', city: '' } };
     root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div><div class="sub" id="synced"></div></div><div class="row"><button class="btn" data-act="sync">Sync now</button><button class="btn primary" data-act="new">New deal</button></div></div>
       <label class="inline small" style="display:flex;margin-bottom:12px"><input type="checkbox" id="smb-auto"> Sync with SendMyBuyer when I open the hub (needs the deal helper on your Mac)</label>
-      <label class="inline small" style="display:flex;margin-bottom:12px;gap:8px;align-items:center">Sort open deals by <select id="order" style="width:auto">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === st.order ? 'selected' : ''}>${v}</option>`).join('')}</select></label><div id="body"></div>`;
+      <label class="inline small" style="display:flex;margin-bottom:12px;gap:8px;align-items:center">Sort open deals by <select id="order" style="width:auto">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === st.order ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+      <div class="row" style="margin-bottom:12px;gap:8px;flex-wrap:wrap"><select id="f-state" style="width:auto" aria-label="State"><option value="">Any state</option></select><select id="f-city" style="width:auto" aria-label="City"><option value="">Any city</option></select></div><div id="body"></div>`;
     root.onclick = onClick;
     root.onchange = async (e) => {
       if (e.target.id === 'smb-auto') {
         try { await put('/settings', { smb_sync_on_open: e.target.checked }); toast(e.target.checked ? 'Deals will sync when you open the hub' : 'Deals will not sync by themselves'); } catch (err) { e.target.checked = !e.target.checked; toast(err.message, 'error'); }
         return;
       }
+      if (e.target.id === 'f-state' || e.target.id === 'f-city') { if (e.target.id === 'f-state') { st.filter = { state: e.target.value, city: '' }; } else st.filter.city = e.target.value; renderList(); return; }
       if (e.target.id === 'order') { st.order = e.target.value; saveSort(st.order); renderList(); return; }
       if (!e.target.matches('select[data-act=pick]')) return;
       try { await put(`/contacts/${e.target.dataset.id}/list`, { list: e.target.value }); await openDeal(st.deal.id); toast('List updated'); } catch (err) { toast(err.message, 'error'); await openDeal(st.deal.id); }
