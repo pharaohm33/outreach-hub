@@ -40,7 +40,7 @@ function renderList() {
   const open = inOrder(st.deals.filter((d) => d.status === 'active')), done = st.deals.filter((d) => d.status !== 'active');
   const card = (d) => `<div class="card clickable" data-act="open" data-id="${d.id}" style="margin-bottom:12px;cursor:pointer">
       <div class="row"><strong>${esc(d.name)}</strong>${d.smb_id ? '<span class="badge s-voicemailed">SendMyBuyer</span>' : ''}${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}<span class="spacer"></span>
-      <span class="muted small">${d.buyers} buyer${d.buyers === 1 ? '' : 's'} &middot; ${d.engaged} engaged</span></div>
+      <span class="muted small">${d.buyers} buyer${d.buyers === 1 ? '' : 's'} &middot; ${d.texted || 0} texted &middot; ${d.replied || 0} replied${d.waiting ? ` &middot; <strong>${d.waiting} need your OK</strong>` : ''} &middot; ${d.engaged} engaged</span></div>
       ${d.notes ? `<div class="muted small" style="margin-top:6px">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}</div>`;
   $('#body', root).innerHTML = (open.length ? open.map(card).join('') : '<div class="card empty">No deals yet. Press New deal, name it after the property, then add buyers to it.</div>')
     + (done.length ? `<h2 style="margin:20px 0 10px">Closed deals</h2>${done.map(card).join('')}` : '');
@@ -48,12 +48,15 @@ function renderList() {
 
 async function openDeal(id) {
   const r = await get(`/deals/${id}`);
-  st.deal = r.deal; st.buyers = r.buyers;
+  st.deal = r.deal; st.buyers = r.buyers; st.funnel = r.funnel || {}; st.stage = '';
   renderDeal();
 }
 
+/** Where each buyer stands on one deal, in the order a buyer moves through it. */
+const STAGES = { not_texted: 'Not texted yet', texted: 'Texted', replied: 'Replied', waiting: 'Needs your OK', details_sent: 'Details sent', said_no: 'Said no', no_texts: 'No texts' };
 function renderDeal() {
-  const { deal: d, buyers } = st;
+  const { deal: d } = st;
+  const all = st.buyers, buyers = st.stage ? all.filter((b) => b.stage === st.stage) : all;
   const counts = {};
   buyers.forEach((b) => { counts[b.status] = (counts[b.status] || 0) + 1; });
   const summary = BUYER_LISTS.filter((k) => counts[k]).map((k) => `${STATUS_LABELS[k]} ${counts[k]}`).join(' &middot; ');
@@ -65,11 +68,13 @@ function renderDeal() {
     <div class="card" style="margin-bottom:12px"><h2 style="margin:0">${esc(d.name)} ${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}</h2>
       ${d.notes ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}
       <div class="small" style="margin-top:8px">${propertyLine(d)}</div>
-      <div class="muted small" style="margin-top:8px">${buyers.length} buyer${buyers.length === 1 ? '' : 's'}${summary ? ' &middot; ' + summary : ''}</div>
+      <div class="muted small" style="margin-top:8px">${all.length} buyer${all.length === 1 ? '' : 's'}${summary ? ' &middot; ' + summary : ''}</div>
+      <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px"><span class="muted small">Track:</span>${Object.keys(STAGES).filter((k) => st.funnel[k]).map((k) => `<button class="btn sm ${st.stage === k ? 'primary' : ''}" data-act="stage" data-stage="${k}">${STAGES[k]} ${st.funnel[k]}</button>`).join('')}${st.stage ? '<button class="btn sm" data-act="stage" data-stage="">Show all</button>' : ''}</div>
       <div class="row" style="margin-top:12px"><button class="btn primary sm" data-act="matches">Find likely buyers</button><button class="btn sm" data-act="details">Property details</button>
         <button class="btn sm" data-act="text-all" ${buyers.length ? '' : 'disabled'}>Text this deal's buyers</button><button class="btn sm" data-act="add-list">Add buyers from a list</button><button class="btn sm" data-act="add-find">Find a buyer to add</button></div></div>
-    <div class="card flush">${buyers.length ? `<table class="table"><thead><tr><th>Buyer</th><th>List</th><th></th></tr></thead><tbody>${buyers.map((b) => `
+    <div class="card flush">${buyers.length ? `<table class="table"><thead><tr><th>Buyer</th><th>On this deal</th><th>List</th><th></th></tr></thead><tbody>${buyers.map((b) => `
       <tr><td><strong>${esc(fullName(b))}</strong><div class="muted small">${esc(fmtPhone(b.phone))}${b.company ? ' &middot; ' + esc(b.company) : ''}</div></td>
+        <td><span class="badge ${b.stage === 'waiting' ? 'red' : ''}">${STAGES[b.stage] || ''}</span>${b.texted_at ? `<div class="muted small">texted ${esc(timeAgo(b.texted_at))}</div>` : ''}</td>
         <td><select class="list-pick" data-act="pick" data-id="${b.id}">${listOptions(b.status)}</select>${b.sms_opt_out ? ' <span class="badge red">No texts</span>' : ''}</td>
         <td style="white-space:nowrap"><button class="btn sm" data-act="text" data-id="${b.id}">Text</button> <button class="btn sm" data-act="remove" data-id="${b.id}">Remove</button></td></tr>`).join('')}</tbody></table>`
       : '<div class="empty">No buyers on this deal yet.</div>'}</div>`;
@@ -133,6 +138,8 @@ async function onClick(e) {
       b.disabled = false; b.textContent = 'Sync now';
       if (!res.ok) toast(res.error, 'error');
       else { const sum = summary(res); toast(sum ? 'SendMyBuyer deals: ' + sum : 'Deals are already up to date'); await loadList(); }
+    } else if (act === 'stage') {
+      st.stage = b.dataset.stage || ''; renderDeal();
     } else if (act === 'new') {
       const m = modal({ title: 'New deal', body: dealForm(), actions: [{ label: 'Cancel' }, { label: 'Create', kind: 'primary', onClick: async () => {
         const d = await post('/deals', { name: $('#dn', m.el).value, notes: $('#dt', m.el).value });

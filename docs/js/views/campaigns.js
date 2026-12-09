@@ -29,12 +29,14 @@ function replyPayload() {
 }
 
 let previewTimer, previewSeq = 0;
+/** Only when a deal is picked: leave out buyers already texted about it, so nobody gets the same deal twice. */
+const skipTexted = () => !!($('#deal', root).value && $('#skip-texted', root).checked);
 /** Asks the Worker for the audience size and the first 3 texts exactly as they will go out (same code that queues them). */
 async function refreshAudience() {
   const seq = ++previewSeq;
   const rp = replyPayload();
   const r = await post('/campaigns/preview', { body: $('#body', root).value, deal: $('#deal', root).value || undefined, tag: $('#tag', root).value, status: $('#status', root).value,
-    append_footer: $('#footer', root).checked, reply_body: rp.reply_body, limit: 3 });
+    append_footer: $('#footer', root).checked, skip_texted: skipTexted(), reply_body: rp.reply_body, limit: 3 });
   if (seq !== previewSeq) return;
   st.audience = r.total;
   st.shown = r;
@@ -61,6 +63,7 @@ function renderPreview() {
   $('#drip-s', root).disabled = !dripOn;
   $('#drip-note', root).textContent = dripOn && st.audience ? `About ${fmtSpan(st.audience * secs)} to send everything.` : dripOn ? '' : 'Drip is off: texts go out in fast batches.';
   $('#aud', root).textContent = st.audience == null ? '' : `${st.audience.toLocaleString()} contact${st.audience === 1 ? '' : 's'} match (anyone who replied STOP or is marked do-not-call is skipped automatically)`;
+  $('#skip-box', root).style.display = $('#deal', root).value ? '' : 'none';
   $('#reply-box', root).classList.toggle('dim', !$('#deal', root).value);
   $('#reply-help', root).textContent = !$('#deal', root).value ? 'Pick a deal above to turn this on.' : { off: 'Replies are left for you to answer in the Inbox.', manual: 'Every answer that is not a clear no gets a drafted follow-up that waits for your OK (here and in Telegram).',
     auto: 'A clear yes gets the follow-up by itself. A clear no is left alone. Anything unclear is read by DeepSeek if it is set up, otherwise it waits for your OK.' }[$('#reply-mode', root).value];
@@ -160,7 +163,7 @@ async function launch() {
   btn.disabled = true;
   try {
     const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip,
-      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, from_number: $('#from', root).value, deal: $('#deal', root).value || undefined, ...replyPayload() });
+      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, from_number: $('#from', root).value, deal: $('#deal', root).value || undefined, skip_texted: skipTexted(), ...replyPayload() });
     toast(`${r.total} texts queued`, 'success');
     post('/sms/process').catch(() => {});
     $('#body', root).value = '';
@@ -188,10 +191,11 @@ export default {
           <label>Name<input id="name" placeholder="October promo"></label>
           <label>Send from <span class="muted small">(your numbers)</span><div class="row" style="gap:6px"><select id="from" style="flex:1"></select><button type="button" class="btn sm" data-act="scan-nums" title="Look for numbers you just added in SignalWire">Scan</button></div></label>
           <div class="field-row">
-            <label>Deal <span class="muted small">(only that deal's buyers)</span><select id="deal"><option value="">Any</option>${deals.map((d) => `<option value="${d.id}" ${String(d.id) === String(params?.get?.('deal') || '') ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
+            <label>Deal <span class="muted small">(texts only the buyers assigned to it)</span><select id="deal"><option value="">Pick a deal</option>${deals.map((d) => `<option value="${d.id}" ${String(d.id) === String(params?.get?.('deal') || '') ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
           <label>Tag<select id="tag"><option value="">Everyone</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
             <label>Status<select id="status"><option value="">Any</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           </div>
+          <label class="inline" id="skip-box" style="display:none;margin:-4px 0 6px"><input type="checkbox" id="skip-texted" checked> Skip buyers who already got a text about this deal</label>
           <div class="muted small" id="aud" style="margin:-6px 0 12px"></div>
           <div class="field-row"><label>Texts are signed by<input id="sender" value="${esc(s.sender_name || '')}" placeholder="Emmanuel"></label><label>Company named in texts<input id="company" value="${esc(s.company_name || '')}" placeholder="Suede Buffalo"></label></div>
           <div class="row" style="justify-content:space-between;margin-bottom:4px"><span>Message</span><button type="button" class="btn sm" data-act="use-tpl" title="Fills in your saved deal message">Use my deal message</button></div>
@@ -269,7 +273,7 @@ export default {
       if (e.target.id === 'sender' || e.target.id === 'company') {
         try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
       } else if (e.target.id === 'deal') { autoFill(); later(); }
-      else if (['tag', 'status', 'reply-mode', 'footer'].includes(e.target.id)) later();
+      else if (['tag', 'status', 'reply-mode', 'footer', 'skip-texted'].includes(e.target.id)) later();
     };
     /** Picking a deal fills in the whole first text and the campaign name for you. Your own edits are never overwritten: it only replaces an empty box or the text it filled in itself. */
     const autoFill = () => {

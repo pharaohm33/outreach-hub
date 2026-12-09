@@ -106,8 +106,8 @@ const DEFAULTS = {
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
-  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}} that looks like what you have been buying, and I wanted to run it by you first. Want more details?',
-  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{extras}} Full details: {{link}} Let us know if you are interested.',
+  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}}. {{numbers}} {{disclaimer}} Want more details?',
+  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{disclaimer}} {{extras}} Full details: {{link}} Let us know if you are interested.',
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
@@ -882,7 +882,14 @@ function isoDate(v) {
 function audienceWhere(q) {
   const f = contactFilter(q);
   const base = 'c.sms_opt_out = 0 AND c.dnc = 0';
-  return { where: f.where ? f.where.replace(/^WHERE /, `WHERE ${base} AND `).replace(/\b(tags|status|id)\b/g, 'c.$1') : `WHERE ${base}`, b: f.b };
+  let where = f.where ? f.where.replace(/^WHERE /, `WHERE ${base} AND `).replace(/\b(tags|status|id)\b/g, 'c.$1') : `WHERE ${base}`;
+  const b = [...f.b];
+  // optionally leave out buyers who already got a text about this deal (from any campaign but the one being queued)
+  if (q.skipTexted && q.deal) {
+    where += ` AND c.id NOT IN (SELECT m.contact_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = ? AND ca.id != ? AND m.direction = 'out' AND m.status IN ('queued', 'sending', 'sent', 'delivered'))`;
+    b.push(Number(q.deal), Number(q.exceptCampaign) || 0);
+  }
+  return { where, b };
 }
 /** The four contact words, filled in exactly the way the SQL does it when a campaign is queued. */
 function mergeContact(text, c) {
@@ -951,15 +958,25 @@ function dealExtras(deal) {
   const addr = !!String(deal.address || '').trim(), pics = Number(deal.photos) > 0;
   return addr && pics ? 'We have the address and photos ready for you.' : addr ? 'We have the address ready for you.' : pics ? 'We have photos ready for you.' : '';
 }
+/** Said whenever a text shows figures about a deal: the buyer checks everything and owns their own decision. */
+const DISCLAIMER = 'All numbers are estimates. Please verify everything with your own due diligence; you are responsible for your own analysis.';
+const hasFigures = (deal) => !!(dealNumbers(deal) || dealBreakdown(deal));
 /** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
 function dealTokens(deal, s) {
   const place = [deal.city, deal.state].filter(Boolean).join(', ');
   return {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
-    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal),
+    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal), disclaimer: hasFigures(deal) ? DISCLAIMER : '',
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
+}
+const DEAL_WORDS = /\{\{(address|city|state|county|price|arv|rehab|numbers|extras|disclaimer|type|link|breakdown|deal)\}\}/;
+/** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
+function fillDeal(text, deal, s) {
+  let out = fillTokens(text, dealTokens(deal, s));
+  if (hasFigures(deal) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal)].some((f) => f && out.includes(f))) out += ' ' + DISCLAIMER;
+  return out;
 }
 /** What the same four contact tokens do in SQL (see POST /campaigns), done in JS for previews and replies. */
 const contactTokens = (c) => ({ first_name: c.first_name || 'there', last_name: c.last_name || '', company: c.company || '', name: `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'there' });
@@ -1011,7 +1028,7 @@ async function classifyWithAI(env, text) {
   } catch { return 'unsure'; }
 }
 /** The follow-up text for one buyer: deal and contact words filled in, opt-out line on. */
-const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillTokens(template, dealTokens(deal, s)), contactTokens(c)), s, s.append_footer);
+const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillDeal(template, deal, s), contactTokens(c)), s, s.append_footer);
 
 /** A buyer answered a deal text. Decide what to do (nothing, send the follow-up, or put a draft in front of you). Never throws into the webhook. */
 async function handleDealReply(env, ctx, c, body, s) {
@@ -1379,7 +1396,10 @@ const ROUTES = [
   })],
   /* deals */
   ['GET', /^\/deals$/, async ({ env }) => all(env, `SELECT d.*, (SELECT count(*) FROM deal_buyers b WHERE b.deal_id = d.id) AS buyers,
-      (SELECT count(*) FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = d.id AND c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS engaged
+      (SELECT count(*) FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = d.id AND c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS engaged,
+      (SELECT count(DISTINCT m.contact_id) FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = d.id AND m.direction = 'out' AND m.status IN ('sent', 'delivered')) AS texted,
+      (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND EXISTS (SELECT 1 FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = d.id AND m.contact_id = r.contact_id AND m.direction = 'out' AND m.sent_at IS NOT NULL AND r.created_at >= m.sent_at)) AS replied,
+      (SELECT count(*) FROM deal_replies r JOIN campaigns ca ON ca.id = r.campaign_id WHERE ca.deal_id = d.id AND r.status = 'draft') AS waiting
       FROM deals d ORDER BY (d.status = 'active') DESC, d.id DESC`)],
   ['POST', /^\/deals$/, async ({ env, body }) => {
     const name = String(body.name || '').trim().slice(0, 120);
@@ -1392,11 +1412,25 @@ const ROUTES = [
     if (body.deals.length > 1000) throw new ApiError(400, 'Too many deals in one sync');
     return syncSmbDeals(env, body.deals);
   }],
-  ['GET', /^\/deals\/(\d+)$/, async ({ env, args }) => ({
-    deal: need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'),
-    buyers: (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.company, c.status, c.dnc, c.sms_opt_out, c.last_message_at, b.added_at
-      FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = ? ORDER BY b.added_at DESC`, Number(args[0]))),
-  })],
+  ['GET', /^\/deals\/(\d+)$/, async ({ env, args }) => {
+    const id = Number(args[0]);
+    const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', id), 'Deal not found');
+    const rows = await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.company, c.status, c.dnc, c.sms_opt_out, c.last_message_at, b.added_at
+      FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = ? ORDER BY b.added_at DESC`, id);
+    // Where each buyer stands on THIS deal: texted about it, answered, details sent, and so on.
+    const texted = new Map((await all(env, `SELECT m.contact_id, min(m.sent_at) AS first_at, max(m.sent_at) AS last_at FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
+      WHERE ca.deal_id = ? AND m.direction = 'out' AND m.status IN ('sent', 'delivered') GROUP BY m.contact_id`, id)).map((r) => [r.contact_id, r]));
+    const heard = new Map((await all(env, `SELECT contact_id, max(created_at) AS at FROM messages WHERE direction = 'in' AND contact_id IN (SELECT contact_id FROM deal_buyers WHERE deal_id = ?) GROUP BY contact_id`, id)).map((r) => [r.contact_id, r.at]));
+    const verdict = new Map((await all(env, `SELECT r.contact_id, r.status FROM deal_replies r JOIN campaigns ca ON ca.id = r.campaign_id WHERE ca.deal_id = ? ORDER BY r.id`, id)).map((r) => [r.contact_id, r.status]));
+    const funnel = {};
+    const buyers = rows.map((c) => {
+      const t = texted.get(c.id), answered = !!t && (heard.get(c.id) || 0) >= t.first_at, v = verdict.get(c.id);
+      const stage = c.dnc || c.sms_opt_out ? 'no_texts' : v === 'draft' ? 'waiting' : v === 'sent' ? 'details_sent' : v === 'declined' ? 'said_no' : answered ? 'replied' : t ? 'texted' : 'not_texted';
+      funnel[stage] = (funnel[stage] || 0) + 1;
+      return { ...c, stage, texted_at: t ? t.last_at : null };
+    });
+    return { deal, buyers, funnel };
+  }],
   ['PUT', /^\/deals\/(\d+)$/, async ({ env, args, body }) => {
     need(await first(env, 'SELECT id FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
     const sets = [], b = [];
@@ -1493,8 +1527,9 @@ const ROUTES = [
     const replyMode = ['auto', 'manual'].includes(body.reply_mode) ? body.reply_mode : 'off';
     const replyBody = replyMode === 'off' ? '' : String(body.reply_body || s.deal_followup_template || '').trim();
     if (replyMode !== 'off' && !deal) throw new ApiError(400, 'Pick the deal first: the follow-up to replies is about that deal.');
+    if (!deal && DEAL_WORDS.test(text + ' ' + replyBody + ' ' + (Array.isArray(body.followups) ? body.followups.map((f) => f?.body).join(' ') : ''))) throw new ApiError(400, 'This message talks about a deal. Pick the deal first, so its details fill in and the buyers are tracked on it.');
     if (replyMode !== 'off' && !replyBody) throw new ApiError(400, 'Write the follow-up message that goes to buyers who answer.');
-    if (deal) text = fillTokens(text, dealTokens(deal, s));
+    if (deal) text = fillDeal(text, deal, s);
     text = addFooter(text, s, body.append_footer ?? s.append_footer);
     if (body.from_number === 'rotate') {
       if (!(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'rotate'"))) throw new ApiError(400, 'No numbers are in the auto-rotate pool yet. Set that on each number in Settings.');
@@ -1511,11 +1546,9 @@ const ROUTES = [
       if (!n.connected) await wireNumber(env, s, origin, n.sid);
       fromNum = want;
     }
-    const { where, b: whereB } = audienceWhere({ tag: body.tag, status: body.status, deal: dealId });
-    const f = { b: whereB };
     const now = Date.now();
     const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400)); // 0 = no drip, send in fast batches
-    const withFooter = (b) => addFooter(deal ? fillTokens(b, dealTokens(deal, s)) : b, s, body.append_footer ?? s.append_footer);
+    const withFooter = (b) => addFooter(deal ? fillDeal(b, deal, s) : b, s, body.append_footer ?? s.append_footer);
     const followups = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => ({
       body: String(f?.body || '').trim(), delay_ms: Math.round(Number(f?.delay_minutes) * 60000),
     }));
@@ -1526,6 +1559,8 @@ const ROUTES = [
     const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
       name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`, dealId && `deal:${dealId}`].filter(Boolean).join(' ') || 'all', 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now, fromNum, dealId);
     const id = created.meta.last_row_id;
+    const { where, b: whereB } = audienceWhere({ tag: body.tag, status: body.status, deal: dealId, skipTexted: !!body.skip_texted, exceptCampaign: id });
+    const f = { b: whereB };
     if (replyMode !== 'off') await run(env, 'UPDATE campaigns SET reply_mode = ?, reply_body = ? WHERE id = ?', replyMode, replyBody, id);
     const sendAt =drip ? `${now} + (ROW_NUMBER() OVER (ORDER BY c.id) - 1) * ${drip * 1000}` : `${now}`;
     const ins = await run(env, `INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, send_at)
@@ -1550,11 +1585,11 @@ const ROUTES = [
     const s = await getSettings(env);
     let text = String(body.body || '').trim();
     const deal = body.deal ? need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(body.deal)), 'Deal not found') : null;
-    const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined });
+    const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined, skipTexted: !!body.skip_texted });
     const total = (await first(env, `SELECT count(*) AS n FROM contacts c ${where}`, ...b)).n;
     if (!text) return { total, previews: [], warnings: [], reply_preview: '' }; // just the audience size
     const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal) : [];
-    if (deal) text = fillTokens(text, dealTokens(deal, s));
+    if (deal) text = fillDeal(text, deal, s);
     text = addFooter(text, s, body.append_footer ?? s.append_footer);
     const rows = await all(env, `SELECT c.* FROM contacts c ${where} ORDER BY c.id LIMIT ?`, ...b, Math.max(1, Math.min(Number(body.limit) || 3, 10)));
     const previews = rows.map((c) => ({ contact_id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.company || '', phone: c.phone, text: mergeContact(text, c) }));
