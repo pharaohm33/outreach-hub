@@ -9,6 +9,32 @@ const CALL_LABEL = (c) => {
   return `<span class="badge">${esc(c.status)}</span>`;
 };
 
+const usd = (n, d = 2) => (n == null ? 'n/a' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+const PERIODS = [['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
+const balText = (b, name, where) => (b && b.amount != null ? `${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : usd(b.amount)}${b.available === false ? ' (not available for use)' : ''}`
+  : b && b.configured === false ? 'Not set up' : b && b.missing ? 'Not set up' : b && b.error ? esc(b.error) : `Not shown by ${name}'s API. Check ${where}.`);
+function usageCard(u) {
+  if (!u) return '<h2>Usage and cost</h2><p class="muted">Loading&hellip;</p>';
+  if (u.error) return `<h2>Usage and cost</h2><p class="muted">${esc(u.error)}</p>`;
+  const sms = u.sms, ds = u.deepseek;
+  const smsRows = PERIODS.map(([k, label]) => { const p = sms.periods[k]; return `<tr><td>${label}</td><td>${p.count}</td><td>${usd(p.cost)}</td><td>${p.avg == null ? 'n/a' : usd(p.avg, 4)}${p.estimated ? ` <span class="muted small">(${p.estimated} not priced yet)</span>` : ''}</td></tr>`; }).join('');
+  const numRows = sms.by_number.map((n) => `<tr><td>${esc(n.number)}</td><td>${n.count}</td><td>${usd(n.cost)}</td><td>${usd(n.avg, 4)}</td></tr>`).join('');
+  const dsRows = PERIODS.map(([k, label]) => { const p = ds.periods[k]; return p.calls ? `<tr><td>${label}</td><td>${p.calls}</td><td>${p.tokens.toLocaleString('en-US')}</td><td>about ${usd(p.cost, 4)}</td><td>about ${usd(p.avg, 4)}</td></tr>` : ''; }).join('');
+  return `<div class="row" style="justify-content:space-between"><h2 style="margin:0">Usage and cost</h2><span class="muted small">Also in Telegram: send <code>/usage</code></span></div>
+    <div class="grid cols-2" style="margin-top:12px">
+      <div><h3 style="margin:0 0 6px">Texts (SignalWire)</h3>
+        <div class="alert" style="margin:0 0 8px"><strong>Available funds:</strong> ${balText(sms.balance, 'SignalWire', 'the SignalWire dashboard')}</div>
+        <div class="table-wrap"><table><thead><tr><th></th><th>Texts</th><th>Cost</th><th>Average per text</th></tr></thead><tbody>${smsRows}</tbody></table></div>
+        ${numRows ? `<div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Your number (30 days)</th><th>Texts</th><th>Cost</th><th>Average per text</th></tr></thead><tbody>${numRows}</tbody></table></div>` : ''}
+        <p class="muted small" style="margin:6px 0 0">${sms.source === 'estimate' ? 'SignalWire prices could not be read, so these are estimates.' : 'Prices are what SignalWire charged; a text not priced yet is estimated.'}</p></div>
+      <div><h3 style="margin:0 0 6px">DeepSeek (reads unclear replies)</h3>
+        <div class="alert" style="margin:0 0 8px"><strong>Available funds:</strong> ${balText(ds.balance, 'DeepSeek', 'platform.deepseek.com')}</div>
+        ${ds.used ? `<div class="table-wrap"><table><thead><tr><th></th><th>Replies read</th><th>Tokens</th><th>Cost</th><th>Average per reply</th></tr></thead><tbody>${dsRows}</tbody></table></div>`
+          : `<p class="muted" style="margin:0">${ds.configured ? 'Not used yet. It only costs money when it reads an unclear reply.' : 'Not set up (optional). Without it, unclear replies simply wait for you.'}</p>`}
+        <p class="muted small" style="margin:6px 0 0">DeepSeek cost is an estimate from the tokens it reported.</p></div>
+    </div>`;
+}
+
 const TICK = { done: '&#10003;', waiting: '&hellip;', problem: '!', todo: '' };
 function regCard(r) {
   if (!r) return '<h2>Texting approval</h2><p class="muted">Checking with SignalWire&hellip;</p>';
@@ -39,6 +65,7 @@ export default {
     root.innerHTML = `
       <div class="page-head"><div><h1>Dashboard</h1><div class="sub">Last 24 hours</div></div></div>
       ${s.configured ? `<div class="card" id="reg-card" style="margin-bottom:14px">${regCard(ctx.registration)}</div>` : ''}
+      <div class="card" id="usage-card" style="margin-bottom:14px">${usageCard(null)}</div>
       <div class="grid cols-4" style="margin-bottom:14px">
         ${tile(st.sms_sent, 'Texts sent')}
         ${tile(st.replies, 'Replies received', '#/inbox')}
@@ -65,6 +92,8 @@ export default {
         <p class="muted" style="margin:0">Only text people who agreed to hear from you, honour STOP replies (this app does it automatically), and keep calls inside the hours set in Settings.
         Prerecorded voicemail drops count as calls under US rules (TCPA): only use them on numbers you have the right to contact, and scrub against the Do Not Call registry yourself.</p>
       </div>`;
+    const uc = root.querySelector('#usage-card');
+    if (uc) get('/usage').then((u) => { uc.innerHTML = usageCard(u); }).catch((e) => { uc.innerHTML = usageCard({ error: e.message }); });
     const card = root.querySelector('#reg-card');
     if (card) {
       const refresh = async () => { card.innerHTML = regCard(null); card.innerHTML = regCard(await ctx.refreshRegistration()); };

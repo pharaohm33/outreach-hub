@@ -66,6 +66,9 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS deal_replies (
     id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, reply TEXT NOT NULL DEFAULT '',
     verdict TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft', draft TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE (contact_id, campaign_id))`,
+  // one row per DeepSeek call (tokens it reported), so the Usage page can show what it really cost
+  `CREATE TABLE IF NOT EXISTS ai_usage (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS number_rules (
     phone TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'general', deal_id INTEGER)`,
   `CREATE TABLE IF NOT EXISTS recordings (
@@ -119,6 +122,7 @@ const DEFAULTS = {
   deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}.\n\nWe have a {{type}} deal in {{city}}, {{state}}. {{fit}}\n\n{{numbers}}\n\n{{disclaimer}}\n\nWant more details?',
   deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\n{{extras}}\n\nFull details:\n{{link}}\n\nLet us know if you are interested.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
+  sms_rate_est: 0.0085, deepseek_in_per_m: 0.28, deepseek_out_per_m: 0.42, // dollars: a text's estimated cost when SignalWire has not priced it yet; DeepSeek's price per million input / output tokens (change them if the prices change)
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
@@ -136,7 +140,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -299,6 +303,12 @@ async function tgApi(env, method, payload) {
     const d = await r.json().catch(() => ({}));
     return d.ok ? { ok: true, result: d.result } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
   } catch { return { ok: false, error: 'Could not reach Telegram.' }; }
+}
+/** Point Telegram at this Worker for button taps and the /usage command, and list /usage in the bot's command menu. */
+async function connectTelegram(env, origin, s) {
+  const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query', 'message'], drop_pending_updates: true });
+  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }] });
+  return hook;
 }
 /** A button was tapped in Telegram. Only your own chat may do this. */
 async function telegramTap(env, cq) {
@@ -693,6 +703,11 @@ async function webhook(request, env, url, ctx) {
   if (url.pathname === '/hook/telegram') {
     const upd = await request.json().catch(() => ({}));
     if (upd.callback_query) { const p = telegramTap(env, upd.callback_query); if (ctx?.waitUntil) ctx.waitUntil(p); else await p; }
+    const m = upd.message;
+    if (m?.text && /^\/usage(@\w+)?(\s|$)/i.test(m.text) && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) { // /usage: costs and balances, only for your own chat
+      const p = (async () => { await sendTelegram(env, usageText(await buildUsage(env, await getSettings(env)))); })().catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
     return new Response(null, { status: 200 });
   }
   const params = {};
@@ -1095,6 +1110,7 @@ async function classifyWithAI(env, text) {
         { role: 'user', content: String(text).slice(0, 300) }] }),
     });
     const d = await r.json().catch(() => ({}));
+    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0).catch(() => {});
     const a = String(d?.choices?.[0]?.message?.content || '').trim().toUpperCase();
     return a.startsWith('YES') ? 'yes' : a.startsWith('NO') ? 'no' : 'unsure';
   } catch { return 'unsure'; }
@@ -1159,6 +1175,115 @@ async function sendReplyDraft(env, replyId, text) {
   if (dealId) await setDealMember(env, dealId, c.id, true).catch(() => {});
   await markInterested(env, c).catch(() => {});                              // you approved the follow-up, so they are interested
   return { contact_id: c.id };
+}
+
+/* ---------- usage and cost (texts on SignalWire, replies read by DeepSeek) ---------- */
+const cents = (n, d = 2) => (n == null || Number.isNaN(Number(n)) ? 'unknown' : '$' + Number(n).toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d }));
+const segmentsOf = (body) => { const n = String(body || '').length; return n <= 160 ? 1 : Math.ceil(n / 153); };
+const USAGE_PERIODS = [['24h', 'Last 24 hours', 1], ['7d', 'Last 7 days', 7], ['30d', 'Last 30 days', 30]];
+/** Totals for a list of texts [{at, from, segs, price|null}]: how many, what they cost (SignalWire's own price where it has one, an estimate for the rest), the average per text. */
+function smsTotals(list, rate) {
+  let cost = 0, segs = 0, unpriced = 0;
+  for (const m of list) { segs += m.segs; if (m.price == null) { unpriced++; cost += m.segs * rate; } else cost += m.price; }
+  return { count: list.length, segments: segs, cost, avg: list.length ? cost / list.length : null, estimated: unpriced };
+}
+/** The texts you sent in the last 30 days, with the price SignalWire charged (it prices each one once delivered). Falls back to your own records plus the estimate rate when SignalWire cannot be asked. */
+async function sentTexts(env, since) {
+  try {
+    needSW(env);
+    const auth = { Authorization: 'Basic ' + btoa(`${env.SIGNALWIRE_PROJECT_ID}:${env.SIGNALWIRE_API_TOKEN}`), Accept: 'application/json' };
+    let uri = `/api/laml/2010-04-01/Accounts/${env.SIGNALWIRE_PROJECT_ID}/Messages.json?PageSize=1000&DateSent%3E=${new Date(since).toISOString().slice(0, 10)}`;
+    const out = [];
+    for (let i = 0; i < 8 && uri; i++) {
+      const r = await fetch(`https://${swHost(env)}${uri}`, { headers: auth, signal: AbortSignal.timeout(15000) });
+      if (!r.ok) throw new Error(`SignalWire answered ${r.status}`);
+      const d = await r.json();
+      for (const m of d.messages || []) {
+        const at = Date.parse(m.date_sent || m.date_created);
+        if (!/^outbound/i.test(String(m.direction || '')) || !(at >= since) || /^(failed|undelivered|canceled)$/i.test(String(m.status || ''))) continue;
+        const price = m.price == null || m.price === '' ? null : Math.abs(Number(m.price));
+        out.push({ at, from: m.from || '', segs: Number(m.num_segments) || 1, price: Number.isFinite(price) ? price : null });
+      }
+      uri = d.next_page_uri || null;
+    }
+    return { source: 'signalwire', list: out };
+  } catch (e) {
+    const rows = await all(env, "SELECT sent_at, from_number, body FROM messages WHERE direction = 'out' AND status IN ('sent', 'delivered') AND sent_at >= ?", since);
+    return { source: 'estimate', error: e.message, list: rows.map((m) => ({ at: m.sent_at, from: m.from_number || '', segs: segmentsOf(m.body), price: null })) };
+  }
+}
+/** Money left on the SignalWire account, if its API will say. Tries the usual places; says so plainly when it will not. */
+async function swBalance(env) {
+  const tried = [];
+  const find = (o, depth = 0) => {
+    if (!o || typeof o !== 'object' || depth > 3) return null;
+    for (const [k, v] of Object.entries(o)) if (/^(balance|credit|credits|remaining_balance|available_balance|available_credit)$/i.test(k) && v !== null && v !== '' && Number.isFinite(Number(v))) return { amount: Number(v), currency: String(o.currency || o.currency_code || o.balance_currency || 'USD') };
+    for (const v of Object.values(o)) { const f = find(v, depth + 1); if (f) return f; }
+    return null;
+  };
+  for (const path of ['/Balance.json', '.json']) {
+    try {
+      const f = find(await sw(env, 'GET', path));
+      tried.push(`${path}: ${f ? 'found' : 'no balance in the answer'}`);
+      if (f) return { ...f, tried };
+    } catch (e) { tried.push(`${path}: ${String(e.message).slice(0, 80)}`); }
+  }
+  return { amount: null, tried };
+}
+async function deepseekBalance(env) {
+  if (!env.DEEPSEEK_API_KEY) return { configured: false };
+  try {
+    const r = await fetch('https://api.deepseek.com/user/balance', { headers: { authorization: `Bearer ${env.DEEPSEEK_API_KEY}`, accept: 'application/json' }, signal: AbortSignal.timeout(8000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) return { configured: true, amount: null, error: d?.error?.message || `DeepSeek answered ${r.status}` };
+    const b = (d.balance_infos || [])[0];
+    return { configured: true, amount: b ? Number(b.total_balance) : null, currency: b?.currency || 'USD', available: d.is_available !== false };
+  } catch (e) { return { configured: true, amount: null, error: 'Could not reach DeepSeek.' }; }
+}
+async function buildUsage(env, s) {
+  const now = Date.now(), since = now - 30 * 86400000;
+  const rate = Number(s.sms_rate_est ?? 0.0085), inP = Number(s.deepseek_in_per_m ?? 0.28), outP = Number(s.deepseek_out_per_m ?? 0.42);
+  const [sent, swBal, dsBal, ai] = await Promise.all([
+    sentTexts(env, since),
+    env.SIGNALWIRE_PROJECT_ID && env.SIGNALWIRE_API_TOKEN && env.SIGNALWIRE_SPACE ? swBalance(env).catch(() => ({ amount: null, tried: [] })) : Promise.resolve({ amount: null, tried: [], missing: true }),
+    deepseekBalance(env),
+    all(env, 'SELECT at, prompt_tokens, completion_tokens FROM ai_usage WHERE at >= ?', since),
+  ]);
+  const sms = { source: sent.source, error: sent.error, periods: {}, by_number: [] };
+  for (const [key, , days] of USAGE_PERIODS) sms.periods[key] = smsTotals(sent.list.filter((m) => m.at >= now - days * 86400000), rate);
+  const nums = new Map();
+  for (const m of sent.list) { const k = m.from || 'unknown'; if (!nums.has(k)) nums.set(k, []); nums.get(k).push(m); }
+  sms.by_number = [...nums.entries()].map(([number, l]) => ({ number, ...smsTotals(l, rate) })).sort((a, b) => b.count - a.count);
+  sms.balance = swBal;
+  // DeepSeek is only counted for the calls it actually made (it reads unclear replies in automatic mode); nothing is shown as spent until it is used.
+  const deepseek = { configured: !!env.DEEPSEEK_API_KEY, balance: dsBal, periods: {} };
+  for (const [key, , days] of USAGE_PERIODS) {
+    const l = ai.filter((x) => x.at >= now - days * 86400000);
+    const tokens = l.reduce((a, x) => a + x.prompt_tokens + x.completion_tokens, 0);
+    const cost = l.reduce((a, x) => a + (x.prompt_tokens / 1e6) * inP + (x.completion_tokens / 1e6) * outP, 0);
+    deepseek.periods[key] = { calls: l.length, tokens, cost, avg: l.length ? cost / l.length : null };
+  }
+  deepseek.used = deepseek.periods['30d'].calls > 0;
+  return { sms, deepseek, rates: { sms_estimate: rate, deepseek_in_per_m: inP, deepseek_out_per_m: outP } };
+}
+const balanceLine = (b, name, dashboard) => b?.amount != null ? `${name} balance: ${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : cents(b.amount)}${b.available === false ? ' (not available for use)' : ''}` : `${name} balance: ${b?.configured === false ? 'not set up' : b?.missing ? 'not set up' : b?.error ? b.error : `not shown by ${name}'s API, check ${dashboard}`}`;
+/** The Usage report as a short text (Telegram /usage). */
+function usageText(u) {
+  const lines = ['📊 Usage and cost', '', `📱 Texts (SignalWire)${u.sms.source === 'estimate' ? ' (estimated, SignalWire prices unavailable)' : ''}`];
+  for (const [key, label] of USAGE_PERIODS) {
+    const p = u.sms.periods[key];
+    lines.push(`${label}: ${p.count} text${p.count === 1 ? '' : 's'} · ${cents(p.cost)} · avg ${p.avg == null ? 'n/a' : cents(p.avg, 4)} each${p.estimated ? ` (${p.estimated} not priced yet)` : ''}`);
+  }
+  if (u.sms.by_number.length) {
+    lines.push('', 'By number (30 days):');
+    for (const n of u.sms.by_number) lines.push(`${prettyPhone(n.number)}: ${n.count} · ${cents(n.cost)} · avg ${cents(n.avg, 4)}`);
+  }
+  lines.push('', balanceLine(u.sms.balance, 'SignalWire', 'the SignalWire dashboard'), '', '🤖 DeepSeek (reads unclear replies)');
+  if (u.deepseek.used) {
+    for (const [key, label] of USAGE_PERIODS) { const p = u.deepseek.periods[key]; if (p.calls) lines.push(`${label}: ${p.calls} repl${p.calls === 1 ? 'y' : 'ies'} read · ${p.tokens.toLocaleString('en-US')} tokens · about ${cents(p.cost, 4)} · avg about ${cents(p.avg, 4)} per reply`); }
+  } else lines.push(u.deepseek.configured ? 'Not used yet. It only costs money when it reads an unclear reply.' : 'Not set up (optional). Without it, unclear replies simply wait for you.');
+  lines.push(balanceLine(u.deepseek.balance, 'DeepSeek', 'platform.deepseek.com'));
+  return lines.join('\n');
 }
 
 /* ---------- messaging approval (10DLC registration) status ---------- */
@@ -1746,8 +1871,14 @@ const ROUTES = [
     const r = await sendTelegram(env, `✅ Outreach Hub alerts are working. You will get a message here when someone texts you or leaves a voicemail.${appLink(s, 'inbox')}`);
     if (!r.ok) throw new ApiError(400, r.error);
     // Point Telegram's button taps at this Worker.
-    const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query'], drop_pending_updates: true });
+    const hook = await connectTelegram(env, origin, s);
     return { ok: true, buttons: hook.ok, buttons_error: hook.ok ? undefined : hook.error };
+  }],
+  // Re-points Telegram at this Worker (button taps and the /usage command) without sending an alert.
+  ['POST', /^\/telegram\/connect$/, async ({ env, origin }) => {
+    if (!telegramReady(env)) throw new ApiError(400, 'Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID as Worker secrets first.');
+    const hook = await connectTelegram(env, origin, await getSettings(env));
+    return { ok: hook.ok, error: hook.ok ? undefined : hook.error };
   }],
 
   /* incoming calls and the messages people leave */
@@ -1898,6 +2029,7 @@ const ROUTES = [
     return { ok: true };
   }],
 
+  ['GET', /^\/usage$/, async ({ env }) => buildUsage(env, await getSettings(env))],
   ['GET', /^\/stats$/, async ({ env }) => {
     const since = Date.now() - 86400000;
     return first(env, `SELECT

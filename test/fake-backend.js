@@ -72,6 +72,18 @@ export async function createBackend() {
       if (params.To === '+15550000000') return ok({ code: 21610, message: 'Unsubscribed recipient' }, 400);
       return ok({ sid: (entry.sid = 'SM' + n++) }, 201);
     }
+    if (path === '/Messages.json') { // the priced list of texts (what the Usage page reads)
+      const at = (h) => new Date(Date.now() - h * 3600000).toUTCString();
+      return ok({ messages: [
+        { direction: 'outbound-api', from: '+14155550001', num_segments: '1', price: '-0.00800', date_sent: at(2), status: 'delivered' },
+        { direction: 'outbound-api', from: '+14155550001', num_segments: '2', price: '-0.01600', date_sent: at(30), status: 'delivered' },
+        { direction: 'outbound-api', from: '+14155550002', num_segments: '1', price: null, date_sent: at(1), status: 'sent' },
+        { direction: 'outbound-api', from: '+14155550002', num_segments: '1', price: '-0.01000', date_sent: at(24 * 20), status: 'delivered' },
+        { direction: 'outbound-api', from: '+14155550002', num_segments: '1', price: '-0.50000', date_sent: at(3), status: 'failed' },
+        { direction: 'inbound', from: '+14155559999', num_segments: '1', price: '-0.00400', date_sent: at(3), status: 'received' },
+      ], next_page_uri: null });
+    }
+    if (path === '/Balance.json') return ok({ balance: '41.27', currency_code: 'USD' });
     if (path === '/Calls') return ok({ sid: (entry.sid = 'CA' + n++), status: 'queued' }, 201);
     if (path.startsWith('/Calls/')) return ok({ sid: path.split('/')[2] });
     if (path.startsWith('/Recordings/')) {
@@ -97,10 +109,11 @@ export async function createBackend() {
       if (tgFail.on) return new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }), { status: 400 });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
+    if (url.hostname === 'api.deepseek.com' && url.pathname === '/user/balance') return new Response(JSON.stringify({ is_available: true, balance_infos: [{ currency: 'USD', total_balance: '7.50', granted_balance: '0.00', topped_up_balance: '7.50' }] }), { status: 200 });
     if (url.hostname === 'api.deepseek.com') { // the cheap yes/no reader for unclear replies
       const b = JSON.parse(await req.text());
       dsLog.push({ auth: req.headers.get('authorization'), ...b });
-      return new Response(JSON.stringify({ choices: [{ message: { content: dsAnswer.text } }] }), { status: 200 });
+      return new Response(JSON.stringify({ choices: [{ message: { content: dsAnswer.text } }], usage: { prompt_tokens: 120, completion_tokens: 1 } }), { status: 200 });
     }
     if (url.hostname === 'test.signalwire.com') return fakeSignalWire(req.url, { method: req.method, body: await req.text() });
     return realFetch(input, init);

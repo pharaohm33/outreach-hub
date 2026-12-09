@@ -1065,6 +1065,25 @@ try {
   be.dsAnswer.text = 'UNSURE';
   await be.webhook('/hook/sms', { From: au.A5.phone, Body: 'hmm what else do you have', MessageSid: 'SMau5' });
   t('auto with DeepSeek: UNSURE waits for your OK', (await call('GET', '/replies')).data.length === 1, be.dsLog.length);
+  // usage and cost: SignalWire's own prices (failed and inbound texts are not counted), an estimate for an unpriced one, DeepSeek only for calls it really made
+  const us = (await call('GET', '/usage')).data;
+  const near = (x, y) => Math.abs(x - y) < 1e-9;
+  t('usage: texts, cost and average per text for 24 hours, 7 days and 30 days (failed and received texts left out, an unpriced one estimated)', us.sms.source === 'signalwire' && us.sms.periods['24h'].count === 2 && near(us.sms.periods['24h'].cost, 0.0165) && us.sms.periods['24h'].estimated === 1 && near(us.sms.periods['24h'].avg, 0.00825) && us.sms.periods['7d'].count === 3 && near(us.sms.periods['7d'].cost, 0.0325) && us.sms.periods['30d'].count === 4 && near(us.sms.periods['30d'].avg, 0.010625), us.sms.periods);
+  t('usage: average cost per text for each of your numbers', us.sms.by_number.length === 2 && near(us.sms.by_number.find((n) => n.number === '+14155550001').avg, 0.012) && near(us.sms.by_number.find((n) => n.number === '+14155550002').avg, 0.00925), us.sms.by_number);
+  t('usage: SignalWire and DeepSeek available funds', us.sms.balance.amount === 41.27 && us.deepseek.balance.amount === 7.5 && us.deepseek.balance.configured, [us.sms.balance, us.deepseek.balance]);
+  const dsCalls = us.deepseek.periods['30d'].calls;
+  t('usage: DeepSeek counts only the calls it really made, with the tokens it reported', us.deepseek.used && dsCalls === be.dsLog.length && dsCalls > 0 && us.deepseek.periods['30d'].tokens === dsCalls * 121 && near(us.deepseek.periods['30d'].cost, dsCalls * (120 / 1e6 * 0.28 + 1 / 1e6 * 0.42)), us.deepseek);
+  nT = be.tgLog.length;
+  await be.webhookJson('/hook/telegram', { update_id: 9, message: { text: '/usage', chat: { id: 555 }, from: { id: 555 } } });
+  const usageMsg = be.tgLog.slice(nT).find((x) => x.path.endsWith('/sendMessage'));
+  t('/usage in Telegram sends the costs, averages per text and both balances', usageMsg && /Usage and cost/.test(usageMsg.text) && /Last 24 hours: 2 texts/.test(usageMsg.text) && /avg \$0\.0082 each|avg \$0\.0083 each/.test(usageMsg.text) && /SignalWire balance: \$41\.27/.test(usageMsg.text) && /DeepSeek balance: \$7\.50/.test(usageMsg.text) && /repl(y|ies) read/.test(usageMsg.text), usageMsg?.text);
+  nT = be.tgLog.length;
+  await be.webhookJson('/hook/telegram', { update_id: 10, message: { text: '/usage', chat: { id: 999 }, from: { id: 999 } } });
+  t('/usage from any other chat is ignored', !be.tgLog.slice(nT).some((x) => x.path.endsWith('/sendMessage')));
+  nT = be.tgLog.length;
+  r = await call('POST', '/telegram/connect', {});
+  const hk = be.tgLog.slice(nT).find((x) => x.path.endsWith('/setWebhook'));
+  t('connect: Telegram is pointed at the Worker for taps and /usage, and /usage is in the command menu', r.status === 200 && hk && hk.allowed_updates.includes('message') && hk.allowed_updates.includes('callback_query') && be.tgLog.slice(nT).some((x) => x.path.endsWith('/setMyCommands') && x.commands[0].command === 'usage'), be.tgLog.slice(nT));
   delete be.env.DEEPSEEK_API_KEY;
   await call('POST', `/replies/${(await call('GET', '/replies')).data[0].id}/skip`);
   r = await call('POST', '/campaigns', { name: 'No deal replies', body: 'hi', reply_mode: 'manual' });
