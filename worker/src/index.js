@@ -306,7 +306,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -314,6 +314,20 @@ async function telegramTap(env, cq) {
       const done = kind === 'RA' ? await sendReplyDraft(env, cid) : (await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", cid)).meta.changes;
       await say(!done ? 'Already handled' : kind === 'RA' ? 'Queued. It sends within a minute.' : 'Skipped');
       await edit({ inline_keyboard: [] });
+    } else if (kind === 'RI' || kind === 'RN') { // you read an unclear reply: it is interested (keep the follow-up buttons) or it is not (close it)
+      const r = await first(env, 'SELECT * FROM deal_replies WHERE id = ?', cid);
+      const c = r && await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id);
+      if (!c) { await say('Already handled'); }
+      else if (kind === 'RI') {
+        await markInterested(env, c);
+        await say('Moved to Interested');
+        await edit({ inline_keyboard: [[{ text: '✅ Yes, send this', callback_data: `RA|${cid}` }, { text: '❌ Skip', callback_data: `RS|${cid}` }]] });
+      } else {
+        await run(env, "UPDATE deal_replies SET status = 'declined' WHERE id = ? AND status = 'draft'", cid);
+        if (!PAST_INTERESTED.includes(c.status)) await run(env, "UPDATE contacts SET status = 'not_interested', updated_at = ? WHERE id = ?", Date.now(), c.id);
+        await say('Marked not interested');
+        await edit({ inline_keyboard: [] });
+      }
     } else if (kind === 'L') {
       const list = pick === '-' ? '' : pick;
       const c = await setList(env, cid, list);
@@ -1122,8 +1136,11 @@ async function handleDealReply(env, ctx, c, body, s) {
     return;
   }
   const why = verdict === 'yes' ? 'Sounds interested' : 'Not sure what they mean';
-  await notify(env, ctx, `✋ ${whoIs(c, c.phone)} replied about ${deal.name}:\n"${String(body).slice(0, 300)}"\n(${why}.)\n\nFollow-up ready to send:\n${draft}`,
-    { inline_keyboard: [[{ text: '✅ Send it', callback_data: `RA|${id}` }, { text: '❌ Skip', callback_data: `RS|${id}` }]] });
+  // Two messages: what they said, then the follow-up on its own, exactly as the buyer would get it, with the buttons under it.
+  await notify(env, null, `✋ ${whoIs(c, c.phone)} replied about ${deal.name}:\n"${String(body).slice(0, 300)}"\n(${why}.)\n\nIs the next message what you want to send them? Tap a button under it. To answer in your own words instead, reply from the hub:${appLink(s, `inbox?c=${c.id}`)}`);
+  const rows = [[{ text: '✅ Yes, send this', callback_data: `RA|${id}` }, { text: '❌ Skip', callback_data: `RS|${id}` }]];
+  if (verdict !== 'yes') rows.push([{ text: '⭐ Interested', callback_data: `RI|${id}` }, { text: '🚫 Not interested', callback_data: `RN|${id}` }]);
+  await notify(env, null, draft, { inline_keyboard: rows });
 }
 /** Queue the follow-up (the minute cron sends it, inside your sending hours) and put the buyer on the deal. `text` lets you edit the draft first. */
 async function sendReplyDraft(env, replyId, text) {
