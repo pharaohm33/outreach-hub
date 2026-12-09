@@ -968,7 +968,7 @@ try {
   let x = await pf('uuid-pf1');
   t('profit under $30,000 is left out (buyer makes their own offer) and you are told why', !/Flip profit/.test(x.text) && /under your minimum/.test(x.warn), x);
   x = await pf('uuid-pf2');
-  t('profit of $40,000 on a $200,000 deal is shown, with the due-diligence line', /^Profit: Flip profit about [\d.]+% of ARV \(\$40,000\) with 15% down\.\n\nAll numbers are estimates/.test(x.text), x);
+  t('profit of $40,000 on a $200,000 deal is shown, with the due-diligence line', /^Profit: Flip profit about [\d.]+% of ARV \(\$40,000\) with 15% down\.\nThat profit is after financing, holding and closing costs\.\n\nAll numbers are estimates/.test(x.text), x);
   x = await pf('uuid-pf3');
   t('$40,000 on a $5,000,000 deal is under 1% of the price, so it is left out', !/Flip profit/.test(x.text), x);
   x = await pf('uuid-pf4');
@@ -1017,6 +1017,11 @@ try {
   t('a flip that is not tight shows 15% down', /\(\$45,000\) with 15% down\./.test(x.text), x);
   // the loan rates the listing used show up with the breakdown (and only there)
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-rt1', 200000, 60000), buyer: { flip_profit: 60000, flip_profit_pct: 30, hard_money_rate: 12, hard_money_points: 2, dscr_rate: 7, dscr_years: 30 } }, { ...pdeal('uuid-rt2', 200000, 5000), buyer: { flip_profit: 5000, hard_money_rate: 12, hard_money_points: 2, dscr_rate: 7, dscr_years: 30 } }] });
+  await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-hd1', 200000, 60000), buyer: { flip_profit: 60000, hold_days: 70 } }, { ...pdeal('uuid-hd2', 200000, 60000), buyer: { flip_profit: 60000, hold_days: 365 } }] });
+  x = await pf('uuid-hd1');
+  t('the profit line says how long the flip is held (days)', /That profit is after financing, holding \(about 70 days\) and closing costs\./.test(x.text), x);
+  x = await pf('uuid-hd2');
+  t('a long hold is said in months', /holding \(about 12 months\) and closing costs\./.test(x.text), x);
   x = await pf('uuid-rt1');
   t('breakdown shows the hard money rate against the DSCR rate, as the listing used them', /Example rates used: hard money 12% \+ 2 points vs DSCR 7% \(30 yr\)\./.test(x.text), x);
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-il1', 200000, 60000), buyer: { flip_result: 'Tight', flip_profit: 60000, flip_profit_pct: 30, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }, { ...pdeal('uuid-il2', 200000, 2000), buyer: { flip_profit: 2000, il_flip_down: 20, il_hold_down: 20, rental_cash_flow_month: 500 } }] });

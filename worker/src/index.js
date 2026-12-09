@@ -476,7 +476,7 @@ async function setList(env, id, list) {
 /** Keep deals in step with sendmybuyer.com. The browser agent posts each deal's id, code, city, state, status (and type, price); nothing else (no address, no source link).
  *  New live deal -> new hub deal. Site status changes -> the hub deal closes or reopens. A deal you closed or renamed yourself stays that way until the site changes it again.
  *  A deal never seen that is already off the market is skipped, so old dead deals do not fill the list. Nothing is ever deleted. */
-const SMB_NUMBER_KEYS = { flipper: 's', landlord: 's', flip_result: 's', rental_result: 's', exit_risk: 's', flip_profit_pct: 'n', flip_profit: 'n', rental_cap_rate: 'n', rental_cash_flow_month: 'n', hard_money_rate: 'n', hard_money_points: 'n', dscr_rate: 'n', dscr_years: 'n', il_flip_down: 'n', il_hold_down: 'n', listed: 's', listed_days: 'n' };
+const SMB_NUMBER_KEYS = { flipper: 's', landlord: 's', flip_result: 's', rental_result: 's', exit_risk: 's', flip_profit_pct: 'n', flip_profit: 'n', rental_cap_rate: 'n', rental_cash_flow_month: 'n', hard_money_rate: 'n', hard_money_points: 'n', dscr_rate: 'n', dscr_years: 'n', il_flip_down: 'n', il_hold_down: 'n', hold_days: 'n', listed: 's', listed_days: 'n' };
 /** The buyer-profit summary of one deal as stored text: only the known keys, words cut to 80 characters, numbers kept only when they are numbers. '' when there is nothing. */
 function smbNumbers(v) {
   if (!v || typeof v !== 'object' || Array.isArray(v)) return '';
@@ -990,6 +990,7 @@ function dealBreakdown(deal, s = {}) {
   const fd = flipDownPct(deal, s);
   return [
     n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}) with ${fd}% down.` : `Flip profit about ${money(n.flip_profit)} with ${fd}% down.`),
+    n && `That profit is after financing, holding${typeof all.hold_days === 'number' && all.hold_days > 0 ? ` (about ${all.hold_days > 100 ? `${Math.round(all.hold_days / 30)} months` : `${all.hold_days} days`})` : ''} and closing costs.`,
     r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, ${r.down}% down).`,
     (hm || dscr) && `Example rates used: ${[hm, dscr].filter(Boolean).join(' vs ')}.`,
   ].filter(Boolean).join('\n');
