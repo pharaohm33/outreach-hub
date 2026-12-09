@@ -79,8 +79,8 @@ const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString
 /** Where the deal is and what it costs: what a text about it can say, and what buyers are matched on. */
 function propertyLine(d) {
   const place = [d.address, [d.city, d.state].filter(Boolean).join(', '), d.county ? d.county + ' County' : ''].filter(Boolean).join(' · ');
-  const bits = [place, d.asset_type, money(d.price)].filter(Boolean);
-  const missing = [!d.address && 'street address', !d.link && 'link', !(d.price > 0) && 'price'].filter(Boolean);
+  const bits = [place, d.asset_type, money(d.price) && 'Asking ' + money(d.price), money(d.arv) && 'ARV ' + money(d.arv), money(d.rehab) && 'Rehab ' + money(d.rehab), d.photos > 0 && `${d.photos} photo${d.photos === 1 ? '' : 's'}`].filter(Boolean);
+  const missing = [!d.address && 'street address', !d.link && 'link', !(d.price > 0) && 'price', !(d.arv > 0) && 'ARV', !(d.rehab > 0) && 'rehab estimate', !(d.photos > 0) && 'photos'].filter(Boolean);
   return (bits.length ? esc(bits.join(' · ')) : '<span class="muted">No property details yet.</span>')
     + (missing.length ? ` <span class="muted">(missing: ${missing.join(', ')}. Texts use what is filled in.)</span>` : '');
 }
@@ -89,8 +89,9 @@ function propertyForm(d) {
   return `${f('p-address', 'Street address', d.address, 'placeholder="105 Beachcomber Ct"')}
     <div class="field-row">${f('p-city', 'City', d.city)}${f('p-state', 'State', d.state, 'maxlength="2" placeholder="NC"')}${f('p-county', 'County', d.county, 'placeholder="Dare"')}</div>
     <div class="field-row">${f('p-type', 'Type', d.asset_type, 'placeholder="Single Family"')}${f('p-price', 'Asking price', d.price > 0 ? d.price : '', 'inputmode="numeric" placeholder="185000"')}</div>
+    <div class="field-row">${f('p-arv', 'ARV', d.arv > 0 ? d.arv : '', 'inputmode="numeric" placeholder="300000"')}${f('p-rehab', 'Rehab estimate', d.rehab > 0 ? d.rehab : '', 'inputmode="numeric" placeholder="40000"')}${f('p-photos', 'Photos we have', d.photos > 0 ? d.photos : '', 'inputmode="numeric" placeholder="0"')}</div>
     ${f('p-link', 'Link to the deal page', d.link, 'placeholder="https://sendmybuyer.com/deals/..."')}
-    <div class="muted small">SendMyBuyer fills city, state, county, type, price and the page link by itself. Type the street address here if the sync has not brought it in.</div>`;
+    <div class="muted small">SendMyBuyer fills city, state, county, type, price, ARV, rehab estimate, photo count and the page link by itself. Type the street address here if the sync has not brought it in.</div>`;
 }
 const WHY_SHORT = (w) => (w || []).join(', ');
 
@@ -147,7 +148,7 @@ async function onClick(e) {
     } else if (act === 'details') {
       const m = modal({ title: 'Property details', body: propertyForm(st.deal), actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', onClick: async () => {
         const g = (k) => $(`#p-${k}`, m.el).value.trim();
-        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), link: g('link') });
+        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), arv: g('arv'), rehab: g('rehab'), photos: g('photos'), link: g('link') });
         await openDeal(st.deal.id);
       } }] });
     } else if (act === 'matches') await showMatches();

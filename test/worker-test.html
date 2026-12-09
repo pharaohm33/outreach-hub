@@ -773,10 +773,10 @@ try {
   t('dates: any spelling becomes yyyy-mm-dd', isoDate('1/7/2026') === '2026-01-07' && isoDate('2025-09-14') === '2025-09-14' && isoDate('nonsense') === '' && isoDate('') === '', [isoDate('1/7/2026')]);
 
   /* ---------- deal details come from the site (address, link, county, price) ---------- */
-  const ph = { id: 'uuid-ph', code: 'NC-7', city: 'Point Harbor', state: 'NC', county: 'Currituck', status: 'Active', type: 'Single Family', price: 225000, address: '', link: 'https://sendmybuyer.com/deals/uuid-ph.html' };
+  const ph = { id: 'uuid-ph', code: 'NC-7', city: 'Point Harbor', state: 'NC', county: 'Currituck', status: 'Active', type: 'Single Family', price: 225000, arv: 310000, rehab: 45000, photos: 12, address: '', link: 'https://sendmybuyer.com/deals/uuid-ph.html' };
   r = await call('POST', '/deals/sync', { deals: [ph] });
   let phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
-  t('sync brings county, price, type and the page link; no address yet', r.data.created === 1 && phd.county === 'Currituck' && phd.price === 225000 && phd.asset_type === 'Single Family' && phd.link === ph.link && phd.address === '', phd);
+  t('sync brings county, price, ARV, rehab, photo count, type and the page link; no address yet', r.data.created === 1 && phd.county === 'Currituck' && phd.price === 225000 && phd.arv === 310000 && phd.rehab === 45000 && phd.photos === 12 && phd.asset_type === 'Single Family' && phd.link === ph.link && phd.address === '', phd);
   await call('PUT', `/deals/${phd.id}`, { address: '105 Beachcomber Ct' });
   r = await call('POST', '/deals/sync', { deals: [ph] });
   phd = (await call('GET', `/deals/${phd.id}`)).data.deal;
@@ -816,6 +816,8 @@ try {
     { first_name: 'Jon', phone: '4155557204' }, { first_name: 'Dnc', phone: '4155557105' }, { first_name: 'Bad', phone: '12' },
   ] });
   t('import to a deal: buyers land on the deal, a do-not-call contact does not, bad numbers counted', r.data.added === 4 && r.data.updated === 1 && r.data.on_deal === 4 && r.data.invalid === 1, r.data);
+  r = await call('GET', '/contacts?tag=kh-deal&limit=50');
+  t('contacts list says which deals each buyer is on (and nothing for a buyer on none)', r.data.contacts.filter((c) => c.deal_names === phd.name).length === 4 && !r.data.contacts.find((c) => c.phone === '+14155557105').deal_names, r.data.contacts.map((c) => c.deal_names));
   r = await call('POST', '/contacts/import', { deal: 99999, contacts: [{ phone: '4155557299' }] });
   t('import to a deal that does not exist is refused', r.status === 404 || r.status === 400, r);
 
@@ -827,7 +829,7 @@ try {
   const pv = r.data;
   t('preview: shows the first 3 of the deal\'s buyers', r.status === 200 && pv.total === 4 && pv.previews.length === 3, pv);
   t('preview: greeting, Suede Buffalo disclosure, the deal and the quit line, nothing left in {{braces}}', pv.previews.every((p) => /^Hi (Greta|Hal|Ivy)/.test(p.text) && /Suede Buffalo/.test(p.text) && /Point Harbor, NC/.test(p.text) && /Reply QUIT to opt out\.$/.test(p.text) && !/\{\{/.test(p.text)), pv.previews);
-  t('preview: shows what a yes will get (address, price, link, interested question, opt-out)', /105 Beachcomber Ct/.test(pv.reply_preview) && /\$225,000/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
+  t('preview: shows what a yes will get (price, ARV, rehab, we-have-address-and-photos, link, interested question, opt-out; the street address itself is held back)', /Asking \$225,000\. ARV \$310,000\. Est\. rehab \$45,000\./.test(pv.reply_preview) && /We have the address and photos ready/.test(pv.reply_preview) && !/Beachcomber/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
   r = await call('POST', '/campaigns/preview', { body: tpl, deal: phd.id, tag: 'kh-deal' });
   t('preview: audience size follows the filters', r.data.total === 4, r.data.total);
   r = await call('POST', '/campaigns/preview', { body: '', tag: 'kh' });
@@ -860,10 +862,10 @@ try {
   let tg = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage'));
   const draftMsg = tg.find((x) => /Follow-up ready/.test(x.text));
   const draftBtns = draftMsg?.reply_markup?.inline_keyboard.flat() || [];
-  t('manual: a yes puts the drafted follow-up in Telegram with Send and Skip buttons', draftMsg && /105 Beachcomber Ct/.test(draftMsg.text) && draftBtns.some((b) => /^RA\|\d+$/.test(b.callback_data)) && draftBtns.some((b) => /^RS\|\d+$/.test(b.callback_data)), tg);
+  t('manual: a yes puts the drafted follow-up in Telegram with Send and Skip buttons', draftMsg && /Asking \$225,000/.test(draftMsg.text) && draftBtns.some((b) => /^RA\|\d+$/.test(b.callback_data)) && draftBtns.some((b) => /^RS\|\d+$/.test(b.callback_data)), tg);
   t('manual: nothing was sent to the buyer yet', (await call('GET', `/contacts/${greta.id}/messages`)).data.messages.filter((m) => m.direction === 'out').length === 1);
   r = await call('GET', '/replies');
-  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /Beachcomber/.test(r.data[0].draft), r.data);
+  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /ARV \$310,000/.test(r.data[0].draft), r.data);
   const tap2 = (data) => be.webhookJson('/hook/telegram', { update_id: 2, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 11 } } });
   await tap2(draftBtns.find((b) => /^RA/.test(b.callback_data)).callback_data);
   await call('POST', '/sms/process');
@@ -891,7 +893,7 @@ try {
   r = await call('POST', '/contacts/import', { tags: ['auto'], contacts: ['A1', 'A2', 'A3', 'A4', 'A5'].map((n, i) => ({ first_name: n, phone: '41555573' + String(10 + i) })) });
   await call('POST', '/deals', { name: 'Auto deal' });
   const autoDeal = (await call('GET', '/deals')).data.find((d) => d.name === 'Auto deal');
-  await call('PUT', `/deals/${autoDeal.id}`, { city: 'Duck', state: 'NC', address: '9 Dune Rd', price: 300000, link: 'https://sendmybuyer.com/deals/auto.html' });
+  await call('PUT', `/deals/${autoDeal.id}`, { city: 'Duck', state: 'NC', address: '9 Dune Rd', price: 300000, arv: '$400,000', link: 'https://sendmybuyer.com/deals/auto.html' });
   await call('POST', `/deals/${autoDeal.id}/buyers`, { ids: (await call('GET', '/contacts?tag=auto&limit=50')).data.contacts.map((c) => c.id) });
   r = await call('POST', '/campaigns', { name: 'Auto', body: tpl, deal: autoDeal.id, drip_seconds: 0, reply_mode: 'auto', reply_body: fu });
   await call('POST', '/sms/process');
@@ -901,7 +903,7 @@ try {
   nT = be.tgLog.length;
   await be.webhook('/hook/sms', { From: au.A1.phone, Body: 'yes interested', MessageSid: 'SMau1' });
   await call('POST', '/sms/process');
-  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /9 Dune Rd/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
+  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking \$300,000\. ARV \$400,000\./.test((await outs(au.A1))[1].body) && /We have the address ready/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && !/Dune/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
   t('auto: that buyer joined the deal and nothing waits in the hub', (await call('GET', '/replies')).data.length === 0);
   await be.webhook('/hook/sms', { From: au.A2.phone, Body: 'what about taxes', MessageSid: 'SMau2' });
   t('auto without DeepSeek set up: an unclear answer waits for your OK', (await call('GET', '/replies')).data.length === 1 && be.dsLog.length === 0, be.dsLog);

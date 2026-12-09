@@ -174,7 +174,7 @@ async function launch() {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { audience: null, shown: null };
+    st = { audience: null, shown: null, filled: '', filledName: '' };
     const s = c.status.settings;
     const tags = await get('/tags');
     const deals = (await get('/deals').catch(() => [])).filter((d) => d.status === 'active');
@@ -196,7 +196,7 @@ export default {
           <div class="field-row"><label>Texts are signed by<input id="sender" value="${esc(s.sender_name || '')}" placeholder="Emmanuel"></label><label>Company named in texts<input id="company" value="${esc(s.company_name || '')}" placeholder="Suede Buffalo"></label></div>
           <div class="row" style="justify-content:space-between;margin-bottom:4px"><span>Message</span><button type="button" class="btn sm" data-act="use-tpl" title="Fills in your saved deal message">Use my deal message</button></div>
           <textarea id="body" rows="5" placeholder="Hi {{first_name}}, it's {{sender_name}} with {{company_name}}..."></textarea>
-          <div class="merge-chips">${['first_name', 'last_name', 'company', 'name', 'sender_name', 'company_name', 'address', 'city', 'state', 'county', 'price', 'type', 'link', 'breakdown'].map((f) => `<button type="button" class="chip btn-chip" data-act="chip" data-f="${f}">{{${f}}}</button>`).join('')}</div>
+          <div class="merge-chips">${['first_name', 'last_name', 'company', 'name', 'sender_name', 'company_name', 'address', 'city', 'state', 'county', 'price', 'arv', 'rehab', 'numbers', 'extras', 'type', 'link', 'breakdown'].map((f) => `<button type="button" class="chip btn-chip" data-act="chip" data-f="${f}">{{${f}}}</button>`).join('')}</div>
           <div class="muted small" style="margin:4px 0 12px">The deal words (address, price, type, link, breakdown) fill in from the deal you pick above.</div>
           <div class="card" id="reply-box" style="padding:12px;margin:4px 0 14px;background:var(--panel-2)">
             <strong>When a buyer answers</strong>
@@ -268,8 +268,19 @@ export default {
     root.onchange = async (e) => {
       if (e.target.id === 'sender' || e.target.id === 'company') {
         try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
-      } else if (['tag', 'status', 'deal', 'reply-mode', 'footer'].includes(e.target.id)) later();
+      } else if (e.target.id === 'deal') { autoFill(); later(); }
+      else if (['tag', 'status', 'reply-mode', 'footer'].includes(e.target.id)) later();
     };
+    /** Picking a deal fills in the whole first text and the campaign name for you. Your own edits are never overwritten: it only replaces an empty box or the text it filled in itself. */
+    const autoFill = () => {
+      const sel = $('#deal', root), body = $('#body', root), name = $('#name', root);
+      const dealName = sel.value ? sel.selectedOptions[0].textContent : '';
+      if (dealName && (!body.value.trim() || body.value === st.filled)) { body.value = s.deal_template || ''; st.filled = body.value; }
+      else if (!dealName && body.value === st.filled) { body.value = ''; st.filled = ''; }
+      if (dealName && (!name.value.trim() || name.value === st.filledName)) { name.value = dealName; st.filledName = dealName; }
+      else if (!dealName && name.value === st.filledName) { name.value = ''; st.filledName = ''; }
+    };
+    autoFill();
     await Promise.all([refreshAudience().catch(() => {}), loadList(), loadNumbers(false)]);
   },
   unmount() { clearTimeout(timer); clearTimeout(previewTimer); root.onclick = root.oninput = root.onchange = null; },

@@ -93,12 +93,13 @@ function renderTable() {
   } else {
     t.innerHTML = `<table><thead><tr>
       <th style="width:30px"><input type="checkbox" id="all" aria-label="Select all on this page"></th>
-      <th>Name</th><th>Phone</th><th>Company</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>
+      <th>Name</th><th>Phone</th><th>Company</th><th>Deals</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>
       ${st.contacts.map((c) => `<tr class="click" data-id="${c.id}">
         <td><input type="checkbox" class="sel" data-id="${c.id}" ${st.selected.has(c.id) ? 'checked' : ''} aria-label="Select ${esc(fullName(c))}"></td>
         <td><div class="row" style="flex-wrap:nowrap"><span class="avatar">${esc(initials(c))}</span><div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(c.email)}</div></div></div></td>
         <td style="white-space:nowrap">${esc(fmtPhone(c.phone))}${c.alt_phones?.length ? ` <span class="chip" title="${esc(c.alt_phones.map(fmtPhone).join(', '))}">+${c.alt_phones.length}</span>` : ''}</td>
         <td>${esc(c.company)}</td>
+        <td>${dealChips(c)}</td>
         <td>${c.tags.map((x) => `<span class="chip">${esc(x)}</span>`).join('')}</td>
         <td>${statusBadge(c.status)} ${c.sms_opt_out ? '<span class="badge red" title="Replied STOP">No texts</span>' : ''} ${c.dnc ? '<span class="badge red">DNC</span>' : ''}</td>
         <td style="white-space:nowrap"><button class="btn sm" data-act="text" data-id="${c.id}" ${c.sms_opt_out ? 'disabled' : ''}>Text</button>
@@ -126,8 +127,20 @@ function renderBulk() {
 
 async function refreshTags() { st.tags = await get('/tags'); }
 
+/** The deals a contact is a buyer on, as small tags. */
+const dealChips = (c) => String(c.deal_names || '').split(' | ').filter(Boolean).map((n) => `<span class="chip" title="${esc(n)}">${esc(n.length > 26 ? n.slice(0, 25) + '…' : n)}</span>`).join('');
+const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString('en-US') : '');
+/** At the top of a contact: the deals they are on and the property they last bought (what buyer matching uses). */
+function contactSummary(c) {
+  if (!c.id) return '';
+  const bought = [c.buy_address, [c.buy_city, c.buy_state].filter(Boolean).join(', '), c.buy_county ? c.buy_county + ' County' : '', c.buy_type, money(c.buy_price), c.buy_date ? 'on ' + c.buy_date : ''].filter(Boolean).join(' · ');
+  return `<div class="card" style="padding:10px 12px;margin-bottom:12px;background:var(--panel-2)">
+    <div class="small"><strong>Deals:</strong> ${dealChips(c) || '<span class="muted">not on any deal yet</span>'}</div>
+    <div class="small" style="margin-top:4px"><strong>Last bought:</strong> ${bought ? esc(bought) : '<span class="muted">nothing on file</span>'}</div></div>`;
+}
+
 function contactForm(c = {}) {
-  return `
+  return `${contactSummary(c)}
     <div class="field-row"><label>First name<input name="first_name" value="${esc(c.first_name)}"></label><label>Last name<input name="last_name" value="${esc(c.last_name)}"></label></div>
     <div class="field-row"><label>Phone<input name="phone" value="${esc(c.phone)}" placeholder="(415) 555-0101" required></label><label>Email<input name="email" type="email" value="${esc(c.email)}"></label></div>
     <div class="field-row"><label>Company<input name="company" value="${esc(c.company)}"></label>

@@ -91,6 +91,7 @@ const COLUMNS = [
   ['campaigns', 'reply_mode', "TEXT NOT NULL DEFAULT 'off'"], ['campaigns', 'reply_body', "TEXT NOT NULL DEFAULT ''"],
   // what a text about a deal can say, and what matching a buyer to a deal looks at. The address is typed by you, never synced (the site keeps addresses private).
   ['deals', 'city', "TEXT NOT NULL DEFAULT ''"], ['deals', 'state', "TEXT NOT NULL DEFAULT ''"], ['deals', 'county', "TEXT NOT NULL DEFAULT ''"],
+  ['deals', 'arv', 'REAL NOT NULL DEFAULT 0'], ['deals', 'rehab', 'REAL NOT NULL DEFAULT 0'], ['deals', 'photos', 'INTEGER NOT NULL DEFAULT 0'], // after-repair value, rehab estimate, how many photos the site has
   ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"],
   // the last property a buyer bought (from a skip-traced list): where, what and for how much
   ['contacts', 'buy_address', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_city', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_state', "TEXT NOT NULL DEFAULT ''"],
@@ -105,8 +106,8 @@ const DEFAULTS = {
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
-  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}} that looks like what you have been buying. Want more details?',
-  deal_followup_template: 'Thanks {{first_name}}! The property is {{address}}. Asking {{price}}. {{breakdown}} Full details: {{link}} Let us know if you are interested.',
+  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}} that looks like what you have been buying, and I wanted to run it by you first. Want more details?',
+  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{extras}} Full details: {{link}} Let us know if you are interested.',
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
@@ -491,15 +492,16 @@ async function syncSmbDeals(env, list) {
       const src = k === 'asset_type' ? 'type' : k;
       if (has(src)) det[k] = clip(d[src], n);
     }
-    if (has('price')) det.price = Number(d.price) > 0 ? Number(d.price) : 0;
+    for (const k of ['price', 'arv', 'rehab']) if (has(k)) det[k] = Number(d[k]) > 0 ? Number(d[k]) : 0;
+    if (has('photos')) det.photos = Math.max(0, Math.min(Math.round(Number(d.photos)) || 0, 999));
     const row = await first(env, 'SELECT * FROM deals WHERE smb_id = ?', id);
     if (!row) {
       if (!live) { out.skipped++; continue; }
       const price = Number(d.price) > 0 ? `Asking $${Math.round(Number(d.price)).toLocaleString('en-US')}` : '';
-      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active', nums || '',
-        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '');
+        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0);
       out.created++;
       continue;
     }
@@ -940,12 +942,22 @@ function dealBreakdown(deal) {
   if (typeof n.rental_cap_rate === 'number') bits.push(`Rental cap rate ${n.rental_cap_rate}%.`);
   return bits.join(' ');
 }
+/** "Asking $225,000. ARV $300,000. Est. rehab $40,000." with only the figures the deal has. */
+function dealNumbers(deal) {
+  return [Number(deal.price) > 0 && `Asking ${money(deal.price)}.`, Number(deal.arv) > 0 && `ARV ${money(deal.arv)}.`, Number(deal.rehab) > 0 && `Est. rehab ${money(deal.rehab)}.`].filter(Boolean).join(' ');
+}
+/** Tells the buyer what else we can send, only for what we really have (a real street address, photos). */
+function dealExtras(deal) {
+  const addr = !!String(deal.address || '').trim(), pics = Number(deal.photos) > 0;
+  return addr && pics ? 'We have the address and photos ready for you.' : addr ? 'We have the address ready for you.' : pics ? 'We have photos ready for you.' : '';
+}
 /** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
 function dealTokens(deal, s) {
   const place = [deal.city, deal.state].filter(Boolean).join(', ');
   return {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
-    price: money(deal.price) || 'price on request', type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal),
+    price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
+    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
 }
@@ -960,6 +972,11 @@ function dealWarnings(text, deal) {
   if (/\{\{address\}\}/.test(text) && !deal.address) w.push('This deal has no street address yet, so texts show only the city and state. Add it on the deal.');
   if (/\{\{link\}\}/.test(text) && !deal.link) w.push('This deal has no link yet.');
   if (/\{\{price\}\}/.test(text) && !(Number(deal.price) > 0)) w.push('This deal has no price yet.');
+  if (/\{\{numbers\}\}/.test(text)) {
+    const miss = [!(Number(deal.price) > 0) && 'price', !(Number(deal.arv) > 0) && 'ARV', !(Number(deal.rehab) > 0) && 'rehab estimate'].filter(Boolean);
+    if (miss.length) w.push(`This deal has no ${miss.join(', ')} yet, so the text leaves ${miss.length === 1 ? 'it' : 'them'} out.`);
+  }
+  if (/\{\{extras\}\}/.test(text) && !dealExtras(deal)) w.push('This deal has no street address or photos yet, so the text will not mention them.');
   if (/\{\{breakdown\}\}/.test(text) && !dealBreakdown(deal)) w.push('This deal has no profit numbers yet, so {{breakdown}} will be empty.');
   return w;
 }
@@ -1221,7 +1238,9 @@ const ROUTES = [
   ['GET', /^\/contacts$/, async ({ env, query }) => {
     const f = contactFilter(query);
     const limit = Math.min(Number(query.limit) || 50, 200), offset = Number(query.offset) || 0;
-    const rows = await all(env, `SELECT * FROM contacts ${f.where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...f.b, limit, offset);
+    // deal_names: which deals each buyer is on, shown right on the contact
+    const rows = await all(env, `SELECT *, (SELECT group_concat(d.name, ' | ') FROM deal_buyers b JOIN deals d ON d.id = b.deal_id WHERE b.contact_id = contacts.id) AS deal_names
+      FROM contacts ${f.where} ORDER BY id DESC LIMIT ? OFFSET ?`, ...f.b, limit, offset);
     const total = (await first(env, `SELECT count(*) AS n FROM contacts ${f.where}`, ...f.b)).n;
     return { contacts: rows.map(contactOut), total };
   }],
@@ -1385,7 +1404,8 @@ const ROUTES = [
     if ('notes' in body) { sets.push('notes = ?'); b.push(String(body.notes)); }
     if ('status' in body) { if (!['active', 'closed'].includes(body.status)) throw new ApiError(400, 'Status must be active or closed'); sets.push('status = ?'); b.push(body.status); }
     for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
-    if ('price' in body) { const p = Number(String(body.price ?? '').replace(/[$,\s]/g, '')); sets.push('price = ?'); b.push(p > 0 ? p : 0); }
+    for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
+    if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }
     if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, Number(args[0]));
     return first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0]));
   }],
