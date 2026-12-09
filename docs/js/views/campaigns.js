@@ -1,4 +1,5 @@
 import { get, post, put, qs } from '../api.js';
+import { SORTS, savedSort, saveSort, sortDeals, dealBrief } from '../dealsort.js';
 import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer;
@@ -181,6 +182,7 @@ export default {
     const s = c.status.settings;
     const tags = await get('/tags');
     const deals = (await get('/deals').catch(() => [])).filter((d) => d.status === 'active');
+    st.dealSort = savedSort();
     root.innerHTML = `
       <div class="page-head"><div><h1>SMS Campaigns</h1><div class="sub">Bulk texts that send in the background, even with this page closed</div></div>
         <button class="btn" data-act="process" title="Sends whatever is due right now">Send what is due now</button></div>
@@ -191,7 +193,9 @@ export default {
           <label>Name<input id="name" placeholder="October promo"></label>
           <label>Send from <span class="muted small">(your numbers)</span><div class="row" style="gap:6px"><select id="from" style="flex:1"></select><button type="button" class="btn sm" data-act="scan-nums" title="Look for numbers you just added in SignalWire">Scan</button></div></label>
           <div class="field-row">
-            <label>Deal <span class="muted small">(texts only the buyers assigned to it)</span><select id="deal"><option value="">Pick a deal</option>${deals.map((d) => `<option value="${d.id}" ${String(d.id) === String(params?.get?.('deal') || '') ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
+            <label>Deal <span class="muted small">(texts only the buyers assigned to it)</span>
+              <select id="deal-sort" style="margin-bottom:6px" title="How the deals below are ordered">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === st.dealSort ? 'selected' : ''}>Sort: ${v}</option>`).join('')}</select>
+              <select id="deal"></select></label>
           <label>Tag<select id="tag"><option value="">Everyone</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
             <label>Status<select id="status"><option value="">Any</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           </div>
@@ -272,17 +276,25 @@ export default {
         }
       } catch (err) { toast(err.message, 'error'); }
     };
+    /** The deal list, in the order you picked, with what tells deals apart (flip profit, how old) next to each name. The name alone is what fills the campaign name. */
+    const fillDeals = (keep) => {
+      const sel = $('#deal', root), cur = keep ?? sel.value;
+      sel.innerHTML = '<option value="">Pick a deal</option>' + sortDeals(deals, st.dealSort).map((d) => `<option value="${d.id}" data-name="${esc(d.name)}">${esc(d.name)}${dealBrief(d) ? ' — ' + esc(dealBrief(d)) : ''}</option>`).join('');
+      sel.value = cur || '';
+    };
+    fillDeals(String(params?.get?.('deal') || ''));
     root.oninput = (e) => { if (['body', 'footer', 'drip', 'drip-s', 'reply-body'].includes(e.target.id)) later(); };
     root.onchange = async (e) => {
       if (e.target.id === 'sender' || e.target.id === 'company') {
         try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
-      } else if (e.target.id === 'deal') { autoFill(); later(); }
+      } else if (e.target.id === 'deal-sort') { st.dealSort = e.target.value; saveSort(st.dealSort); fillDeals(); }
+      else if (e.target.id === 'deal') { autoFill(); later(); }
       else if (['tag', 'status', 'reply-mode', 'footer', 'skip-texted'].includes(e.target.id)) later();
     };
     /** Picking a deal fills in the whole first text and the campaign name for you. Your own edits are never overwritten: it only replaces an empty box or the text it filled in itself. */
     const autoFill = () => {
       const sel = $('#deal', root), body = $('#body', root), name = $('#name', root);
-      const dealName = sel.value ? sel.selectedOptions[0].textContent : '';
+      const dealName = sel.value ? (sel.selectedOptions[0].dataset.name || sel.selectedOptions[0].textContent) : '';
       if (dealName && (!body.value.trim() || body.value === st.filled)) { body.value = s.deal_template || ''; st.filled = body.value; }
       else if (!dealName && body.value === st.filled) { body.value = ''; st.filled = ''; }
       if (dealName && (!name.value.trim() || name.value === st.filledName)) { name.value = dealName; st.filledName = dealName; }

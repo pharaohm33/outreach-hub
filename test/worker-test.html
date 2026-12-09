@@ -7,6 +7,7 @@
 import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
+import { sortDeals, profitTier, dealBrief, SORTS } from '../docs/js/dealsort.js';
 const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate } = worker.__test;
 
 const out = document.getElementById('out');
@@ -25,6 +26,23 @@ const call = async (method, path, body) => {
 const sw = (path) => be.swLog.filter((l) => l.path === path);
 
 try {
+  // ordering deals (Deals page and campaign picker)
+  {
+    const now = Date.now();
+    const mk = (id, name, n, created = now - 40 * 86400000) => ({ id, name, created_at: created, smb_numbers: n ? JSON.stringify(n) : '' });
+    const A = mk(1, 'A', { flip_profit_pct: 35, listed_days: 20, rental_cap_rate: 7 }), B = mk(2, 'B', { flip_profit_pct: 32, listed_days: 2 }), C = mk(3, 'C', { flip_profit_pct: 22, listed_days: 1 });
+    const D = mk(4, 'D', { flip_profit_pct: 12, listed_days: 0 }), F = mk(5, 'F', { flip_profit_pct: 5, listed_days: 3, rental_cap_rate: 9 }), E = mk(6, 'E', null, now);
+    const ids = (l) => l.map((d) => d.name).join('');
+    const all = [A, B, C, D, E, F];
+    t('deal order "best": profit tier first, newest breaks ties inside a tier, no profit number last', ids(sortDeals(all, 'best', now)) === 'BACDFE', ids(sortDeals(all, 'best', now)));
+    t('deal order "highest profit": by flip profit %, deals without one last', ids(sortDeals(all, 'profit', now)) === 'ABCDFE', ids(sortDeals(all, 'profit', now)));
+    t('deal order "newest": the newest first (a deal new to the hub counts as new), ties go to the higher profit', ids(sortDeals(all, 'newest', now)) === 'DECBFA', ids(sortDeals(all, 'newest', now)));
+    t('deal order "best rental": by cap rate, deals without one after', ids(sortDeals(all, 'rental', now)).slice(0, 2) === 'FA', ids(sortDeals(all, 'rental', now)));
+    t('deal order "added": last one added first', ids(sortDeals(all, 'added', now)) === 'EFDCBA', ids(sortDeals(all, 'added', now)));
+    t('sorting never changes the list you pass in, and an unknown order leaves it as it is', ids(all) === 'ABCDEF' && ids(sortDeals(all, 'nonsense', now)) === 'ABCDEF');
+    t('profit tiers: 30%+, 20-30, 10-20, under 10, none', [A, C, D, F, E].map(profitTier).join('') === '01234');
+    t('deal brief tells deals apart: flip profit and how old', dealBrief(A, now) === 'flip 35% · 20 days old' && dealBrief(D, now) === 'flip 12% · new today' && dealBrief(E, now) === 'new today' && Object.keys(SORTS).length === 5, [dealBrief(A, now), dealBrief(D, now), dealBrief(E, now)]);
+  }
   // phone normalising
   t('normPhone 10 digits', normPhone('(415) 555-2671') === '+14155552671');
   t('normPhone 11 digits', normPhone('1 415 555 2671') === '+14155552671');
