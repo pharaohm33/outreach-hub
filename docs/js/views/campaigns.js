@@ -1,5 +1,6 @@
 import { get, post, put, qs } from '../api.js';
 import { SORTS, savedSort, saveSort, sortDeals, dealBrief, filterDeals, placeSelectHtml } from '../dealsort.js';
+import { stateOfNumber } from '../areacodes.js';
 import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer;
@@ -89,6 +90,38 @@ async function loadReplies() {
       <div class="row" style="margin-top:6px"><button class="btn primary sm" data-act="rp-send" data-id="${r.id}">Send this follow-up</button><button class="btn sm" data-act="rp-skip" data-id="${r.id}">Skip</button></div></div>`).join('')}</div>` : '';
 }
 
+let numList = [], fromTouched = false;
+/** The numbers a "state" or "all" choice stands for: ones that can text, minus any reserved for a different deal. */
+function senderList(kind) {
+  const deal = $('#deal', root).selectedOptions[0];
+  const dealId = Number($('#deal', root).value) || null, ds = deal?.dataset.state || '';
+  const free = numList.filter((n) => n.sms && !(n.mode === 'deal' && n.deal_id !== dealId));
+  return kind === 'state' ? free.filter((n) => ds && stateOfNumber(n.phone_number) === ds) : free;
+}
+/** Shows the deal's state in the menu and, unless you already chose a sender yourself, picks the numbers from that state. */
+function syncSender() {
+  const sel = $('#from', root);
+  if (!sel) return;
+  const ds = $('#deal', root).selectedOptions[0]?.dataset.state || '';
+  const mine = senderList('state'), all = senderList('all');
+  sel.querySelector('option[value="state"]')?.remove();
+  sel.querySelector('option[value="all"]')?.remove();
+  const at = sel.querySelector('option[value="rotate"]') || sel.querySelector('option[value="deal"]');
+  const mk = (v, t) => { const o = document.createElement('option'); o.value = v; o.textContent = t; return o; };
+  if (mine.length) at.before(mk('state', `Numbers in ${ds} (${mine.length}${mine.length > 1 ? ', spread evenly' : ''}) - matches the deal`));
+  if (all.length > 1) at.before(mk('all', `All my numbers (${all.length}, spread evenly)`));
+  if (!fromTouched) sel.value = mine.length ? 'state' : (sel.value === 'state' || sel.value === 'all' ? '' : sel.value);
+  else if (![...sel.options].some((o) => o.value === sel.value)) sel.value = '';
+  const note = $('#from-note', root);
+  if (note) note.textContent = $('#deal', root).value && !mine.length ? `None of your numbers are in ${ds || "the deal's state"} (by area code). Pick "All my numbers" or one number.` : '';
+}
+/** What goes to the Worker for the Send from menu. */
+function senderPayload() {
+  const v = $('#from', root).value;
+  if (v === 'state' || v === 'all') return { from_numbers: senderList(v).map((n) => n.phone_number) };
+  return { from_number: v };
+}
+
 /** Fills the "Send from" menu with every number on the SignalWire account. A number not connected yet is hooked up when the campaign is created. */
 async function loadNumbers(announce) {
   const sel = $('#from', root);
@@ -96,6 +129,7 @@ async function loadNumbers(announce) {
   const keep = sel.value;
   try {
     const nums = (await get('/numbers')).filter((n) => n.sms);
+    numList = nums;
     const def = nums.find((n) => n.is_default);
     const pool = nums.filter((n) => n.mode === 'rotate').length;
     const use = (n) => (n.mode === 'rotate' ? ' - in rotation' : n.mode === 'deal' ? ` - reserved for ${n.deal_name}` : '');
@@ -104,6 +138,7 @@ async function loadNumbers(announce) {
       + '<option value="deal">The chosen deal\'s own number</option>'
       + nums.filter((n) => !n.is_default).map((n) => `<option value="${esc(n.phone_number)}">${esc(fmtPhone(n.phone_number))}${n.name ? ' (' + esc(n.name) + ')' : ''}${n.connected ? '' : ' - new, will be connected'}${esc(use(n))}</option>`).join('');
     if ([...sel.options].some((o) => o.value === keep)) sel.value = keep;
+    syncSender();
     if (announce) {
       const fresh = nums.filter((n) => !n.is_default && !n.connected).length;
       toast(fresh ? `Found ${fresh} new number${fresh === 1 ? '' : 's'}. Pick it under Send from.` : `${nums.length} number${nums.length === 1 ? '' : 's'} found, nothing new.`, 'success');
@@ -122,7 +157,7 @@ async function loadList() {
     const pct = (n) => (c.total ? (n / c.total) * 100 : 0);
     return `<div class="card" style="margin-bottom:12px">
       <div class="row"><strong>${esc(c.name)}</strong><span class="badge ${STATUS_BADGE[c.status] ?? ''}">${esc(c.status)}</span><span class="spacer"></span><span class="muted small">${fmtDateTime(c.created_at)}</span></div>
-      <div class="muted small" style="margin:4px 0 8px">${c.from_number ? `From ${c.from_number === 'rotate' ? 'auto-rotate' : c.from_number === 'deal' ? "the deal's number" : esc(fmtPhone(c.from_number))} &middot; ` : ''}Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
+      <div class="muted small" style="margin:4px 0 8px">${c.from_number ? `From ${c.from_number === 'rotate' ? 'auto-rotate' : c.from_number === 'deal' ? "the deal's number" : c.from_number.includes(',') ? `${c.from_number.split(',').length} numbers, spread evenly` : esc(fmtPhone(c.from_number))} &middot; ` : ''}Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
       <div class="progress" title="${c.sent} sent, ${c.queued} queued, ${c.failed} failed"><i style="width:${pct(c.sent)}%"></i><i class="f" style="width:${pct(c.failed)}%"></i><i class="q" style="width:${pct(c.queued)}%"></i></div>
       <div class="row small muted" style="margin-top:8px"><span>${c.total} total</span><span>${c.sent} sent</span><span>${c.delivered} delivered</span><span>${c.queued} waiting</span><span>${c.failed} failed</span>${c.followup_count ? `<span>${c.followups_sent} follow-ups sent</span><span>${c.followups_waiting} scheduled</span>` : ''}<span><strong>${c.replies} replied</strong></span>
         <span class="spacer"></span>
@@ -166,7 +201,7 @@ async function launch() {
   btn.disabled = true;
   try {
     const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip,
-      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, from_number: $('#from', root).value, deal: $('#deal', root).value || undefined, skip_texted: skipTexted(), ...replyPayload() });
+      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, ...senderPayload(), deal: $('#deal', root).value || undefined, skip_texted: skipTexted(), ...replyPayload() });
     toast(`${r.total} texts queued`, 'success');
     post('/sms/process').catch(() => {});
     $('#body', root).value = '';
@@ -180,7 +215,7 @@ async function launch() {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { audience: null, shown: null, filled: '', filledName: '' };
+    st = { audience: null, shown: null, filled: '', filledName: '' }; fromTouched = false; numList = [];
     const s = c.status.settings;
     const tags = await get('/tags');
     const deals = (await get('/deals').catch(() => [])).filter((d) => d.status === 'active');
@@ -193,7 +228,7 @@ export default {
         <div class="card">
           <h2>New campaign</h2>
           <label>Name<input id="name" placeholder="October promo"></label>
-          <label>Send from <span class="muted small">(your numbers)</span><div class="row" style="gap:6px"><select id="from" style="flex:1"></select><button type="button" class="btn sm" data-act="scan-nums" title="Look for numbers you just added in SignalWire">Scan</button></div></label>
+          <label>Send from <span class="muted small">(your numbers)</span><div class="row" style="gap:6px"><select id="from" style="flex:1"></select><button type="button" class="btn sm" data-act="all-nums" title="Send from every number you have, spread evenly">Use all</button><button type="button" class="btn sm" data-act="scan-nums" title="Look for numbers you just added in SignalWire">Scan</button></div><span id="from-note" class="muted small"></span></label>
           <div class="field-row">
             <label>Deal <span class="muted small">(texts only the buyers assigned to it)</span>
               <select id="deal-sort" style="margin-bottom:6px" title="How the deals below are ordered">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === st.dealSort ? 'selected' : ''}>Sort: ${v}</option>`).join('')}</select>
@@ -253,7 +288,8 @@ export default {
           const id = b.dataset.id;
           if (act === 'rp-send') { await post(`/replies/${id}/approve`, { body: root.querySelector(`.rp-body[data-id="${id}"]`).value }); toast('Queued. It sends within a minute.', 'success'); } else await post(`/replies/${id}/skip`);
           $('#replies', root).dataset.key = ''; await loadReplies();
-        } else if (act === 'scan-nums') { b.disabled = true; await loadNumbers(true); b.disabled = false; }
+        } else if (act === 'all-nums') { fromTouched = true; const o = $('#from', root).querySelector('option[value="all"]'); if (o) $('#from', root).value = 'all'; else toast('You only have one number to send from.', 'success'); }
+        else if (act === 'scan-nums') { b.disabled = true; await loadNumbers(true); b.disabled = false; }
         else if (act === 'add-fu') {
           const n = root.querySelectorAll('.fu').length;
           if (n >= 5) return toast('Up to 5 follow-ups per campaign.', 'error');
@@ -291,7 +327,7 @@ export default {
       const sorted = sortDeals(keepIt && !shown.includes(keepIt) ? [...shown, keepIt] : shown, st.dealSort);
       const ready = sorted.filter((d) => (d.buyers || 0) > 0), empty = sorted.filter((d) => !(d.buyers || 0));
       sel.innerHTML = '<option value="">Pick a deal</option>'
-        + (ready.length ? `<optgroup label="Ready to text (buyers assigned)">${ready.map((d) => `<option value="${d.id}" data-name="${esc(d.name)}">${label(d)}</option>`).join('')}</optgroup>` : '')
+        + (ready.length ? `<optgroup label="Ready to text (buyers assigned)">${ready.map((d) => `<option value="${d.id}" data-name="${esc(d.name)}" data-state="${esc(String(d.state || '').trim().toUpperCase())}">${label(d)}</option>`).join('')}</optgroup>` : '')
         + (empty.length ? `<optgroup label="No buyers assigned yet (not selectable)">${empty.map((d) => `<option value="${d.id}" data-name="${esc(d.name)}" disabled style="color:#8a8f98;opacity:.45">${label(d)}</option>`).join('')}</optgroup>` : '');
       sel.value = ready.some((d) => String(d.id) === String(cur)) ? cur : '';
     };
@@ -302,7 +338,8 @@ export default {
         try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
       } else if (['deal-state', 'deal-city', 'deal-type'].includes(e.target.id)) { st.dealFilter = e.target.id === 'deal-state' ? { ...st.dealFilter, state: e.target.value, city: '' } : { ...st.dealFilter, [e.target.id === 'deal-city' ? 'city' : 'type']: e.target.value }; fillDeals(); }
       else if (e.target.id === 'deal-sort') { st.dealSort = e.target.value; saveSort(st.dealSort); fillDeals(); }
-      else if (e.target.id === 'deal') { autoFill(); later(); }
+      else if (e.target.id === 'deal') { autoFill(); syncSender(); later(); }
+      else if (e.target.id === 'from') fromTouched = true;
       else if (['tag', 'status', 'reply-mode', 'footer', 'skip-texted'].includes(e.target.id)) later();
     };
     /** Picking a deal fills in the whole first text and the campaign name for you. Your own edits are never overwritten: it only replaces an empty box or the text it filled in itself. */

@@ -428,6 +428,13 @@ async function pickSender(env, s, { campaignId, contact, step = 0 }) {
   if (campaignId) {
     const ca = await first(env, 'SELECT from_number, deal_id FROM campaigns WHERE id = ?', campaignId);
     const mode = ca?.from_number || '';
+    if (mode.includes(',')) { // several numbers: the one that has sent the fewest in the last 24 hours; follow-ups stay on the first text's number
+      const list = mode.split(',');
+      if (step > 0 && list.includes(contact.sender)) return contact.sender;
+      const used = await all(env, "SELECT from_number AS p, count(*) AS n FROM messages WHERE direction = 'out' AND from_number != '' AND sent_at > ? GROUP BY from_number", Date.now() - 86400000);
+      const n = Object.fromEntries(used.map((u) => [u.p, u.n]));
+      return list.slice().sort((a, b) => (n[a] || 0) - (n[b] || 0))[0];
+    }
     if (mode.startsWith('+')) return mode;
     if (mode === 'deal') return rules.find((r) => r.mode === 'deal' && r.deal_id === ca.deal_id)?.phone || rotate();
     if (mode === 'rotate') return rotate();
@@ -1788,7 +1795,18 @@ const ROUTES = [
     if (replyMode !== 'off' && !replyBody) throw new ApiError(400, 'Write the follow-up message that goes to buyers who answer.');
     if (deal) text = fillDeal(text, deal, s);
     text = addFooter(text, s, body.append_footer ?? s.append_footer);
-    if (body.from_number === 'rotate') {
+    const many = Array.isArray(body.from_numbers) ? [...new Set(body.from_numbers.map(normPhone).filter(Boolean))] : [];
+    if (many.length > 1) {
+      const have = await listNumbers(env, s, origin);
+      for (const want of many) {
+        const n = have.find((x) => x.phone_number === want);
+        if (!n) throw new ApiError(400, `${prettyPhone(want)} is not on your SignalWire project. Press Scan for new numbers and pick again.`);
+        if (!n.sms) throw new ApiError(400, `${prettyPhone(want)} cannot send texts.`);
+        if (!n.connected && want !== s.from_number) await wireNumber(env, s, origin, n.sid);
+      }
+      fromNum = many.join(',');
+    } else if (many.length === 1) body.from_number = many[0];
+    if (fromNum) { /* several numbers already chosen */ } else if (body.from_number === 'rotate') {
       if (!(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'rotate'"))) throw new ApiError(400, 'No numbers are in the auto-rotate pool yet. Set that on each number in Settings.');
       fromNum = 'rotate';
     } else if (body.from_number === 'deal') {

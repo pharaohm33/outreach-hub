@@ -7,6 +7,7 @@
 import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
+import { stateOfNumber, AREA_STATE } from '../docs/js/areacodes.js';
 import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
 const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ } = worker.__test;
 
@@ -1097,6 +1098,19 @@ try {
   be.dsAnswer.text = 'UNSURE';
   await be.webhook('/hook/sms', { From: au.A5.phone, Body: 'hmm what else do you have', MessageSid: 'SMau5' });
   t('auto with DeepSeek: UNSURE waits for your OK', (await call('GET', '/replies')).data.length === 1, be.dsLog.length);
+  // several sender numbers: one campaign spreads its texts over the numbers it was given
+  t('area codes: 252 and 919 are North Carolina, 415 California, 480 Arizona; unknown or short numbers give nothing', stateOfNumber('+12525550100') === 'NC' && stateOfNumber('(919) 555-0100') === 'NC' && stateOfNumber('+14155550100') === 'CA' && stateOfNumber('4805550100') === 'AZ' && stateOfNumber('+19995550100') === '' && stateOfNumber('555') === '' && Object.keys(AREA_STATE).length > 300);
+  {
+    await call('POST', '/contacts/import', { tags: ['ms'], contacts: ['4155559401', '4155559402', '4155559403', '4155559404'].map((p, i) => ({ first_name: 'M' + i, phone: p })) });
+    r = await call('POST', '/campaigns', { name: 'Two lines', body: 'Hi {{first_name}}', tag: 'ms', append_footer: false, drip_seconds: 0, from_numbers: ['+14155550200', '+14155550300'] });
+    t('a campaign can be given several sender numbers', r.status === 200 || r.status === 201, r);
+    await call('POST', '/sms/process');
+    const used = rows(`SELECT from_number, count(*) FROM messages WHERE campaign_id = ${r.data.id} AND direction = 'out' GROUP BY from_number ORDER BY from_number`);
+    t('its texts go out only from those numbers, favouring the one that has sent fewer lately (the 0200 line already sent more in earlier tests)', used.length === 2 && used[0][0] === '+14155550200' && used[1][0] === '+14155550300' && used[0][1] + used[1][1] === 4 && used[1][1] > used[0][1], used);
+    t('the campaign remembers the numbers', rows(`SELECT from_number FROM campaigns WHERE id = ${r.data.id}`)[0][0] === '+14155550200,+14155550300');
+    r = await call('POST', '/campaigns', { name: 'Bad list', body: 'Hi', tag: 'ms', from_numbers: ['+14155550200', '+14155559998'] });
+    t('a number that is not on the account is refused', r.status === 400, r);
+  }
   // a deal's texts only go out 7:00am-8:30pm where the deal is; the rest wait for the next morning
   {
     const S = { deal_hours: true, deal_window_start: 420, deal_window_end: 1230 };
