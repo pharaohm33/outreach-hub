@@ -1,4 +1,4 @@
-import { get, post, qs } from '../api.js';
+import { get, post, put, qs } from '../api.js';
 import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer;
@@ -21,28 +21,66 @@ const fmtSpan = (sec) => (sec < 90 ? `${Math.round(sec)} seconds` : sec < 5400 ?
 
 const STATUS_BADGE = { running: 'green', paused: '', done: '', cancelled: 'red' };
 
+/** What the reply box says to do, as the Worker wants it. Replies only make sense for a deal. */
+function replyPayload() {
+  const deal = $('#deal', root).value;
+  const mode = deal ? $('#reply-mode', root).value : 'off';
+  return { reply_mode: mode, reply_body: mode === 'off' ? '' : $('#reply-body', root).value.trim() };
+}
+
+let previewTimer, previewSeq = 0;
+/** Asks the Worker for the audience size and the first 3 texts exactly as they will go out (same code that queues them). */
 async function refreshAudience() {
-  const tag = $('#tag', root).value, status = $('#status', root).value, deal = $('#deal', root).value;
-  const r = await get('/contacts' + qs({ tag, status, deal, limit: 1 }));
+  const seq = ++previewSeq;
+  const rp = replyPayload();
+  const r = await post('/campaigns/preview', { body: $('#body', root).value, deal: $('#deal', root).value || undefined, tag: $('#tag', root).value, status: $('#status', root).value,
+    append_footer: $('#footer', root).checked, reply_body: rp.reply_body, limit: 3 });
+  if (seq !== previewSeq) return;
   st.audience = r.total;
-  st.sample = r.contacts[0] || { first_name: 'Alex', company: 'Acme' };
+  st.shown = r;
   renderPreview();
 }
 
 function renderPreview() {
   const ta = $('#body', root);
   if (!ta) return;
-  const s = ctx.status.settings;
-  const useFooter = $('#footer', root).checked;
-  let text = ta.value.trim();
-  if (useFooter && s.sms_footer && text && !text.toLowerCase().includes('stop')) text += '\n' + s.sms_footer;
-  const info = smsInfo(mergeFields(text, st.sample || {}));
-  $('#preview', root).textContent = text ? mergeFields(text, st.sample || {}) : 'Your message appears here.';
-  $('#count', root).textContent = `${info.len} characters, ${info.segments} part${info.segments === 1 ? '' : 's'} per text${info.unicode ? ' (emoji or special characters)' : ''}`;
+  const r = st.shown || { previews: [], warnings: [] };
+  const first = r.previews[0];
+  const box = $('#preview', root);
+  if (!ta.value.trim()) box.innerHTML = '<div class="bubble-preview">Your message appears here.</div>';
+  else {
+    box.innerHTML = (r.warnings || []).map((w) => `<div class="alert" style="margin-bottom:8px">${esc(w)}</div>`).join('')
+      + `<div class="muted small" style="margin-bottom:6px"><strong>${r.previews.length === 1 ? 'First text' : `First ${r.previews.length} texts`}</strong> of ${(st.audience || 0).toLocaleString()}, exactly as they will go out:</div>`
+      + r.previews.map((p) => `<div class="muted small" style="margin:8px 0 2px">To ${esc(p.name || 'a contact')}${p.phone ? ' · ' + esc(fmtPhone(p.phone)) : ''}</div><div class="bubble-preview">${esc(p.text)}</div>`).join('')
+      + (r.previews.length ? '' : '<div class="muted small">Nobody matches this audience yet.</div>')
+      + (r.reply_preview ? `<div class="muted small" style="margin:12px 0 2px"><strong>If they answer yes, they get:</strong></div><div class="bubble-preview">${esc(r.reply_preview)}</div>` : '');
+  }
+  const info = smsInfo(first ? first.text : ta.value);
+  $('#count', root).textContent = ta.value.trim() ? `${info.len} characters, ${info.segments} part${info.segments === 1 ? '' : 's'} per text${info.unicode ? ' (emoji or special characters)' : ''}` : '';
   const dripOn = $('#drip', root).checked, secs = Math.max(1, Number($('#drip-s', root).value) || 60);
   $('#drip-s', root).disabled = !dripOn;
   $('#drip-note', root).textContent = dripOn && st.audience ? `About ${fmtSpan(st.audience * secs)} to send everything.` : dripOn ? '' : 'Drip is off: texts go out in fast batches.';
-  $('#aud', root).textContent = st.audience == null ? '' : `${st.audience.toLocaleString()} contact${st.audience === 1 ? '' : 's'} match (anyone who replied STOP is skipped automatically)`;
+  $('#aud', root).textContent = st.audience == null ? '' : `${st.audience.toLocaleString()} contact${st.audience === 1 ? '' : 's'} match (anyone who replied STOP or is marked do-not-call is skipped automatically)`;
+  $('#reply-box', root).classList.toggle('dim', !$('#deal', root).value);
+  $('#reply-help', root).textContent = !$('#deal', root).value ? 'Pick a deal above to turn this on.' : { off: 'Replies are left for you to answer in the Inbox.', manual: 'Every answer that is not a clear no gets a drafted follow-up that waits for your OK (here and in Telegram).',
+    auto: 'A clear yes gets the follow-up by itself. A clear no is left alone. Anything unclear is read by DeepSeek if it is set up, otherwise it waits for your OK.' }[$('#reply-mode', root).value];
+}
+/** Re-render soon: typing in the message or changing a filter should not hit the server on every key. */
+const later = () => { clearTimeout(previewTimer); previewTimer = setTimeout(() => refreshAudience().catch((x) => toast(x.message, 'error')), 300); renderPreview(); };
+
+/** Follow-ups waiting for your OK: edit the text, then Send or Skip. */
+async function loadReplies() {
+  const el = $('#replies', root);
+  if (!el) return;
+  const list = await get('/replies').catch(() => []);
+  const key = list.map((r) => r.id).join(',');
+  if (el.dataset.key === key) return; // nothing new: do not wipe what you are editing
+  el.dataset.key = key;
+  el.innerHTML = list.length ? `<div class="card" style="margin-bottom:12px;border-color:var(--accent,#c90)"><h2 style="margin:0 0 8px">Waiting for your OK (${list.length})</h2>${list.map((r) => `<div class="fu" style="margin-bottom:12px">
+      <div class="small"><strong>${esc([r.first_name, r.last_name].filter(Boolean).join(' ') || r.company || fmtPhone(r.phone))}</strong> about ${esc(r.deal_name || 'a deal')} <span class="muted">${fmtDateTime(r.created_at)}</span></div>
+      <div class="bubble-preview" style="margin:4px 0">They said: ${esc(r.reply)}</div>
+      <textarea class="rp-body" rows="4" data-id="${r.id}">${esc(r.draft)}</textarea>
+      <div class="row" style="margin-top:6px"><button class="btn primary sm" data-act="rp-send" data-id="${r.id}">Send this follow-up</button><button class="btn sm" data-act="rp-skip" data-id="${r.id}">Skip</button></div></div>`).join('')}</div>` : '';
 }
 
 /** Fills the "Send from" menu with every number on the SignalWire account. A number not connected yet is hooked up when the campaign is created. */
@@ -88,6 +126,7 @@ async function loadList() {
       <details style="margin-top:8px"><summary class="small muted">Message</summary><div class="bubble-preview" style="margin-top:6px">${esc(c.body)}</div></details>
     </div>`;
   }).join('') : '<div class="card empty">No campaigns yet.</div>';
+  await loadReplies();
   const running = list.some((c) => c.status === 'running');
   clearTimeout(timer);
   timer = setTimeout(() => loadList().catch(() => {}), running ? 5000 : 20000);
@@ -111,29 +150,31 @@ async function launch() {
     ? ` Then ${followups.length} follow-up${followups.length === 1 ? '' : 's'}: ${followups.map((f) => `${f.label} later`).join(', ')}${$('#stop-reply', root).checked ? '. Anyone who replies stops getting follow-ups' : ''}.`
     : '';
   const hours = s.enforce_hours && s.timezone ? ` Sending only happens between ${s.window_start}:00 and ${s.window_end}:00 (${s.timezone}).` : '';
+  const rp = replyPayload();
+  const replyText = rp.reply_mode === 'manual' ? ' When someone answers, a follow-up is drafted and waits for your OK.' : rp.reply_mode === 'auto' ? ' When someone says yes, the follow-up goes out by itself.' : '';
   const ok = await confirmDialog('Send this campaign?',
-    `About ${n.toLocaleString()} text${n === 1 ? '' : 's'} will be queued and sent at ${pace}.${hours} ${fuText} You can pause or cancel any time. Only send to people who agreed to receive texts from you.`,
+    `About ${n.toLocaleString()} text${n === 1 ? '' : 's'} will be queued and sent at ${pace}.${hours} ${fuText}${replyText} You can pause or cancel any time. Only send to people who agreed to receive texts from you.`,
     'Queue and send');
   if (!ok) return;
   const btn = $('[data-act=launch]', root);
   btn.disabled = true;
   try {
     const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip,
-      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, from_number: $('#from', root).value, deal: $('#deal', root).value || undefined });
+      followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, from_number: $('#from', root).value, deal: $('#deal', root).value || undefined, ...replyPayload() });
     toast(`${r.total} texts queued`, 'success');
     post('/sms/process').catch(() => {});
     $('#body', root).value = '';
     $('#fu-list', root).innerHTML = '';
     $('#fu-stop', root).hidden = true;
-    renderPreview();
+    later();
     await loadList();
   } catch (e) { toast(e.message, 'error'); } finally { btn.disabled = false; }
 }
 
 export default {
-  async mount(r, c) {
+  async mount(r, c, params) {
     root = r; ctx = c;
-    st = { audience: null, sample: null };
+    st = { audience: null, shown: null };
     const s = c.status.settings;
     const tags = await get('/tags');
     const deals = (await get('/deals').catch(() => [])).filter((d) => d.status === 'active');
@@ -147,13 +188,24 @@ export default {
           <label>Name<input id="name" placeholder="October promo"></label>
           <label>Send from <span class="muted small">(your numbers)</span><div class="row" style="gap:6px"><select id="from" style="flex:1"></select><button type="button" class="btn sm" data-act="scan-nums" title="Look for numbers you just added in SignalWire">Scan</button></div></label>
           <div class="field-row">
-            <label>Deal <span class="muted small">(only that deal's buyers)</span><select id="deal"><option value="">Any</option>${deals.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></label>
+            <label>Deal <span class="muted small">(only that deal's buyers)</span><select id="deal"><option value="">Any</option>${deals.map((d) => `<option value="${d.id}" ${String(d.id) === String(params?.get?.('deal') || '') ? 'selected' : ''}>${esc(d.name)}</option>`).join('')}</select></label>
           <label>Tag<select id="tag"><option value="">Everyone</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
             <label>Status<select id="status"><option value="">Any</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
           </div>
           <div class="muted small" id="aud" style="margin:-6px 0 12px"></div>
-          <label>Message<textarea id="body" rows="5" placeholder="Hi {{first_name}}, it's Sam from ..."></textarea></label>
-          <div class="merge-chips">${['first_name', 'last_name', 'company', 'name'].map((f) => `<button type="button" class="chip btn-chip" data-act="chip" data-f="${f}">{{${f}}}</button>`).join('')}</div>
+          <div class="field-row"><label>Texts are signed by<input id="sender" value="${esc(s.sender_name || '')}" placeholder="Emmanuel"></label><label>Company named in texts<input id="company" value="${esc(s.company_name || '')}" placeholder="Suede Buffalo"></label></div>
+          <div class="row" style="justify-content:space-between;margin-bottom:4px"><span>Message</span><button type="button" class="btn sm" data-act="use-tpl" title="Fills in your saved deal message">Use my deal message</button></div>
+          <textarea id="body" rows="5" placeholder="Hi {{first_name}}, it's {{sender_name}} with {{company_name}}..."></textarea>
+          <div class="merge-chips">${['first_name', 'last_name', 'company', 'name', 'sender_name', 'company_name', 'address', 'city', 'state', 'county', 'price', 'type', 'link', 'breakdown'].map((f) => `<button type="button" class="chip btn-chip" data-act="chip" data-f="${f}">{{${f}}}</button>`).join('')}</div>
+          <div class="muted small" style="margin:4px 0 12px">The deal words (address, price, type, link, breakdown) fill in from the deal you pick above.</div>
+          <div class="card" id="reply-box" style="padding:12px;margin:4px 0 14px;background:var(--panel-2)">
+            <strong>When a buyer answers</strong>
+            <label style="margin-top:6px">What should happen<select id="reply-mode"><option value="manual" ${s.reply_mode !== 'auto' && s.reply_mode !== 'off' ? 'selected' : ''}>I approve each follow-up (drafted for me, Telegram and here)</option>
+              <option value="auto" ${s.reply_mode === 'auto' ? 'selected' : ''}>Send the follow-up by itself to a clear yes</option><option value="off" ${s.reply_mode === 'off' ? 'selected' : ''}>Nothing, I answer in the Inbox</option></select></label>
+            <label>Follow-up text <small>sent after they say yes, maybe or send it</small><textarea id="reply-body" rows="4">${esc(s.deal_followup_template || '')}</textarea></label>
+            <div class="muted small" id="reply-help"></div>
+            <div class="row" style="margin-top:8px"><button type="button" class="btn sm" data-act="save-tpl">Save these two texts as my defaults</button></div>
+          </div>
           <div style="margin:4px 0 14px">
             <div class="row" style="justify-content:space-between;margin-bottom:8px"><strong>Follow-up texts</strong>
               <button type="button" class="btn sm" data-act="add-fu">+ Add follow-up</button></div>
@@ -166,10 +218,10 @@ export default {
           <div class="muted small" id="drip-note" style="margin:4px 0 12px"></div>
           <label class="inline"><input type="checkbox" id="footer" ${s.append_footer ? 'checked' : ''}> Add opt-out line: "${esc(s.sms_footer)}"</label>
           <div class="muted small" id="count" style="margin:10px 0 6px"></div>
-          <div class="bubble-preview" id="preview"></div>
+          <div id="preview"></div>
           <button class="btn primary" data-act="launch" style="margin-top:14px;width:100%;justify-content:center">Review and send</button>
         </div>
-        <div id="list"></div>
+        <div><div id="replies"></div><div id="list"></div></div>
       </div>`;
     root.onclick = async (e) => {
       const b = e.target.closest('[data-act]');
@@ -177,7 +229,16 @@ export default {
       const act = b.dataset.act;
       try {
         if (act === 'launch') await launch();
-        else if (act === 'scan-nums') { b.disabled = true; await loadNumbers(true); b.disabled = false; }
+        else if (act === 'use-tpl') { $('#body', root).value = s.deal_template || ''; later(); }
+        else if (act === 'save-tpl') {
+          await put('/settings', { deal_template: $('#body', root).value.trim() || s.deal_template, deal_followup_template: $('#reply-body', root).value.trim() || s.deal_followup_template, reply_mode: $('#reply-mode', root).value });
+          s.deal_template = $('#body', root).value.trim() || s.deal_template; s.deal_followup_template = $('#reply-body', root).value.trim() || s.deal_followup_template; s.reply_mode = $('#reply-mode', root).value;
+          toast('Saved as your defaults', 'success');
+        } else if (act === 'rp-send' || act === 'rp-skip') {
+          const id = b.dataset.id;
+          if (act === 'rp-send') { await post(`/replies/${id}/approve`, { body: root.querySelector(`.rp-body[data-id="${id}"]`).value }); toast('Queued. It sends within a minute.', 'success'); } else await post(`/replies/${id}/skip`);
+          $('#replies', root).dataset.key = ''; await loadReplies();
+        } else if (act === 'scan-nums') { b.disabled = true; await loadNumbers(true); b.disabled = false; }
         else if (act === 'add-fu') {
           const n = root.querySelectorAll('.fu').length;
           if (n >= 5) return toast('Up to 5 follow-ups per campaign.', 'error');
@@ -203,9 +264,13 @@ export default {
         }
       } catch (err) { toast(err.message, 'error'); }
     };
-    root.oninput = (e) => { if (['body', 'footer', 'drip', 'drip-s'].includes(e.target.id)) renderPreview(); };
-    root.onchange = (e) => { if (e.target.id === 'tag' || e.target.id === 'status' || e.target.id === 'deal') refreshAudience().catch((x) => toast(x.message, 'error')); };
-    await Promise.all([refreshAudience(), loadList(), loadNumbers(false)]);
+    root.oninput = (e) => { if (['body', 'footer', 'drip', 'drip-s', 'reply-body'].includes(e.target.id)) later(); };
+    root.onchange = async (e) => {
+      if (e.target.id === 'sender' || e.target.id === 'company') {
+        try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
+      } else if (['tag', 'status', 'deal', 'reply-mode', 'footer'].includes(e.target.id)) later();
+    };
+    await Promise.all([refreshAudience().catch(() => {}), loadList(), loadNumbers(false)]);
   },
-  unmount() { clearTimeout(timer); root.onclick = root.oninput = root.onchange = null; },
+  unmount() { clearTimeout(timer); clearTimeout(previewTimer); root.onclick = root.oninput = root.onchange = null; },
 };

@@ -1,5 +1,5 @@
 import { get, post, put, del, qs } from '../api.js';
-import { detectPhoneColumns, extractPhones } from '../phones.js';
+import { detectPhoneColumns, buildPeople } from '../phones.js';
 import { $, $$, esc, fmtPhone, fullName, initials, modal, confirmDialog, toast, parseCSV, toCSV, download, statusBadge, STATUS_LABELS, listOptions } from '../util.js';
 
 const PAGE = 50;
@@ -11,8 +11,18 @@ const FIELD_HINTS = {
   email: ['email', 'e-mail', 'email address'],
   company: ['company', 'organization', 'organisation', 'business', 'company name'],
   tags: ['tags', 'tag', 'labels', 'list'],
+  // what the buyer last bought: lets the hub match them to deals in the same area
+  buy_address: ['property address', 'propertyaddress', 'site address', 'purchase address'],
+  buy_city: ['property city', 'propertycity', 'site city'],
+  buy_state: ['property state', 'propertystate', 'site state'],
+  buy_county: ['county', 'property county'],
+  buy_price: ['last sales price', 'lastsalesprice', 'sale price', 'sales price', 'purchase price'],
+  buy_type: ['property type', 'propertytype', 'asset type'],
+  buy_date: ['last sales date', 'lastsalesdate', 'sale date', 'sales date', 'purchase date'],
 };
-const FIELD_LABELS = { first_name: 'First name', last_name: 'Last name', name: 'Full name (split in two)', email: 'Email', company: 'Company', tags: 'Tags' };
+const FIELD_LABELS = { first_name: 'First name', last_name: 'Last name', name: 'Full name (split in two)', email: 'Email', company: 'Company or LLC', tags: 'Tags' };
+const BUY_LABELS = { buy_address: 'Property bought: address', buy_city: 'Property bought: city', buy_state: 'Property bought: state', buy_county: 'Property bought: county',
+  buy_price: 'Price paid', buy_type: 'Property type', buy_date: 'Date bought' };
 
 let st, root, ctx, searchTimer;
 
@@ -22,18 +32,27 @@ const FUZZY = {
   last_name: /(last.?name|lname|surname|family.?name)/,
   name: /^(owner|contact|full)?[ _-]*(full)?[ _-]*name$/,
   email: /e-?mail/,
-  company: /(company|organization|organisation|business|entity)/,
+  company: /(company|organization|organisation|business|entity|\bllc\b|grantee|buyer.?name|owner.?name)/,
+  buy_address: /(property|site|situs|purchase).?address/,
+  buy_city: /(property|site|situs|purchase).?city/,
+  buy_state: /(property|site|situs|purchase).?state/,
+  buy_county: /county/,
+  buy_price: /(last.?)?(sale|sales|purchase).?price/,
+  buy_type: /(property|asset).?type/,
+  buy_date: /(last.?)?(sale|sales|purchase).?date/,
 };
 
 function guessMapping(headers) {
   const map = {};
   const norm = headers.map((h) => h.trim().toLowerCase());
   map.phones = detectPhoneColumns(headers);
+  const used = new Set(map.phones);
   for (const [field, hints] of Object.entries(FIELD_HINTS)) {
     if (field === 'phone') continue;
-    let i = norm.findIndex((h) => hints.includes(h));
-    if (i < 0 && FUZZY[field]) i = norm.findIndex((h) => FUZZY[field].test(h) && !/(type|dnc|status|verified)/.test(h));
-    if (i >= 0) map[field] = i;
+    let i = norm.findIndex((h, k) => !used.has(k) && hints.includes(h));
+    const skip = field === 'buy_type' ? /(dnc|status|verified)/ : /(type|dnc|status|verified)/;
+    if (i < 0 && FUZZY[field]) i = norm.findIndex((h, k) => !used.has(k) && FUZZY[field].test(h) && !skip.test(h) && !/contact\d/.test(h.replace(/\s+/g, '')));
+    if (i >= 0) { map[field] = i; used.add(i); }
   }
   if (map.first_name != null || map.last_name != null) delete map.name;
   return map;
@@ -152,10 +171,11 @@ function openImport() {
   let parsed = null, mapping = { phones: [] };
   const m = modal({
     title: 'Import contacts', wide: true,
-    body: `<p class="muted">Choose a CSV with a header row. Phone numbers can be written any way (US numbers get +1 added). Existing numbers are updated, not duplicated.</p>
+    body: `<p class="muted">Choose a CSV with a header row. Phone numbers can be written any way (US numbers get +1 added). Existing numbers are updated, not duplicated. Company names, LLCs and files with several people per row (Contact 1, Contact 2...) are understood.</p>
       <label>CSV file<input type="file" id="file" accept=".csv,.tsv,.txt,text/csv"></label>
       <div id="map" hidden></div>
-      <label>Tags to add to everyone <small>Comma separated, e.g. subscribers, october-list</small><input id="itags" placeholder="subscribers"></label>
+      <div class="field-row"><label>Add everyone to a deal <small>Optional: they become that deal's buyers</small><select id="ideal"><option value="">No deal</option></select></label>
+        <label>Tags to add to everyone <small>Comma separated, e.g. cash-buyers, dare-county</small><input id="itags" placeholder="cash-buyers"></label></div>
       <label class="inline" style="font-weight:500"><input type="checkbox" id="consent"> I have permission to contact these people</label>
       <div id="prog" class="muted" style="margin-top:10px"></div>`,
     actions: [
@@ -165,38 +185,41 @@ function openImport() {
         if (!mapping.phones?.length) return toast('Tick at least one column that holds phone numbers', 'error');
         if (!$('#consent', m.el).checked) return toast('Please confirm you have permission to contact these people', 'error');
         const tags = $('#itags', m.el).value.split(',').map((x) => x.trim()).filter(Boolean);
-        const rows = parsed.slice(1);
-        const cell = (r, f) => (mapping[f] != null ? (r[mapping[f]] || '').trim() : '');
-        const opts = { skipDnc: $('#skip-dnc', m.el).checked, mobileFirst: $('#mobile-first', m.el).checked };
-        const perNumber = $('input[name=multi]:checked', m.el).value === 'each';
-        let skippedDnc = 0, noNumber = 0;
-        const list = [];
-        for (const r of rows) {
-          let first = cell(r, 'first_name'), last = cell(r, 'last_name');
-          if (mapping.name != null && !first && !last) { const parts = cell(r, 'name').split(/\s+/); first = parts.shift() || ''; last = parts.join(' '); }
-          const { phones, skippedDnc: sk } = extractPhones(r, parsed[0], mapping.phones, opts);
-          skippedDnc += sk;
-          if (!phones.length) { noNumber++; continue; }
-          const base = { first_name: first, last_name: last, email: cell(r, 'email'), company: cell(r, 'company'), tags: cell(r, 'tags') };
-          if (perNumber) phones.forEach((p) => list.push({ ...base, phone: p }));
-          else list.push({ ...base, phone: phones[0], alt_phones: phones.slice(1) });
-        }
-        const total = { added: 0, updated: 0, invalid: 0 };
+        const deal = $('#ideal', m.el).value || undefined;
+        const { people, stats } = plan();
+        const list = people.map(({ phones, ...rest }) => ({ ...rest, phone: phones[0], alt_phones: phones.slice(1) }));
+        const total = { added: 0, updated: 0, invalid: 0, on_deal: 0 };
         const btn = m.el.querySelector('.modal-foot .primary');
         btn.disabled = true;
         try {
           for (let i = 0; i < list.length; i += 200) {
             $('#prog', m.el).textContent = `Importing ${Math.min(i + 200, list.length)} of ${list.length}…`;
-            const r = await post('/contacts/import', { contacts: list.slice(i, i + 200), tags });
-            total.added += r.added; total.updated += r.updated; total.invalid += r.invalid;
+            const r = await post('/contacts/import', { contacts: list.slice(i, i + 200), tags, deal });
+            total.added += r.added; total.updated += r.updated; total.invalid += r.invalid; total.on_deal += r.on_deal || 0;
           }
         } catch (e) { btn.disabled = false; return toast(e.message, 'error'); }
         m.close();
-        toast(`${total.added} added, ${total.updated} updated${total.invalid ? `, ${total.invalid} bad numbers` : ''}${noNumber ? `, ${noNumber} rows without a number` : ''}${skippedDnc ? `, ${skippedDnc} do-not-call numbers left out` : ''}`, 'success');
+        const left = stats.skippedDnc + stats.skippedLitigator;
+        toast(`${total.added} added, ${total.updated} updated${total.on_deal ? `, ${total.on_deal} on the deal` : ''}${total.invalid ? `, ${total.invalid} bad numbers` : ''}${stats.noNumber ? `, ${stats.noNumber} row${stats.noNumber === 1 ? '' : 's'} without a usable number` : ''}${left ? `, ${left} do-not-call or litigator numbers left out` : ''}`, 'success');
         await refreshTags(); renderShell(); await load();
       } },
     ],
   });
+  get('/deals').then((ds) => { $('#ideal', m.el).insertAdjacentHTML('beforeend', ds.filter((d) => d.status === 'active').map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')); }).catch(() => {});
+  const plan = () => buildPeople(parsed, mapping, { skipDnc: $('#skip-dnc', m.el)?.checked ?? true, skipLitigator: $('#skip-lit', m.el)?.checked ?? true,
+    mobileFirst: $('#mobile-first', m.el)?.checked ?? true, perNumber: $('input[name=multi]:checked', m.el)?.value === 'each' });
+  /** The line that says exactly what Import will do with the current choices. */
+  const summarize = () => {
+    const el = $('#sum', m.el);
+    if (!el) return;
+    if (!parsed || !mapping.phones?.length) { el.textContent = 'Tick the phone number columns to see what will be imported.'; return; }
+    const { stats } = plan();
+    el.innerHTML = `<strong>${stats.people} contact${stats.people === 1 ? '' : 's'} will be imported</strong> from ${stats.rows} rows`
+      + (stats.companies ? `, ${stats.companies} of them companies` : '')
+      + (stats.skippedDnc ? `. ${stats.skippedDnc} number${stats.skippedDnc === 1 ? '' : 's'} left out (do-not-call)` : '')
+      + (stats.skippedLitigator ? `. ${stats.skippedLitigator} left out (litigator)` : '')
+      + (stats.noNumber ? `. ${stats.noNumber} row${stats.noNumber === 1 ? ' has' : 's have'} no usable number` : '') + '.';
+  };
   $('#file', m.el).onchange = async (e) => {
     const f = e.target.files[0];
     if (!f) return;
@@ -205,21 +228,28 @@ function openImport() {
     mapping = guessMapping(parsed[0]);
     const box = $('#map', m.el);
     box.hidden = false;
+    const sel = (f2, label) => `<label>${label}<select data-f="${f2}"><option value="">(skip)</option>${parsed[0].map((h, i) => `<option value="${i}" ${mapping[f2] === i ? 'selected' : ''}>${esc(h || 'Column ' + (i + 1))}</option>`).join('')}</select></label>`;
     box.innerHTML = `<p><strong>${parsed.length - 1} rows found.</strong> Match your columns:</p><div class="field-row">
-      ${Object.entries(FIELD_LABELS).map(([f2, label]) => `<label>${label}<select data-f="${f2}"><option value="">(skip)</option>${parsed[0].map((h, i) => `<option value="${i}" ${mapping[f2] === i ? 'selected' : ''}>${esc(h || 'Column ' + (i + 1))}</option>`).join('')}</select></label>`).join('')}</div>
+      ${Object.entries(FIELD_LABELS).map(([f2, label]) => sel(f2, label)).join('')}</div>
+      <details style="margin:0 0 10px" ${Object.keys(BUY_LABELS).some((k) => mapping[k] != null) ? 'open' : ''}><summary class="small">What each buyer last bought <span class="muted">(used to match buyers to deals by area, type and price)</span></summary>
+        <div class="field-row" style="margin-top:8px">${Object.entries(BUY_LABELS).map(([f2, label]) => sel(f2, label)).join('')}</div></details>
       <div class="card" style="padding:12px;margin:4px 0 12px;background:var(--panel-2)">
         <strong>Phone number columns *</strong>
         <div class="muted small" style="margin-bottom:6px">Tick every column that holds a number (Phone 1, Phone 2, Mobile...). ${mapping.phones.length ? `Found ${mapping.phones.length}.` : 'None were found automatically.'}</div>
         <div class="row" id="ph-cols">${parsed[0].map((h, i) => `<label class="inline"><input type="checkbox" class="ph-col" value="${i}" ${mapping.phones.includes(i) ? 'checked' : ''}> ${esc(h || 'Column ' + (i + 1))}</label>`).join('')}</div>
         <div style="margin-top:8px"><label class="inline"><input type="checkbox" id="skip-dnc" checked> Leave out numbers marked do-not-call (needs a DNC column next to each phone)</label></div>
+        <div><label class="inline"><input type="checkbox" id="skip-lit" checked> Leave out numbers marked litigator (people known to sue over texts)</label></div>
         <div><label class="inline"><input type="checkbox" id="mobile-first" checked> Put mobile numbers first</label></div>
         <div style="margin-top:8px" class="muted small">When a person has several numbers:</div>
         <div><label class="inline"><input type="radio" name="multi" value="one" checked> One contact, keep the other numbers on it (only the first is texted)</label></div>
         <div><label class="inline"><input type="radio" name="multi" value="each"> A separate contact for every number</label></div>
       </div>
+      <div id="sum" class="card" style="padding:10px 12px;margin-bottom:10px"></div>
       <p class="muted small">First row: ${esc(parsed[1].join(' | ').slice(0, 160))}</p>`;
-    $$('select[data-f]', box).forEach((s) => (s.onchange = () => { if (s.value === '') delete mapping[s.dataset.f]; else mapping[s.dataset.f] = Number(s.value); }));
-    $$('.ph-col', box).forEach((cb) => (cb.onchange = () => { mapping.phones = $$('.ph-col', box).filter((x) => x.checked).map((x) => Number(x.value)); }));
+    $$('select[data-f]', box).forEach((s) => (s.onchange = () => { if (s.value === '') delete mapping[s.dataset.f]; else mapping[s.dataset.f] = Number(s.value); summarize(); }));
+    $$('.ph-col', box).forEach((cb) => (cb.onchange = () => { mapping.phones = $$('.ph-col', box).filter((x) => x.checked).map((x) => Number(x.value)); summarize(); }));
+    $$('#skip-dnc, #skip-lit, #mobile-first, input[name=multi]', box).forEach((x) => (x.onchange = summarize));
+    summarize();
   };
 }
 

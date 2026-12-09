@@ -6,8 +6,8 @@
 <script type="module">
 import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
-import { detectPhoneColumns, extractPhones } from '../docs/js/phones.js';
-const { normPhone, inWindow } = worker.__test;
+import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
+const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate } = worker.__test;
 
 const out = document.getElementById('out');
 let pass = 0, fail = 0;
@@ -165,7 +165,7 @@ try {
   r = await call('POST', '/sms/process');
   t('queue processed: 1 sent, 1 failed(21610)', r.data.sent === 1 && r.data.failed === 1, r);
   const sent = sw('/Messages').slice(-2).map((l) => l.params.Body);
-  t('merge fields + footer', sent.some((b) => b.startsWith('Hey Ann, from Acme!') && b.includes('Reply STOP')), sent);
+  t('merge fields + footer', sent.some((b) => b.startsWith('Hey Ann, from Acme!') && b.includes('Reply QUIT')), sent);
   t('empty company fallback', sent.some((b) => b.startsWith('Hey Stop, from !')), sent);
   r = await call('GET', '/campaigns');
   t('campaign done with stats', r.data[0].status === 'done' && r.data[0].sent === 1 && r.data[0].failed === 1, r.data[0]);
@@ -743,6 +743,186 @@ try {
   r = await call('GET', '/settings');
   t('sync on open: can be turned on, other settings untouched', r.data.smb_sync_on_open === true && r.data.drip_seconds > 0, r.data.smb_sync_on_open);
   await call('PUT', '/settings', { smb_sync_on_open: false });
+
+  /* ---------- buyer import: companies, several contacts per row, DNC / litigator ---------- */
+  const H2 = ['Contact1Name', 'Contact1Phone_1', 'Contact1Phone_1_Type', 'Contact1Phone_1_DNC', 'Contact1Phone_1_Litigator', 'Contact2Name', 'Contact2Phone_1', 'Contact2Phone_1_Type', 'Contact2Phone_1_DNC', 'Contact2Phone_1_Litigator'];
+  const ph2 = detectPhoneColumns(H2);
+  t('import: only the phone columns are picked, not their DNC, litigator or type columns', ph2.join() === '1,6', ph2);
+  let ex2 = extractPhones(['A', '4155557001', 'Mobile', 'True', 'False', 'B', '4155557002', 'Mobile', 'False', 'False'], H2, ph2);
+  t('import: each contact uses its own do-not-call flag (Contact 2 is not judged by Contact 1)', ex2.phones.join() === '4155557002' && ex2.skippedDnc === 1, ex2);
+  ex2 = extractPhones(['A', '4155557001', 'Mobile', 'False', 'True', 'B', '4155557002', 'Mobile', 'False', ''], H2, ph2);
+  t('import: litigator numbers are left out too', ex2.phones.join() === '4155557002' && ex2.skippedLitigator === 1, ex2);
+  ex2 = extractPhones(['A', '4155557001', 'Mobile', 'False', 'True', 'B', '4155557002', 'Mobile', 'False', ''], H2, ph2, { skipLitigator: false });
+  t('import: litigator skipping can be turned off', ex2.phones.length === 2, ex2);
+  t('names: ALL CAPS person becomes Title Case', JSON.stringify(splitName('JOHN MCDONALD')) === JSON.stringify({ first_name: 'John', last_name: 'McDonald', company: '' }), splitName('JOHN MCDONALD'));
+  t('names: an LLC goes in company, not first name', JSON.stringify(splitName('ACME HOLDINGS LLC')) === JSON.stringify({ first_name: '', last_name: '', company: 'Acme Holdings LLC' }), splitName('ACME HOLDINGS LLC'));
+  t('names: "Last, First" is understood', splitName('Smith, Jane').first_name === 'Jane' && splitName('Smith, Jane').last_name === 'Smith');
+  t('names: companies are recognised by their words', looksLikeCompany('Outer Banks Rentals Trust') && looksLikeCompany('Smith Family Trust') && !looksLikeCompany('Jane Smith'));
+  const bp = buildPeople([H2.concat(['PropertyCity', 'LastSalesPrice']),
+    ['KITTY HAWK PROPERTIES LLC', '4155557010', 'Mobile', 'False', 'False', 'JANE DOE', '4155557011', 'Mobile', 'False', 'False', 'Kitty Hawk', '$450,000'],
+    ['BOB ROE', '4155557012', 'Mobile', 'True', 'False', '', '', '', '', '', 'Duck', '$300,000']], { phones: ph2, buy_city: 10, buy_price: 11 });
+  t('import: a row with two contacts gives two people; the company is its own contact',
+    bp.people.length === 2 && bp.people[0].company === 'Kitty Hawk Properties LLC' && bp.people[0].first_name === '' && bp.people[1].first_name === 'Jane' && bp.people[1].last_name === 'Doe', bp.people);
+  t('import: the property each buyer bought rides along; do-not-call rows are counted, not imported',
+    bp.people[0].buy_city === 'Kitty Hawk' && bp.people[0].buy_price === '$450,000' && bp.stats.skippedDnc === 1 && bp.stats.noNumber === 1 && bp.stats.companies === 1, bp.stats);
+  // a simple file with First Name / Last Name / Phone still works as before
+  const bp2 = buildPeople([['First Name', 'Last Name', 'Phone', 'Phone Type', 'Phone DNC'], ['Al', 'Lee', '4155557020', 'Mobile', 'No']], { first_name: 0, last_name: 1, phones: [2] });
+  t('import: a plain file still imports one person per row', bp2.people.length === 1 && bp2.people[0].first_name === 'Al' && bp2.people[0].phones[0] === '4155557020', bp2.people);
+  const bp3 = buildPeople([['Owner', 'Mobile'], ['SEASIDE CAPITAL INC', '4155557021']], { name: 0, phones: [1] });
+  t('import: a company typed in the single name column is kept as the company', bp3.people[0].company === 'Seaside Capital Inc' && bp3.people[0].first_name === '', bp3.people);
+  t('dates: any spelling becomes yyyy-mm-dd', isoDate('1/7/2026') === '2026-01-07' && isoDate('2025-09-14') === '2025-09-14' && isoDate('nonsense') === '' && isoDate('') === '', [isoDate('1/7/2026')]);
+
+  /* ---------- deal details come from the site (address, link, county, price) ---------- */
+  const ph = { id: 'uuid-ph', code: 'NC-7', city: 'Point Harbor', state: 'NC', county: 'Currituck', status: 'Active', type: 'Single Family', price: 225000, address: '', link: 'https://sendmybuyer.com/deals/uuid-ph.html' };
+  r = await call('POST', '/deals/sync', { deals: [ph] });
+  let phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
+  t('sync brings county, price, type and the page link; no address yet', r.data.created === 1 && phd.county === 'Currituck' && phd.price === 225000 && phd.asset_type === 'Single Family' && phd.link === ph.link && phd.address === '', phd);
+  await call('PUT', `/deals/${phd.id}`, { address: '105 Beachcomber Ct' });
+  r = await call('POST', '/deals/sync', { deals: [ph] });
+  phd = (await call('GET', `/deals/${phd.id}`)).data.deal;
+  t('sync with no address yet keeps the one you typed', phd.address === '105 Beachcomber Ct', phd);
+  r = await call('POST', '/deals/sync', { deals: [{ ...ph, address: '12 Harbor Rd', price: 230000 }] });
+  phd = (await call('GET', `/deals/${phd.id}`)).data.deal;
+  t('the site later giving the real address and a new price updates both', r.data.details === 1 && phd.address === '12 Harbor Rd' && phd.price === 230000, phd);
+  r = await call('PUT', `/deals/${phd.id}`, { state: 'nc', price: '$225,000', address: '105 Beachcomber Ct' });
+  t('deal details can be edited by hand (state upper-cased, $ and commas understood)', r.data.state === 'NC' && r.data.price === 225000 && r.data.address === '105 Beachcomber Ct', r.data);
+
+  /* ---------- buyers on file ranked for a deal ---------- */
+  const daysAgo = (n) => new Date(Date.now() - n * 864e5).toISOString().slice(0, 10);
+  r = await call('POST', '/contacts/import', { tags: ['kh'], contacts: [
+    { first_name: 'Near', last_name: 'Best', phone: '4155557101', buy_city: 'Point Harbor', buy_state: 'nc', buy_county: 'Currituck County', buy_type: 'Single Family', buy_price: '$200,000', buy_date: daysAgo(60) },
+    { first_name: 'Same', last_name: 'State', phone: '4155557102', buy_city: 'Duck', buy_state: 'NC', buy_county: 'Dare', buy_type: 'Single Family', buy_price: '$1,292,000', buy_date: '2020-01-01' },
+    { first_name: 'Other', last_name: 'State', phone: '4155557103', buy_city: 'Myrtle Beach', buy_state: 'SC', buy_county: 'Horry', buy_type: 'Single Family', buy_price: '$200,000', buy_date: daysAgo(10) },
+    { first_name: 'No', last_name: 'Data', phone: '4155557104' },
+    { first_name: 'Do', last_name: 'NotCall', phone: '4155557105', buy_state: 'NC', buy_county: 'Currituck' },
+    { first_name: 'Opted', last_name: 'Out', phone: '4155557106', buy_state: 'NC', buy_county: 'Currituck' },
+  ] });
+  t('import carries the property bought and the date, and returns no deal count without a deal', r.data.added === 6 && r.data.on_deal === 0, r.data);
+  const kh = (await call('GET', '/contacts?tag=kh&limit=50')).data.contacts;
+  const khBy = (p) => kh.find((c) => c.phone === p);
+  t('buy fields are stored tidily (state upper-cased, price as a number, date as yyyy-mm-dd)', khBy('+14155557101').buy_state === 'NC' && khBy('+14155557101').buy_price === 200000 && khBy('+14155557101').buy_date === daysAgo(60), khBy('+14155557101'));
+  await call('PUT', `/contacts/${khBy('+14155557105').id}`, { dnc: true });
+  await call('PUT', `/contacts/${khBy('+14155557106').id}`, { sms_opt_out: true });
+  r = await call('GET', `/deals/${phd.id}/matches`);
+  const mm = r.data.matches;
+  t('matches: best fit first (same county, kind, price, recent), same-state next', mm.length === 2 && mm[0].last_name === 'Best' && mm[1].last_name === 'State' && mm[0].score > mm[1].score, mm.map((x) => [x.last_name, x.score]));
+  t('matches: other states, buyers with no purchase on file, do-not-call and opted-out people never appear', !mm.some((x) => ['Other', 'No', 'Do', 'Opted'].includes(x.first_name)), mm);
+  t('matches: each says why', mm[0].why.includes('same kind of property') && mm[0].why.some((w) => /Currituck/.test(w)), mm[0].why);
+  t('scoreBuyer: no state on the deal means no matches', scoreBuyer({ buy_state: 'NC' }, { state: '' }).score === 0);
+
+  /* ---------- upload buyers straight to a deal ---------- */
+  r = await call('POST', '/contacts/import', { deal: phd.id, tags: ['kh-deal'], contacts: [
+    { first_name: 'Greta', phone: '4155557201', company: 'Outer Banks Rentals LLC' }, { first_name: 'Hal', phone: '4155557202' }, { first_name: 'Ivy', phone: '4155557203' },
+    { first_name: 'Jon', phone: '4155557204' }, { first_name: 'Dnc', phone: '4155557105' }, { first_name: 'Bad', phone: '12' },
+  ] });
+  t('import to a deal: buyers land on the deal, a do-not-call contact does not, bad numbers counted', r.data.added === 4 && r.data.updated === 1 && r.data.on_deal === 4 && r.data.invalid === 1, r.data);
+  r = await call('POST', '/contacts/import', { deal: 99999, contacts: [{ phone: '4155557299' }] });
+  t('import to a deal that does not exist is refused', r.status === 404 || r.status === 400, r);
+
+  /* ---------- the deal text: greeting, who is sending, opt-out line, first 3 messages ---------- */
+  r = await call('GET', '/settings');
+  const tpl = r.data.deal_template, fu = r.data.deal_followup_template;
+  t('settings: sender and company default, templates ready, manual approval default', r.data.company_name === 'Suede Buffalo' && /\{\{first_name\}\}/.test(tpl) && /\{\{link\}\}/.test(fu) && r.data.reply_mode === 'manual' && /QUIT/.test(r.data.sms_footer), r.data);
+  r = await call('POST', '/campaigns/preview', { body: tpl, deal: phd.id, append_footer: true, reply_body: fu, limit: 3 });
+  const pv = r.data;
+  t('preview: shows the first 3 of the deal\'s buyers', r.status === 200 && pv.total === 4 && pv.previews.length === 3, pv);
+  t('preview: greeting, Suede Buffalo disclosure, the deal and the quit line, nothing left in {{braces}}', pv.previews.every((p) => /^Hi (Greta|Hal|Ivy)/.test(p.text) && /Suede Buffalo/.test(p.text) && /Point Harbor, NC/.test(p.text) && /Reply QUIT to opt out\.$/.test(p.text) && !/\{\{/.test(p.text)), pv.previews);
+  t('preview: shows what a yes will get (address, price, link, interested question, opt-out)', /105 Beachcomber Ct/.test(pv.reply_preview) && /\$225,000/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
+  r = await call('POST', '/campaigns/preview', { body: tpl, deal: phd.id, tag: 'kh-deal' });
+  t('preview: audience size follows the filters', r.data.total === 4, r.data.total);
+  r = await call('POST', '/campaigns/preview', { body: '', tag: 'kh' });
+  t('preview: audience size works with no message yet, and skips do-not-call and opted-out people', r.data.total === 4 && r.data.previews.length === 0, r.data);
+  await call('POST', '/deals', { name: 'Bare deal' });
+  const bare = (await call('GET', '/deals')).data.find((d) => d.name === 'Bare deal');
+  r = await call('POST', '/campaigns/preview', { body: 'See {{address}} {{link}} for {{price}}. {{breakdown}}', deal: bare.id });
+  t('preview warns about what the deal lacks', r.data.warnings.length >= 3 && r.data.warnings.some((w) => /address/.test(w)) && r.data.warnings.some((w) => /link/.test(w)), r.data.warnings);
+  await call('DELETE', `/deals/${bare.id}`);
+
+  // The campaign puts exactly the previewed words in the queue.
+  r = await call('POST', '/campaigns', { name: 'Point Harbor', body: tpl, deal: phd.id, drip_seconds: 0, reply_mode: 'manual', reply_body: fu });
+  const campPH = r.data;
+  const queued = be.sdb.exec(`SELECT contact_id, body FROM messages WHERE campaign_id = ${campPH.id} ORDER BY contact_id`)[0].values;
+  const pv3 = (await call('POST', '/campaigns/preview', { body: tpl, deal: phd.id, limit: 10 })).data.previews;
+  t('campaign: the queued texts are word for word what the preview showed', campPH.total === 4 && queued.length === 4 && pv3.every((p) => queued.some(([cid, body]) => cid === p.contact_id && body === p.text)), { queued, pv3 });
+  t('campaign: the do-not-call contact was not queued', !queued.some(([cid]) => cid === khBy('+14155557105').id), queued.map((q) => q[0]));
+  await call('POST', '/sms/process');
+
+  /* ---------- what happens when a buyer answers ---------- */
+  const rule = (s) => classifyRule(s);
+  t('reply rules: yes-like answers', ['Yes', 'yeah send it', 'Maybe', 'No problem, send it', 'Can you send me the address?', 'sure', 'what is the price'].every((s) => rule(s) === 'yes'), ['Yes', 'yeah send it', 'Maybe', 'No problem, send it'].map(rule));
+  t('reply rules: clear nos', ['No', 'no thanks', 'Not interested', 'wrong number', 'pass', 'please do not text me'].every((s) => rule(s) === 'no'), ['No', 'no thanks', 'Not interested', 'wrong number', 'pass', 'please do not text me'].map(rule));
+  t('reply rules: anything else is unsure', ['Not sure', 'who is this?', 'what about taxes', 'hmm'].every((s) => rule(s) === 'unsure'), ['Not sure', 'who is this?', 'what about taxes', 'hmm'].map(rule));
+  const byPhone = {};
+  for (const c of (await call('GET', '/contacts?tag=kh-deal&limit=50')).data.contacts) byPhone[c.phone] = c;
+  const greta = byPhone['+14155557201'], hal = byPhone['+14155557202'], ivy = byPhone['+14155557203'], jon = byPhone['+14155557204'];
+  let nT = be.tgLog.length;
+  await be.webhook('/hook/sms', { From: greta.phone, Body: 'Yes, send me the details', MessageSid: 'SMdr1' });
+  let tg = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage'));
+  const draftMsg = tg.find((x) => /Follow-up ready/.test(x.text));
+  const draftBtns = draftMsg?.reply_markup?.inline_keyboard.flat() || [];
+  t('manual: a yes puts the drafted follow-up in Telegram with Send and Skip buttons', draftMsg && /105 Beachcomber Ct/.test(draftMsg.text) && draftBtns.some((b) => /^RA\|\d+$/.test(b.callback_data)) && draftBtns.some((b) => /^RS\|\d+$/.test(b.callback_data)), tg);
+  t('manual: nothing was sent to the buyer yet', (await call('GET', `/contacts/${greta.id}/messages`)).data.messages.filter((m) => m.direction === 'out').length === 1);
+  r = await call('GET', '/replies');
+  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /Beachcomber/.test(r.data[0].draft), r.data);
+  const tap2 = (data) => be.webhookJson('/hook/telegram', { update_id: 2, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 11 } } });
+  await tap2(draftBtns.find((b) => /^RA/.test(b.callback_data)).callback_data);
+  await call('POST', '/sms/process');
+  let gm = (await call('GET', `/contacts/${greta.id}/messages`)).data.messages.filter((m) => m.direction === 'out');
+  t('manual: Send it queues and sends the follow-up with the deal breakdown link and the quit line', gm.length === 2 && gm[1].body === r.data[0].draft && gm[1].status === 'sent' && /uuid-ph\.html/.test(gm[1].body) && /QUIT/.test(gm[1].body), gm);
+  t('manual: the buyer who said yes is on the deal', (await call('GET', `/deals/${phd.id}`)).data.buyers.some((b) => b.id === greta.id));
+  t('manual: the draft is gone from the waiting list', (await call('GET', '/replies')).data.length === 0);
+  await be.webhook('/hook/sms', { From: greta.phone, Body: 'Also what about the roof', MessageSid: 'SMdr2' });
+  t('a second message from the same buyer does not draft a second follow-up', (await call('GET', '/replies')).data.length === 0);
+  await be.webhook('/hook/sms', { From: hal.phone, Body: 'No thanks', MessageSid: 'SMdr3' });
+  t('a clear no gets no follow-up and no draft', (await call('GET', '/replies')).data.length === 0 && (await call('GET', `/contacts/${hal.id}/messages`)).data.messages.filter((m) => m.direction === 'out').length === 1);
+  await be.webhook('/hook/sms', { From: ivy.phone, Body: 'who is this?', MessageSid: 'SMdr4' });
+  r = await call('GET', '/replies');
+  t('manual: an unclear answer waits for you too', r.data.length === 1 && r.data[0].first_name === 'Ivy', r.data);
+  r = await call('POST', `/replies/${r.data[0].id}/approve`, { body: 'Hi Ivy, this is Emmanuel with Suede Buffalo about the Point Harbor home. Want the numbers? Reply QUIT to opt out.' });
+  await call('POST', '/sms/process');
+  gm = (await call('GET', `/contacts/${ivy.id}/messages`)).data.messages.filter((m) => m.direction === 'out');
+  t('manual: you can edit the draft before approving it, and the edited words go out', r.status === 200 && gm.length === 2 && /Want the numbers\?/.test(gm[1].body), gm);
+  r = await call('POST', `/replies/${(await call('GET', '/replies')).data[0]?.id || 0}/approve`, {});
+  t('approving a follow-up that is already handled is refused', r.status === 400, r);
+  await be.webhook('/hook/sms', { From: jon.phone, Body: 'STOP', MessageSid: 'SMdr5' });
+  t('STOP is still an opt-out and never drafts a follow-up', (await call('GET', '/replies')).data.length === 0 && !!(await call('GET', `/contacts/${jon.id}/messages`)).data.contact.sms_opt_out);
+
+  // automatic mode: a clear yes goes out by itself; unclear ones go to DeepSeek only when it is set up
+  r = await call('POST', '/contacts/import', { tags: ['auto'], contacts: ['A1', 'A2', 'A3', 'A4', 'A5'].map((n, i) => ({ first_name: n, phone: '41555573' + String(10 + i) })) });
+  await call('POST', '/deals', { name: 'Auto deal' });
+  const autoDeal = (await call('GET', '/deals')).data.find((d) => d.name === 'Auto deal');
+  await call('PUT', `/deals/${autoDeal.id}`, { city: 'Duck', state: 'NC', address: '9 Dune Rd', price: 300000, link: 'https://sendmybuyer.com/deals/auto.html' });
+  await call('POST', `/deals/${autoDeal.id}/buyers`, { ids: (await call('GET', '/contacts?tag=auto&limit=50')).data.contacts.map((c) => c.id) });
+  r = await call('POST', '/campaigns', { name: 'Auto', body: tpl, deal: autoDeal.id, drip_seconds: 0, reply_mode: 'auto', reply_body: fu });
+  await call('POST', '/sms/process');
+  const au = {};
+  for (const c of (await call('GET', '/contacts?tag=auto&limit=50')).data.contacts) au[c.first_name] = c;
+  const outs = async (c) => (await call('GET', `/contacts/${c.id}/messages`)).data.messages.filter((m) => m.direction === 'out');
+  nT = be.tgLog.length;
+  await be.webhook('/hook/sms', { From: au.A1.phone, Body: 'yes interested', MessageSid: 'SMau1' });
+  await call('POST', '/sms/process');
+  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /9 Dune Rd/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
+  t('auto: that buyer joined the deal and nothing waits in the hub', (await call('GET', '/replies')).data.length === 0);
+  await be.webhook('/hook/sms', { From: au.A2.phone, Body: 'what about taxes', MessageSid: 'SMau2' });
+  t('auto without DeepSeek set up: an unclear answer waits for your OK', (await call('GET', '/replies')).data.length === 1 && be.dsLog.length === 0, be.dsLog);
+  await call('POST', `/replies/${(await call('GET', '/replies')).data[0].id}/skip`);
+  be.env.DEEPSEEK_API_KEY = 'ds-test-key';
+  be.dsAnswer.text = 'YES';
+  await be.webhook('/hook/sms', { From: au.A3.phone, Body: 'what about the neighborhood', MessageSid: 'SMau3' });
+  await call('POST', '/sms/process');
+  const dsCall = be.dsLog.at(-1);
+  t('auto with DeepSeek: an unclear answer is read by the cheapest model and a YES sends the follow-up', be.dsLog.length === 1 && dsCall.model === 'deepseek-chat' && (await outs(au.A3)).length === 2, { ds: be.dsLog.length, outs: (await outs(au.A3)).length });
+  t('DeepSeek only ever sees the reply text (no name, number or address)', !JSON.stringify(dsCall).includes(au.A3.phone) && !JSON.stringify(dsCall).includes('A3') && !/Dune/.test(JSON.stringify(dsCall)) && dsCall.auth === 'Bearer ds-test-key' && dsCall.max_tokens <= 5, dsCall);
+  be.dsAnswer.text = 'NO';
+  await be.webhook('/hook/sms', { From: au.A4.phone, Body: 'what about the school district', MessageSid: 'SMau4' });
+  t('auto with DeepSeek: a NO sends nothing and drafts nothing', (await outs(au.A4)).length === 1 && (await call('GET', '/replies')).data.length === 0, be.dsLog.length);
+  be.dsAnswer.text = 'UNSURE';
+  await be.webhook('/hook/sms', { From: au.A5.phone, Body: 'hmm what else do you have', MessageSid: 'SMau5' });
+  t('auto with DeepSeek: UNSURE waits for your OK', (await call('GET', '/replies')).data.length === 1, be.dsLog.length);
+  delete be.env.DEEPSEEK_API_KEY;
+  await call('POST', `/replies/${(await call('GET', '/replies')).data[0].id}/skip`);
+  r = await call('POST', '/campaigns', { name: 'No deal replies', body: 'hi', reply_mode: 'manual' });
+  t('follow-ups to replies need a deal', r.status === 400, r);
 } catch (e) {
   fail++;
   out.textContent += 'EXCEPTION ' + (e.stack || e) + '\n';

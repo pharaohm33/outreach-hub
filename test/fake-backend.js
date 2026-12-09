@@ -38,6 +38,7 @@ export async function createBackend() {
   const swLog = [];
   const tgLog = [];
   const tgFail = { on: false };
+  const dsLog = [], dsAnswer = { text: 'UNSURE' };
   // Mutable fake of SignalWire's 10DLC registry so tests can move through the approval stages.
   const registry = { brands: [], campaigns: [], assignments: [], numberSms: true, fail: 0 };
   // The SignalWire numbers on the fake account; sms_url fills in once a number is hooked up to the Worker.
@@ -96,6 +97,11 @@ export async function createBackend() {
       if (tgFail.on) return new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }), { status: 400 });
       return new Response(JSON.stringify({ ok: true }), { status: 200 });
     }
+    if (url.hostname === 'api.deepseek.com') { // the cheap yes/no reader for unclear replies
+      const b = JSON.parse(await req.text());
+      dsLog.push({ auth: req.headers.get('authorization'), ...b });
+      return new Response(JSON.stringify({ choices: [{ message: { content: dsAnswer.text } }] }), { status: 200 });
+    }
     if (url.hostname === 'test.signalwire.com') return fakeSignalWire(req.url, { method: req.method, body: await req.text() });
     return realFetch(input, init);
   };
@@ -116,5 +122,5 @@ export async function createBackend() {
   }
   const lastSid = (path) => swLog.filter((l) => l.path === path && l.sid).pop()?.sid;
 
-  return { env, worker, webhook, webhookJson, numbers, swLog, tgLog, tgFail, sdb, lastSid, registry };
+  return { env, worker, webhook, webhookJson, numbers, swLog, tgLog, tgFail, dsLog, dsAnswer, sdb, lastSid, registry };
 }

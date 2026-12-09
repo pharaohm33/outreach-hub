@@ -52,6 +52,10 @@ const SCHEMA = [
     status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS deal_buyers (
     deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, added_at INTEGER NOT NULL, PRIMARY KEY (deal_id, contact_id))`,
+  // One row per buyer per deal campaign once they reply: what they said, what we decided, and the follow-up text (a draft until you approve it in manual mode)
+  `CREATE TABLE IF NOT EXISTS deal_replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL, campaign_id INTEGER NOT NULL, reply TEXT NOT NULL DEFAULT '',
+    verdict TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'draft', draft TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, UNIQUE (contact_id, campaign_id))`,
   `CREATE TABLE IF NOT EXISTS number_rules (
     phone TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'general', deal_id INTEGER)`,
   `CREATE TABLE IF NOT EXISTS recordings (
@@ -83,13 +87,27 @@ const COLUMNS = [
   ['deals', 'smb_id', "TEXT NOT NULL DEFAULT ''"], ['deals', 'smb_name', "TEXT NOT NULL DEFAULT ''"], ['deals', 'smb_status', "TEXT NOT NULL DEFAULT ''"],
   // the short buyer-profit summary the site holds for the deal (JSON: flipper / landlord verdict words, flip profit %, rental cap rate, exit risk, how long it has been listed); refreshed on every sync
   ['deals', 'smb_numbers', "TEXT NOT NULL DEFAULT ''"],
+  // what happens when a buyer answers a deal text: 'off', 'auto' (a yes gets the follow-up by itself) or 'manual' (you approve every follow-up); reply_body is the follow-up text
+  ['campaigns', 'reply_mode', "TEXT NOT NULL DEFAULT 'off'"], ['campaigns', 'reply_body', "TEXT NOT NULL DEFAULT ''"],
+  // what a text about a deal can say, and what matching a buyer to a deal looks at. The address is typed by you, never synced (the site keeps addresses private).
+  ['deals', 'city', "TEXT NOT NULL DEFAULT ''"], ['deals', 'state', "TEXT NOT NULL DEFAULT ''"], ['deals', 'county', "TEXT NOT NULL DEFAULT ''"],
+  ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"],
+  // the last property a buyer bought (from a skip-traced list): where, what and for how much
+  ['contacts', 'buy_address', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_city', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_state', "TEXT NOT NULL DEFAULT ''"],
+  ['contacts', 'buy_county', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_price', 'REAL NOT NULL DEFAULT 0'], ['contacts', 'buy_type', "TEXT NOT NULL DEFAULT ''"],
+  ['contacts', 'buy_date', "TEXT NOT NULL DEFAULT ''"], // yyyy-mm-dd
 ];
 
 const DEFAULTS = {
   from_number: '', messaging_service_sid: '', agent_phone: '',
   // No time restriction until you turn it on in Settings.
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
-  sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply STOP to opt out.', append_footer: true,
+  sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
+  // who a deal text says it is from, and the message to start from
+  sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
+  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}} that looks like what you have been buying. Want more details?',
+  deal_followup_template: 'Thanks {{first_name}}! The property is {{address}}. Asking {{price}}. {{breakdown}} Full details: {{link}} Let us know if you are interested.',
+  reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
   inbound_screen: true, inbound_ring_seconds: 20, inbound_greeting_id: '',
@@ -106,6 +124,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -275,11 +294,15 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
-    if (kind === 'L') {
+    if (kind === 'RA' || kind === 'RS') { // approve or skip a drafted follow-up (cid is the draft's id)
+      const done = kind === 'RA' ? await sendReplyDraft(env, cid) : (await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", cid)).meta.changes;
+      await say(!done ? 'Already handled' : kind === 'RA' ? 'Queued. It sends within a minute.' : 'Skipped');
+      await edit({ inline_keyboard: [] });
+    } else if (kind === 'L') {
       const list = pick === '-' ? '' : pick;
       const c = await setList(env, cid, list);
       await say(list ? `Moved to ${LIST_SHORT[list]}` : 'Taken off its list');
@@ -453,7 +476,7 @@ function smbNumbers(v) {
   return Object.keys(o).length ? JSON.stringify(o) : '';
 }
 async function syncSmbDeals(env, list) {
-  const out = { created: 0, renamed: 0, closed: 0, reopened: 0, unchanged: 0, skipped: 0, numbers: 0 };
+  const out = { created: 0, renamed: 0, closed: 0, reopened: 0, unchanged: 0, skipped: 0, numbers: 0, details: 0 };
   const clip = (v, n) => String(v ?? '').trim().slice(0, n);
   for (const d of list) {
     const id = clip(d && d.id, 64);
@@ -461,16 +484,31 @@ async function syncSmbDeals(env, list) {
     const live = clip(d.status, 20).toLowerCase() === 'active', want = live ? 'active' : 'closed';
     const name = [clip(d.code, 40), [clip(d.city, 60), clip(d.state, 20)].filter(Boolean).join(', ')].filter(Boolean).join(' · ') || id.slice(0, 8);
     const nums = d && Object.prototype.hasOwnProperty.call(d, 'buyer') ? smbNumbers(d.buyer) : null; // null = this sender does not know about them: leave what is stored
+    // where it is, what it is and what it costs, plus the address and the public page link once the site has them. A sender that leaves a key out leaves what is stored alone.
+    const has = (k) => Object.prototype.hasOwnProperty.call(d, k);
+    const det = {};
+    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300]]) {
+      const src = k === 'asset_type' ? 'type' : k;
+      if (has(src)) det[k] = clip(d[src], n);
+    }
+    if (has('price')) det.price = Number(d.price) > 0 ? Number(d.price) : 0;
     const row = await first(env, 'SELECT * FROM deals WHERE smb_id = ?', id);
     if (!row) {
       if (!live) { out.skipped++; continue; }
       const price = Number(d.price) > 0 ? `Asking $${Math.round(Number(d.price)).toLocaleString('en-US')}` : '';
-      await run(env, 'INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers) VALUES(?, ?, ?, ?, ?, ?, ?, ?)',
-        name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active', nums || '');
+      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active', nums || '',
+        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '');
       out.created++;
       continue;
     }
     const sets = [], b = [];
+    for (const [k, v] of Object.entries(det)) {
+      if ((k === 'address' || k === 'link') && !v) continue;     // the site has nothing yet: keep what you typed
+      if (v !== row[k]) { sets.push(`${k} = ?`); b.push(v); }
+    }
+    if (sets.length) out.details++;
     if (name !== row.smb_name) {
       if (row.name === row.smb_name) { sets.push('name = ?'); b.push(name); out.renamed++; }
       sets.push('smb_name = ?'); b.push(name);
@@ -481,7 +519,7 @@ async function syncSmbDeals(env, list) {
     }
     if (nums !== null && nums !== row.smb_numbers) { sets.push('smb_numbers = ?'); b.push(nums); out.numbers++; }
     if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, row.id);
-    else out.unchanged++;
+    if (!sets.length) out.unchanged++;
   }
   await saveSettings(env, { smb_synced_at: Date.now() });
   return out;
@@ -541,7 +579,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow },
+  __test: { normPhone, inWindow, classifyRule, scoreBuyer, isoDate },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -668,6 +706,7 @@ async function webhook(request, env, url, ctx) {
       const stop = OPT_OUT.test(body);
       await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? ' replied STOP (no more texts to them)' : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
     }
+    if (!OPT_OUT.test(body) && !OPT_IN.test(body)) await handleDealReply(env, ctx, c, body, s).catch(() => {});
     return cxml(reply);
   }
 
@@ -822,6 +861,183 @@ function contactFilter(q) {
   if (q.status) { w.push('status = ?'); b.push(q.status); }
   if (q.deal) { w.push('id IN (SELECT contact_id FROM deal_buyers WHERE deal_id = ?)'); b.push(Number(q.deal)); }
   return { where: w.length ? 'WHERE ' + w.join(' AND ') : '', b };
+}
+
+/** Any common date spelling (2025-09-14, 9/14/2025, Sep 14 2025) as yyyy-mm-dd; '' when it is not a date. */
+function isoDate(v) {
+  const t = String(v ?? '').trim();
+  if (!t) return '';
+  const m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  const d = m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])) : new Date(t);
+  const ms = d.getTime();
+  if (!Number.isFinite(ms)) return '';
+  const y = m ? d.getUTCFullYear() : d.getFullYear();
+  if (y < 1990 || y > 2100) return '';
+  const mo = (m ? d.getUTCMonth() : d.getMonth()) + 1, da = m ? d.getUTCDate() : d.getDate();
+  return `${y}-${String(mo).padStart(2, '0')}-${String(da).padStart(2, '0')}`;
+}
+/** Who a campaign texts: the chosen filters, minus anyone who opted out of texts or is marked do-not-contact. Shared by sending and the preview so they always agree. */
+function audienceWhere(q) {
+  const f = contactFilter(q);
+  const base = 'c.sms_opt_out = 0 AND c.dnc = 0';
+  return { where: f.where ? f.where.replace(/^WHERE /, `WHERE ${base} AND `).replace(/\b(tags|status|id)\b/g, 'c.$1') : `WHERE ${base}`, b: f.b };
+}
+/** The four contact words, filled in exactly the way the SQL does it when a campaign is queued. */
+function mergeContact(text, c) {
+  const t = contactTokens(c);
+  let out = String(text);
+  for (const k of ['first_name', 'last_name', 'company', 'name']) out = out.split(`{{${k}}}`).join(t[k]);
+  return out;
+}
+
+/* ---------- matching buyers to deals ---------- */
+const lc = (v) => String(v || '').trim().toLowerCase();
+const placeKey = (v) => lc(v).replace(/\s+(county|parish|borough)$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
+/** Rough kind of property: land, single family, multi-family, condo/townhouse, mobile. '' when unknown. */
+function propKind(v) {
+  const t = lc(v);
+  if (!t) return '';
+  if (/land|lot|vacant|acre/.test(t)) return 'land';
+  if (/mobile|manufactured/.test(t)) return 'mobile';
+  if (/condo|town ?home|townhouse/.test(t)) return 'condo';
+  if (/duplex|triplex|fourplex|quad|multi|apartment|2.?4 unit/.test(t)) return 'multi';
+  if (/sfh|sfr|single|residential|house|home|ranch|cottage|bungalow/.test(t)) return 'sfh';
+  return '';
+}
+/** How well one buyer fits one deal: where they last bought (state is required; county and city score more), what, for how much and how recently, and whether they already showed interest.
+ * Returns { score, why[] }; score 0 means "not a match" (no purchase on file in the deal's state). */
+function scoreBuyer(c, deal, now = Date.now()) {
+  const why = [];
+  const dState = lc(deal.state), bState = lc(c.buy_state);
+  if (!dState || !bState || dState !== bState) return { score: 0, why };
+  let score = 20; why.push(`bought in ${c.buy_state.toUpperCase()}`);
+  if (deal.county && c.buy_county && placeKey(deal.county) === placeKey(c.buy_county)) { score += 30; why.push(`bought in ${c.buy_county}`); }
+  if (deal.city && c.buy_city && placeKey(deal.city) === placeKey(c.buy_city)) { score += 15; why.push(`bought in ${c.buy_city}`); }
+  const dk = propKind(deal.asset_type), bk = propKind(c.buy_type);
+  if (dk && bk) { if (dk === bk) { score += 15; why.push('same kind of property'); } else { score -= 10; why.push('different kind of property'); } }
+  const dp = Number(deal.price) || 0, bp = Number(c.buy_price) || 0;
+  if (dp > 0 && bp > 0) {
+    const r = bp / dp;
+    if (r >= 0.5 && r <= 2) { score += 15; why.push('similar price range'); } else if (r >= 0.25 && r <= 4) score += 5;
+  }
+  const t = Date.parse(c.buy_date || '');
+  if (Number.isFinite(t)) {
+    const months = (now - t) / (30.44 * 864e5);
+    if (months <= 12) { score += 15; why.push('bought in the last year'); } else if (months <= 24) { score += 8; why.push('bought in the last 2 years'); } else if (months <= 36) score += 3;
+  }
+  if (['buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed'].includes(c.status)) { score += 10; why.push('has shown interest before'); }
+  return { score: Math.max(score, 1), why };
+}
+
+/* ---------- texts about a deal ---------- */
+const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString('en-US') : '');
+/** One short line of the numbers the SendMyBuyer listing holds (only figures, never the listing's own wording). */
+function dealBreakdown(deal) {
+  let n = {};
+  try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
+  const bits = [];
+  if (typeof n.flip_profit_pct === 'number') bits.push(`Flip profit about ${n.flip_profit_pct}% of ARV${typeof n.flip_profit === 'number' ? ` (${money(n.flip_profit)})` : ''}.`);
+  if (typeof n.rental_cap_rate === 'number') bits.push(`Rental cap rate ${n.rental_cap_rate}%.`);
+  return bits.join(' ');
+}
+/** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
+function dealTokens(deal, s) {
+  const place = [deal.city, deal.state].filter(Boolean).join(', ');
+  return {
+    address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
+    price: money(deal.price) || 'price on request', type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal),
+    deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
+  };
+}
+/** What the same four contact tokens do in SQL (see POST /campaigns), done in JS for previews and replies. */
+const contactTokens = (c) => ({ first_name: c.first_name || 'there', last_name: c.last_name || '', company: c.company || '', name: `${c.first_name || ''} ${c.last_name || ''}`.trim() || 'there' });
+const fillTokens = (text, tokens) => String(text).replace(/\{\{(\w+)\}\}/g, (m, k) => (k in tokens ? String(tokens[k]) : m)).replace(/[ \t]{2,}/g, ' ').replace(/[ \t]+\n/g, '\n').trim();
+/** The opt-out line goes on unless the text already says "stop" or "quit". (STOP and QUIT both opt a person out when they reply, whichever the line mentions.) */
+const addFooter = (text, s, on) => (on && s.sms_footer && !/stop|quit/i.test(text) ? text + '\n' + s.sms_footer : text);
+/** Problems worth showing before sending: tokens the deal has nothing for. */
+function dealWarnings(text, deal) {
+  const w = [];
+  if (/\{\{address\}\}/.test(text) && !deal.address) w.push('This deal has no street address yet, so texts show only the city and state. Add it on the deal.');
+  if (/\{\{link\}\}/.test(text) && !deal.link) w.push('This deal has no link yet.');
+  if (/\{\{price\}\}/.test(text) && !(Number(deal.price) > 0)) w.push('This deal has no price yet.');
+  if (/\{\{breakdown\}\}/.test(text) && !dealBreakdown(deal)) w.push('This deal has no profit numbers yet, so {{breakdown}} will be empty.');
+  return w;
+}
+
+/* ---------- replies to a deal text ---------- */
+const HARD_NO = /\b(not interested|no thanks|no thank you|wrong number|wrong person|not for me|no longer|not (looking|buying)|don'?t (text|contact|message|call)|do not (text|contact|message|call)|remove me|take me off)\b/i;
+const MIGHT_BE = /\bnot sure\b|\bwho (is|are)\b|\bhow did you\b|\bwhere did you\b|\bwhat company\b/i;
+const YES_WORDS = /\b(yes|yeah|yea|yep|yup|sure|ok|okay|interested|maybe|send|show me|more (info|details)|tell me more|details|numbers|breakdown|price|address|how much)\b/i;
+const SOFT_NO = /^\s*(no|nope|nah|pass|not now)\b/i;
+/** Cheap first look at a reply with no AI: 'yes', 'no' or 'unsure' (a question, an odd answer, anything not obvious). */
+function classifyRule(text) {
+  const t = String(text || '');
+  if (HARD_NO.test(t)) return 'no';
+  if (MIGHT_BE.test(t)) return 'unsure';
+  if (YES_WORDS.test(t)) return 'yes';
+  if (SOFT_NO.test(t)) return 'no';
+  return 'unsure';
+}
+/** The cheapest DeepSeek model reads only the reply text (no name, number or address). Any trouble means 'unsure', so the follow-up waits for you. */
+async function classifyWithAI(env, text) {
+  if (!env.DEEPSEEK_API_KEY) return 'unsure';
+  try {
+    const r = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0, max_tokens: 3, messages: [
+        { role: 'system', content: 'A real estate investor was texted a short question asking whether they want details about a property deal. Classify their reply. Answer with exactly one word: YES (they want details or are open to it, including maybe), NO (they decline or ask not to be contacted), or UNSURE (anything else, such as a question or an off-topic message).' },
+        { role: 'user', content: String(text).slice(0, 300) }] }),
+    });
+    const d = await r.json().catch(() => ({}));
+    const a = String(d?.choices?.[0]?.message?.content || '').trim().toUpperCase();
+    return a.startsWith('YES') ? 'yes' : a.startsWith('NO') ? 'no' : 'unsure';
+  } catch { return 'unsure'; }
+}
+/** The follow-up text for one buyer: deal and contact words filled in, opt-out line on. */
+const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillTokens(template, dealTokens(deal, s)), contactTokens(c)), s, s.append_footer);
+
+/** A buyer answered a deal text. Decide what to do (nothing, send the follow-up, or put a draft in front of you). Never throws into the webhook. */
+async function handleDealReply(env, ctx, c, body, s) {
+  const now = Date.now();
+  const ca = await first(env, `SELECT ca.id, ca.deal_id, ca.reply_mode, ca.reply_body FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
+    WHERE m.contact_id = ? AND m.direction = 'out' AND m.step = 0 AND m.status IN ('sent', 'delivered') AND ca.reply_mode != 'off' AND ca.deal_id IS NOT NULL AND ca.reply_body != '' AND m.sent_at > ?
+    ORDER BY m.id DESC LIMIT 1`, c.id, now - 14 * 86400000);
+  if (!ca) return;
+  let verdict = classifyRule(body);
+  if (verdict === 'unsure' && ca.reply_mode === 'auto') verdict = await classifyWithAI(env, body);
+  const ins = await run(env, 'INSERT OR IGNORE INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(?, ?, ?, ?, ?, ?)',
+    c.id, ca.id, String(body).slice(0, 500), verdict, verdict === 'no' ? 'declined' : 'draft', now);
+  if (!ins.meta.changes || verdict === 'no') return; // already handled for this deal, or they said no
+  const id = ins.meta.last_row_id;
+  const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', ca.deal_id);
+  if (!deal) return;
+  const draft = renderFollowup(ca.reply_body, deal, c, s);
+  await run(env, 'UPDATE deal_replies SET draft = ? WHERE id = ?', draft, id);
+  if (ca.reply_mode === 'auto' && verdict === 'yes') {
+    await sendReplyDraft(env, id);
+    await notify(env, ctx, `✅ ${whoIs(c, c.phone)} wants details on ${deal.name}. The follow-up is sending now.`);
+    return;
+  }
+  const why = verdict === 'yes' ? 'Sounds interested' : 'Not sure what they mean';
+  await notify(env, ctx, `✋ ${whoIs(c, c.phone)} replied about ${deal.name}:\n"${String(body).slice(0, 300)}"\n(${why}.)\n\nFollow-up ready to send:\n${draft}`,
+    { inline_keyboard: [[{ text: '✅ Send it', callback_data: `RA|${id}` }, { text: '❌ Skip', callback_data: `RS|${id}` }]] });
+}
+/** Queue the follow-up (the minute cron sends it, inside your sending hours) and put the buyer on the deal. `text` lets you edit the draft first. */
+async function sendReplyDraft(env, replyId, text) {
+  const r = await first(env, "SELECT * FROM deal_replies WHERE id = ? AND status = 'draft'", replyId);
+  if (!r) return null;
+  const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id);
+  const body = String(text ?? r.draft).trim();
+  if (!c || !body) { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ?", replyId); return null; }
+  if (c.sms_opt_out) { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ?", replyId); throw new ApiError(400, 'They opted out of texts, so nothing was sent.'); }
+  const now = Date.now();
+  const dealId = (await first(env, 'SELECT deal_id FROM campaigns WHERE id = ?', r.campaign_id))?.deal_id;
+  await env.DB.batch([
+    prep(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, body, now, now),
+    prep(env, "UPDATE deal_replies SET status = 'sent', draft = ? WHERE id = ?", body, replyId),
+  ]);
+  if (dealId) await setDealMember(env, dealId, c.id, true).catch(() => {});
+  return { contact_id: c.id };
 }
 
 /* ---------- messaging approval (10DLC registration) status ---------- */
@@ -1034,19 +1250,36 @@ const ROUTES = [
       const cur = final.get(c.phone) || existing.get(c.phone);
       if (!cur) added++; else if (!final.has(c.phone)) updated++;
       const pick = (k) => String(c[k] ?? '').trim() || cur?.[k] || '';
+      const price = Number(String(c.buy_price ?? '').replace(/[$,\s]/g, '')) || 0;
+      const when = isoDate(c.buy_date);
       final.set(c.phone, {
         phone: c.phone, first_name: pick('first_name'), last_name: pick('last_name'), email: pick('email'), company: pick('company'),
         alt_phones: altList(c.alt_phones, c.phone, cur?.alt_phones).join(','),
         tags: tagStr([...tagArr(cur?.tags), ...(Array.isArray(c.tags) ? c.tags : String(c.tags || '').split(/[,;|]/)), ...extra]),
+        buy_address: pick('buy_address'), buy_city: pick('buy_city'), buy_state: pick('buy_state').toUpperCase().slice(0, 2), buy_county: pick('buy_county'), buy_type: pick('buy_type'),
+        buy_price: price > 0 ? price : cur?.buy_price || 0, buy_date: when || cur?.buy_date || '',
       });
     }
     const now = Date.now();
-    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, created_at, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
-      email = excluded.email, company = excluded.company, alt_phones = excluded.alt_phones, tags = excluded.tags, updated_at = excluded.updated_at`,
-      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, now, now));
+    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, buy_address, buy_city, buy_state, buy_county, buy_type, buy_price, buy_date, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
+      email = excluded.email, company = excluded.company, alt_phones = excluded.alt_phones, tags = excluded.tags, buy_address = excluded.buy_address, buy_city = excluded.buy_city,
+      buy_state = excluded.buy_state, buy_county = excluded.buy_county, buy_type = excluded.buy_type, buy_price = excluded.buy_price, buy_date = excluded.buy_date, updated_at = excluded.updated_at`,
+      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, c.buy_address, c.buy_city, c.buy_state, c.buy_county, c.buy_type, c.buy_price, c.buy_date, now, now));
     if (stmts.length) await env.DB.batch(stmts);
-    return { added, updated, invalid };
+    // Optionally put everyone in this batch on a deal's buyer list in the same step.
+    let onDeal = 0;
+    if (body.deal) {
+      const dealId = Number(body.deal);
+      need(await first(env, 'SELECT id FROM deals WHERE id = ?', dealId), 'Deal not found');
+      const phones = [...final.keys()];
+      for (let i = 0; i < phones.length; i += 90) {
+        const part = phones.slice(i, i + 90);
+        const r = await run(env, `INSERT OR IGNORE INTO deal_buyers(deal_id, contact_id, added_at) SELECT ?, id, ? FROM contacts WHERE phone IN (${part.map(() => '?').join(',')}) AND dnc = 0 AND sms_opt_out = 0`, dealId, now, ...part);
+        onDeal += r.meta.changes || 0;
+      }
+    }
+    return { added, updated, invalid, on_deal: onDeal };
   }],
   ['POST', /^\/contacts$/, async ({ env, body }) => {
     const phone = normPhone(body.phone);
@@ -1151,8 +1384,22 @@ const ROUTES = [
     if ('name' in body) { const n = String(body.name).trim().slice(0, 120); if (!n) throw new ApiError(400, 'The deal needs a name'); sets.push('name = ?'); b.push(n); }
     if ('notes' in body) { sets.push('notes = ?'); b.push(String(body.notes)); }
     if ('status' in body) { if (!['active', 'closed'].includes(body.status)) throw new ApiError(400, 'Status must be active or closed'); sets.push('status = ?'); b.push(body.status); }
+    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
+    if ('price' in body) { const p = Number(String(body.price ?? '').replace(/[$,\s]/g, '')); sets.push('price = ?'); b.push(p > 0 ? p : 0); }
     if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, Number(args[0]));
     return first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0]));
+  }],
+  // Which buyers on file are likely to want this deal, best first (see scoreBuyer). Only people who can be texted.
+  ['GET', /^\/deals\/(\d+)\/matches$/, async ({ env, args, query }) => {
+    const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
+    const rows = await all(env, `SELECT c.*, EXISTS(SELECT 1 FROM deal_buyers b WHERE b.deal_id = ? AND b.contact_id = c.id) AS on_deal
+      FROM contacts c WHERE c.dnc = 0 AND c.sms_opt_out = 0 AND c.status NOT IN ('dnc', 'dead')`, deal.id);
+    const out = rows.map((c) => ({ c, ...scoreBuyer(c, deal) })).filter((r) => r.score > 0)
+      .sort((a, b) => b.score - a.score || a.c.id - b.c.id).slice(0, Math.min(Number(query.limit) || 100, 500))
+      .map((r) => ({ id: r.c.id, first_name: r.c.first_name, last_name: r.c.last_name, company: r.c.company, phone: r.c.phone, status: r.c.status,
+        buy_city: r.c.buy_city, buy_state: r.c.buy_state, buy_county: r.c.buy_county, buy_price: r.c.buy_price, buy_type: r.c.buy_type, buy_date: r.c.buy_date,
+        on_deal: !!r.c.on_deal, score: r.score, why: r.why }));
+    return { deal: { id: deal.id, name: deal.name }, matches: out, total: out.length };
   }],
   ['DELETE', /^\/deals\/(\d+)$/, async ({ env, args }) => {
     await env.DB.batch([prep(env, 'DELETE FROM deal_buyers WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deals WHERE id = ?', Number(args[0]))]);
@@ -1217,13 +1464,18 @@ const ROUTES = [
     if (!text) throw new ApiError(400, 'Write the message first');
     const s = await getSettings(env);
     if (!s.from_number && !s.messaging_service_sid) throw new ApiError(400, 'Choose your SignalWire number in Settings first.');
-    if (body.append_footer ?? s.append_footer) {
-      if (s.sms_footer && !text.toLowerCase().includes('stop')) text += '\n' + s.sms_footer;
-    }
     // A campaign can send from any of your numbers. A number that is not hooked up yet gets hooked up now.
     let fromNum = '';
     let dealId = null;
-    if (body.deal) { dealId = Number(body.deal); need(await first(env, 'SELECT id FROM deals WHERE id = ?', dealId), 'Deal not found'); }
+    let deal = null;
+    if (body.deal) { dealId = Number(body.deal); deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', dealId), 'Deal not found'); }
+    // What happens when a buyer answers: nothing, or the follow-up goes out by itself (auto) or after you approve it (manual).
+    const replyMode = ['auto', 'manual'].includes(body.reply_mode) ? body.reply_mode : 'off';
+    const replyBody = replyMode === 'off' ? '' : String(body.reply_body || s.deal_followup_template || '').trim();
+    if (replyMode !== 'off' && !deal) throw new ApiError(400, 'Pick the deal first: the follow-up to replies is about that deal.');
+    if (replyMode !== 'off' && !replyBody) throw new ApiError(400, 'Write the follow-up message that goes to buyers who answer.');
+    if (deal) text = fillTokens(text, dealTokens(deal, s));
+    text = addFooter(text, s, body.append_footer ?? s.append_footer);
     if (body.from_number === 'rotate') {
       if (!(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'rotate'"))) throw new ApiError(400, 'No numbers are in the auto-rotate pool yet. Set that on each number in Settings.');
       fromNum = 'rotate';
@@ -1239,11 +1491,11 @@ const ROUTES = [
       if (!n.connected) await wireNumber(env, s, origin, n.sid);
       fromNum = want;
     }
-    const f = contactFilter({ tag: body.tag, status: body.status, deal: dealId });
-    const where = (f.where ? f.where.replace(/^WHERE /, 'WHERE c.sms_opt_out = 0 AND ').replace(/\b(tags|status|id)\b/g, 'c.$1') : 'WHERE c.sms_opt_out = 0');
+    const { where, b: whereB } = audienceWhere({ tag: body.tag, status: body.status, deal: dealId });
+    const f = { b: whereB };
     const now = Date.now();
     const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400)); // 0 = no drip, send in fast batches
-    const withFooter = (b) => (body.append_footer ?? s.append_footer) && s.sms_footer && !b.toLowerCase().includes('stop') ? b + '\n' + s.sms_footer : b;
+    const withFooter = (b) => addFooter(deal ? fillTokens(b, dealTokens(deal, s)) : b, s, body.append_footer ?? s.append_footer);
     const followups = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => ({
       body: String(f?.body || '').trim(), delay_ms: Math.round(Number(f?.delay_minutes) * 60000),
     }));
@@ -1254,7 +1506,8 @@ const ROUTES = [
     const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
       name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`, dealId && `deal:${dealId}`].filter(Boolean).join(' ') || 'all', 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now, fromNum, dealId);
     const id = created.meta.last_row_id;
-    const sendAt = drip ? `${now} + (ROW_NUMBER() OVER (ORDER BY c.id) - 1) * ${drip * 1000}` : `${now}`;
+    if (replyMode !== 'off') await run(env, 'UPDATE campaigns SET reply_mode = ?, reply_body = ? WHERE id = ?', replyMode, replyBody, id);
+    const sendAt =drip ? `${now} + (ROW_NUMBER() OVER (ORDER BY c.id) - 1) * ${drip * 1000}` : `${now}`;
     const ins = await run(env, `INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, send_at)
       SELECT c.id, 'out',
         replace(replace(replace(replace(?, '{{first_name}}', COALESCE(NULLIF(c.first_name, ''), 'there')), '{{last_name}}', c.last_name),
@@ -1272,6 +1525,33 @@ const ROUTES = [
     await run(env, "UPDATE campaigns SET total = ?, status = CASE WHEN ? = 0 THEN 'done' ELSE status END WHERE id = ?", total, total, id);
     return { id, total };
   }],
+  // The first few texts exactly as they would go out (greeting, deal words, opt-out line), and the follow-up a "yes" would get. Sends nothing.
+  ['POST', /^\/campaigns\/preview$/, async ({ env, body }) => {
+    const s = await getSettings(env);
+    let text = String(body.body || '').trim();
+    const deal = body.deal ? need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(body.deal)), 'Deal not found') : null;
+    const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined });
+    const total = (await first(env, `SELECT count(*) AS n FROM contacts c ${where}`, ...b)).n;
+    if (!text) return { total, previews: [], warnings: [], reply_preview: '' }; // just the audience size
+    const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal) : [];
+    if (deal) text = fillTokens(text, dealTokens(deal, s));
+    text = addFooter(text, s, body.append_footer ?? s.append_footer);
+    const rows = await all(env, `SELECT c.* FROM contacts c ${where} ORDER BY c.id LIMIT ?`, ...b, Math.max(1, Math.min(Number(body.limit) || 3, 10)));
+    const previews = rows.map((c) => ({ contact_id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.company || '', phone: c.phone, text: mergeContact(text, c) }));
+    if (!previews.length) previews.push({ contact_id: 0, name: 'Example (nobody matches yet)', phone: '', text: mergeContact(text, { first_name: 'Alex', last_name: 'Smith', company: 'Acme' }) });
+    const fu = String(body.reply_body || '').trim();
+    return { total, previews, warnings, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '' };
+  }],
+  /* buyer answers to deal texts: follow-ups waiting for your OK */
+  ['GET', /^\/replies$/, async ({ env }) => all(env, `SELECT r.id, r.reply, r.verdict, r.draft, r.created_at, c.first_name, c.last_name, c.phone, c.company, d.name AS deal_name
+      FROM deal_replies r JOIN contacts c ON c.id = r.contact_id JOIN campaigns ca ON ca.id = r.campaign_id LEFT JOIN deals d ON d.id = ca.deal_id
+      WHERE r.status = 'draft' ORDER BY r.id DESC LIMIT 50`)],
+  ['POST', /^\/replies\/(\d+)\/approve$/, async ({ env, args, body }) => {
+    const text = body.body == null ? undefined : String(body.body);
+    if (!(await sendReplyDraft(env, Number(args[0]), text))) throw new ApiError(400, 'That follow-up was already handled.');
+    return { ok: true };
+  }],
+  ['POST', /^\/replies\/(\d+)\/skip$/, async ({ env, args }) => { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", Number(args[0])); return { ok: true }; }],
   ['POST', /^\/campaigns\/(\d+)\/(pause|resume|cancel)$/, async ({ env, args }) => {
     const id = Number(args[0]);
     if (args[1] === 'cancel') {

@@ -64,13 +64,55 @@ function renderDeal() {
       <button class="btn sm danger" data-act="delete">Delete</button></div>
     <div class="card" style="margin-bottom:12px"><h2 style="margin:0">${esc(d.name)} ${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}</h2>
       ${d.notes ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}
+      <div class="small" style="margin-top:8px">${propertyLine(d)}</div>
       <div class="muted small" style="margin-top:8px">${buyers.length} buyer${buyers.length === 1 ? '' : 's'}${summary ? ' &middot; ' + summary : ''}</div>
-      <div class="row" style="margin-top:12px"><button class="btn primary sm" data-act="add-list">Add buyers from a list</button><button class="btn sm" data-act="add-find">Find a buyer to add</button></div></div>
+      <div class="row" style="margin-top:12px"><button class="btn primary sm" data-act="matches">Find likely buyers</button><button class="btn sm" data-act="details">Property details</button>
+        <button class="btn sm" data-act="text-all" ${buyers.length ? '' : 'disabled'}>Text this deal's buyers</button><button class="btn sm" data-act="add-list">Add buyers from a list</button><button class="btn sm" data-act="add-find">Find a buyer to add</button></div></div>
     <div class="card flush">${buyers.length ? `<table class="table"><thead><tr><th>Buyer</th><th>List</th><th></th></tr></thead><tbody>${buyers.map((b) => `
       <tr><td><strong>${esc(fullName(b))}</strong><div class="muted small">${esc(fmtPhone(b.phone))}${b.company ? ' &middot; ' + esc(b.company) : ''}</div></td>
         <td><select class="list-pick" data-act="pick" data-id="${b.id}">${listOptions(b.status)}</select>${b.sms_opt_out ? ' <span class="badge red">No texts</span>' : ''}</td>
         <td style="white-space:nowrap"><button class="btn sm" data-act="text" data-id="${b.id}">Text</button> <button class="btn sm" data-act="remove" data-id="${b.id}">Remove</button></td></tr>`).join('')}</tbody></table>`
       : '<div class="empty">No buyers on this deal yet.</div>'}</div>`;
+}
+
+const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString('en-US') : '');
+/** Where the deal is and what it costs: what a text about it can say, and what buyers are matched on. */
+function propertyLine(d) {
+  const place = [d.address, [d.city, d.state].filter(Boolean).join(', '), d.county ? d.county + ' County' : ''].filter(Boolean).join(' · ');
+  const bits = [place, d.asset_type, money(d.price)].filter(Boolean);
+  const missing = [!d.address && 'street address', !d.link && 'link', !(d.price > 0) && 'price'].filter(Boolean);
+  return (bits.length ? esc(bits.join(' · ')) : '<span class="muted">No property details yet.</span>')
+    + (missing.length ? ` <span class="muted">(missing: ${missing.join(', ')}. Texts use what is filled in.)</span>` : '');
+}
+function propertyForm(d) {
+  const f = (id, label, v, extra = '') => `<label>${label}<input id="${id}" value="${esc(v ?? '')}" ${extra}></label>`;
+  return `${f('p-address', 'Street address', d.address, 'placeholder="105 Beachcomber Ct"')}
+    <div class="field-row">${f('p-city', 'City', d.city)}${f('p-state', 'State', d.state, 'maxlength="2" placeholder="NC"')}${f('p-county', 'County', d.county, 'placeholder="Dare"')}</div>
+    <div class="field-row">${f('p-type', 'Type', d.asset_type, 'placeholder="Single Family"')}${f('p-price', 'Asking price', d.price > 0 ? d.price : '', 'inputmode="numeric" placeholder="185000"')}</div>
+    ${f('p-link', 'Link to the deal page', d.link, 'placeholder="https://sendmybuyer.com/deals/..."')}
+    <div class="muted small">SendMyBuyer fills city, state, county, type, price and the page link by itself. Type the street address here if the sync has not brought it in.</div>`;
+}
+const WHY_SHORT = (w) => (w || []).join(', ');
+
+/** Buyers on file ranked for this deal, tick the ones to add. */
+async function showMatches() {
+  const r = await get(`/deals/${st.deal.id}/matches`);
+  const fresh = r.matches.filter((x) => !x.on_deal);
+  if (!r.matches.length) return toast(st.deal.state ? 'No buyers on file bought in this state yet. Import a buyer list with the property each one last bought.' : 'Add the deal\'s state under Property details first.', 'error');
+  const row = (x) => `<tr><td><input type="checkbox" class="mpick" value="${x.id}" ${x.on_deal ? 'disabled' : 'checked'}></td>
+    <td><strong>${esc(fullName(x) || x.company || fmtPhone(x.phone))}</strong>${x.company && fullName(x) ? `<div class="muted small">${esc(x.company)}</div>` : ''}
+      <div class="muted small">${esc(fmtPhone(x.phone))}${x.buy_city ? ` · last bought ${esc(x.buy_city)}${x.buy_price ? ' for ' + money(x.buy_price) : ''}` : ''}</div></td>
+    <td><span class="badge">${x.score}</span></td><td class="muted small">${x.on_deal ? '<span class="badge">On this deal</span> ' : ''}${esc(WHY_SHORT(x.why))}</td></tr>`;
+  const m = modal({ title: `Likely buyers for ${st.deal.name}`, wide: true,
+    body: `<p class="muted small">Ranked by where each buyer last bought (county, city), the kind of property, price paid, how recently, and past interest. ${r.total} found; people marked do-not-call or opted out are never shown.</p>
+      <div class="card flush" style="max-height:50vh;overflow:auto"><table class="table"><thead><tr><th></th><th>Buyer</th><th>Fit</th><th>Why</th></tr></thead><tbody>${r.matches.map(row).join('')}</tbody></table></div>`,
+    actions: [{ label: 'Close' }, { label: fresh.length ? `Add ticked buyers to this deal` : 'Nobody new to add', kind: 'primary', onClick: async () => {
+      const ids = [...m.el.querySelectorAll('.mpick:checked')].map((x) => Number(x.value));
+      if (!ids.length) { toast('Tick at least one buyer', 'error'); return false; }
+      for (let i = 0; i < ids.length; i += 400) await post(`/deals/${st.deal.id}/buyers`, { ids: ids.slice(i, i + 400) });
+      toast(`${ids.length} buyer${ids.length === 1 ? '' : 's'} added`, 'success');
+      await openDeal(st.deal.id);
+    } }] });
 }
 
 function dealForm(d = {}) {
@@ -102,7 +144,15 @@ async function onClick(e) {
         await put(`/deals/${st.deal.id}`, { name: $('#dn', m.el).value, notes: $('#dt', m.el).value });
         await openDeal(st.deal.id);
       } }] });
-    } else if (act === 'toggle') { await put(`/deals/${st.deal.id}`, { status: st.deal.status === 'active' ? 'closed' : 'active' }); await openDeal(st.deal.id); }
+    } else if (act === 'details') {
+      const m = modal({ title: 'Property details', body: propertyForm(st.deal), actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', onClick: async () => {
+        const g = (k) => $(`#p-${k}`, m.el).value.trim();
+        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), link: g('link') });
+        await openDeal(st.deal.id);
+      } }] });
+    } else if (act === 'matches') await showMatches();
+    else if (act === 'text-all') ctx.go(`#/campaigns?deal=${st.deal.id}`);
+    else if (act === 'toggle') { await put(`/deals/${st.deal.id}`, { status: st.deal.status === 'active' ? 'closed' : 'active' }); await openDeal(st.deal.id); }
     else if (act === 'delete') {
       if (await confirmDialog('Delete this deal?', 'The buyers stay in your contacts. Only the deal and its roster are removed.', 'Delete', true)) {
         await del(`/deals/${st.deal.id}`); st.deal = null; await loadList();
