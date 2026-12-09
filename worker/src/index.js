@@ -108,6 +108,7 @@ const DEFAULTS = {
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
   deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}}. {{numbers}} {{disclaimer}} Want more details?',
   deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{disclaimer}} {{extras}} Full details: {{link}} Let us know if you are interested.',
+  profit_min: 30000, profit_min_pct: 1, coc_min: 8, // show a deal's flip profit in texts only if it is at least this many dollars and more than this percent of the asking price
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
@@ -125,7 +126,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -940,14 +941,30 @@ function scoreBuyer(c, deal, now = Date.now()) {
 
 /* ---------- texts about a deal ---------- */
 const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString('en-US') : '');
-/** One short line of the numbers the SendMyBuyer listing holds (only figures, never the listing's own wording). */
-function dealBreakdown(deal) {
+/** Profit is only worth showing when it is big: at least profit_min dollars AND more than profit_min_pct percent of the asking price. Otherwise the text leaves it out and the buyer makes their own offer. */
+function profitShown(deal, s = {}) {
   let n = {};
   try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
-  const bits = [];
-  if (typeof n.flip_profit_pct === 'number') bits.push(`Flip profit about ${n.flip_profit_pct}% of ARV${typeof n.flip_profit === 'number' ? ` (${money(n.flip_profit)})` : ''}.`);
-  if (typeof n.rental_cap_rate === 'number') bits.push(`Rental cap rate ${n.rental_cap_rate}%.`);
-  return bits.join(' ');
+  const minAmt = Number(s.profit_min ?? 30000), minPct = Number(s.profit_min_pct ?? 1), price = Number(deal.price) || 0;
+  const p = n.flip_profit;
+  return typeof p === 'number' && p >= minAmt && (!(price > 0) || p > (price * minPct) / 100) ? n : null;
+}
+/** Buy and hold: cash-on-cash return = a year of cash flow / the cash a buyer puts in (20% down, the same down payment the listing's own rental math uses, plus the rehab estimate). Shown only above coc_min percent. */
+function rentalShown(deal, s = {}) {
+  let n = {};
+  try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
+  const monthly = n.rental_cash_flow_month, price = Number(deal.price) || 0, cash = price * 0.2 + (Number(deal.rehab) || 0);
+  if (typeof monthly !== 'number' || !(monthly > 0) || !(price > 0)) return null;
+  const coc = Math.round(((monthly * 12) / cash) * 1000) / 10;
+  return coc > Number(s.coc_min ?? 8) ? { coc, monthly } : null;
+}
+/** The profit lines the listing supports, only the ones worth showing: the flip profit (see profitShown) and the buy-and-hold return (see rentalShown). Figures only, never the listing's own wording. */
+function dealBreakdown(deal, s = {}) {
+  const n = profitShown(deal, s), r = rentalShown(deal, s);
+  return [
+    n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}).` : `Flip profit about ${money(n.flip_profit)}.`),
+    r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, 20% down).`,
+  ].filter(Boolean).join(' ');
 }
 /** "Asking $225,000. ARV $300,000. Est. rehab $40,000." with only the figures the deal has. */
 function dealNumbers(deal) {
@@ -960,14 +977,14 @@ function dealExtras(deal) {
 }
 /** Said whenever a text shows figures about a deal: the buyer checks everything and owns their own decision. */
 const DISCLAIMER = 'All numbers are estimates. Please verify everything with your own due diligence; you are responsible for your own analysis.';
-const hasFigures = (deal) => !!(dealNumbers(deal) || dealBreakdown(deal));
+const hasFigures = (deal, s) => !!(dealNumbers(deal) || dealBreakdown(deal, s));
 /** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
 function dealTokens(deal, s) {
   const place = [deal.city, deal.state].filter(Boolean).join(', ');
   return {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
-    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal), disclaimer: hasFigures(deal) ? DISCLAIMER : '',
+    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '',
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
 }
@@ -975,7 +992,7 @@ const DEAL_WORDS = /\{\{(address|city|state|county|price|arv|rehab|numbers|extra
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
 function fillDeal(text, deal, s) {
   let out = fillTokens(text, dealTokens(deal, s));
-  if (hasFigures(deal) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal)].some((f) => f && out.includes(f))) out += ' ' + DISCLAIMER;
+  if (hasFigures(deal, s) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal, s)].some((f) => f && out.includes(f))) out += ' ' + DISCLAIMER;
   return out;
 }
 /** What the same four contact tokens do in SQL (see POST /campaigns), done in JS for previews and replies. */
@@ -984,7 +1001,7 @@ const fillTokens = (text, tokens) => String(text).replace(/\{\{(\w+)\}\}/g, (m, 
 /** The opt-out line goes on unless the text already says "stop" or "quit". (STOP and QUIT both opt a person out when they reply, whichever the line mentions.) */
 const addFooter = (text, s, on) => (on && s.sms_footer && !/stop|quit/i.test(text) ? text + '\n' + s.sms_footer : text);
 /** Problems worth showing before sending: tokens the deal has nothing for. */
-function dealWarnings(text, deal) {
+function dealWarnings(text, deal, s) {
   const w = [];
   if (/\{\{address\}\}/.test(text) && !deal.address) w.push('This deal has no street address yet, so texts show only the city and state. Add it on the deal.');
   if (/\{\{link\}\}/.test(text) && !deal.link) w.push('This deal has no link yet.');
@@ -994,7 +1011,10 @@ function dealWarnings(text, deal) {
     if (miss.length) w.push(`This deal has no ${miss.join(', ')} yet, so the text leaves ${miss.length === 1 ? 'it' : 'them'} out.`);
   }
   if (/\{\{extras\}\}/.test(text) && !dealExtras(deal)) w.push('This deal has no street address or photos yet, so the text will not mention them.');
-  if (/\{\{breakdown\}\}/.test(text) && !dealBreakdown(deal)) w.push('This deal has no profit numbers yet, so {{breakdown}} will be empty.');
+  if (/\{\{breakdown\}\}/.test(text) && !dealBreakdown(deal, s)) {
+    let n = {}; try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
+    w.push(typeof n.flip_profit === 'number' || typeof n.rental_cash_flow_month === 'number' ? `This deal's profit is under your minimums (flip: ${money(s?.profit_min ?? 30000)} and more than ${s?.profit_min_pct ?? 1}% of the price; buy and hold: more than ${s?.coc_min ?? 8}% cash-on-cash), so it is left out and the buyer makes their own offer.` : 'This deal has no profit numbers yet, so the profit line is left out.');
+  }
   return w;
 }
 
@@ -1588,7 +1608,7 @@ const ROUTES = [
     const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined, skipTexted: !!body.skip_texted });
     const total = (await first(env, `SELECT count(*) AS n FROM contacts c ${where}`, ...b)).n;
     if (!text) return { total, previews: [], warnings: [], reply_preview: '' }; // just the audience size
-    const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal) : [];
+    const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal, s) : [];
     if (deal) text = fillDeal(text, deal, s);
     text = addFooter(text, s, body.append_footer ?? s.append_footer);
     const rows = await all(env, `SELECT c.* FROM contacts c ${where} ORDER BY c.id LIMIT ?`, ...b, Math.max(1, Math.min(Number(body.limit) || 3, 10)));
