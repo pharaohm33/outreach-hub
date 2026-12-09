@@ -53,10 +53,10 @@ export function dealBrief(d, now = Date.now()) {
   return parts.join(' · ');
 }
 
-/** Keep only the deals in a state and/or city (blank = any). Case does not matter. */
+/** Keep only the deals in a state, city and/or property type (blank = any). Case does not matter. */
 export function filterDeals(list, f = {}) {
-  const st = String(f.state || '').trim().toUpperCase(), city = String(f.city || '').trim().toLowerCase();
-  return list.filter((d) => (!st || String(d.state || '').trim().toUpperCase() === st) && (!city || String(d.city || '').trim().toLowerCase() === city));
+  const st = String(f.state || '').trim().toUpperCase(), city = String(f.city || '').trim().toLowerCase(), type = String(f.type || '').trim().toLowerCase();
+  return list.filter((d) => (!type || String(d.asset_type || '').trim().toLowerCase() === type) && (!st || String(d.state || '').trim().toUpperCase() === st) && (!city || String(d.city || '').trim().toLowerCase() === city));
 }
 const tally = (vals) => {
   const m = new Map();
@@ -66,12 +66,12 @@ const tally = (vals) => {
 /** What the State and City boxes offer, with how many deals each has: states from all the deals, cities only from the chosen state (or all of them when no state is chosen). Most deals first. */
 export function placeOptions(list, state = '') {
   const st = String(state || '').trim().toUpperCase();
-  return { states: tally(list.map((d) => String(d.state || '').trim().toUpperCase())), cities: tally(list.filter((d) => !st || String(d.state || '').trim().toUpperCase() === st).map((d) => d.city)) };
+  return { states: tally(list.map((d) => String(d.state || '').trim().toUpperCase())), cities: tally(list.filter((d) => !st || String(d.state || '').trim().toUpperCase() === st).map((d) => d.city)), types: tally(list.map((d) => d.asset_type)) };
 }
 /** The two <option> lists as HTML (selected = what is chosen now), so each page only has to put them in a <select>. */
 export function placeSelectHtml(list, f = {}) {
   const e = (x) => String(x).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-  const { states, cities } = placeOptions(list, f.state);
+  const { states, cities, types } = placeOptions(list, f.state);
   const opt = (kind, rows, cur) => `<option value="">${kind}</option>` + rows.map(([n, c]) => `<option value="${e(n)}" ${String(cur || '').toLowerCase() === n.toLowerCase() ? 'selected' : ''}>${e(n)} (${c})</option>`).join('');
-  return { states: opt('Any state', states, f.state), cities: opt('Any city', cities, f.city) };
+  return { states: opt('Any state', states, f.state), cities: opt('Any city', cities, f.city), types: opt('Any type', types, f.type) };
 }

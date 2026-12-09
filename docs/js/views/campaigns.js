@@ -182,7 +182,7 @@ export default {
     const s = c.status.settings;
     const tags = await get('/tags');
     const deals = (await get('/deals').catch(() => [])).filter((d) => d.status === 'active');
-    st.dealSort = savedSort(); st.dealFilter = { state: '', city: '' };
+    st.dealSort = savedSort(); st.dealFilter = { state: '', city: '', type: '' };
     root.innerHTML = `
       <div class="page-head"><div><h1>SMS Campaigns</h1><div class="sub">Bulk texts that send in the background, even with this page closed</div></div>
         <button class="btn" data-act="process" title="Sends whatever is due right now">Send what is due now</button></div>
@@ -195,7 +195,7 @@ export default {
           <div class="field-row">
             <label>Deal <span class="muted small">(texts only the buyers assigned to it)</span>
               <select id="deal-sort" style="margin-bottom:6px" title="How the deals below are ordered">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === st.dealSort ? 'selected' : ''}>Sort: ${v}</option>`).join('')}</select>
-              <span class="row" style="gap:6px;margin-bottom:6px"><select id="deal-state" style="flex:1" aria-label="State"></select><select id="deal-city" style="flex:1" aria-label="City"></select></span>
+              <span class="row" style="gap:6px;margin-bottom:6px"><select id="deal-state" style="flex:1" aria-label="State"></select><select id="deal-city" style="flex:1" aria-label="City"></select><select id="deal-type" style="flex:1" aria-label="Property type"></select></span>
               <select id="deal"></select></label>
           <label>Tag<select id="tag"><option value="">Everyone</option>${tags.map((t) => `<option>${esc(t)}</option>`).join('')}</select></label>
             <label>Status<select id="status"><option value="">Any</option>${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
@@ -281,7 +281,7 @@ export default {
     const fillDeals = (keep) => {
       const sel = $('#deal', root), cur = keep ?? sel.value;
       const h = placeSelectHtml(deals, st.dealFilter);
-      $('#deal-state', root).innerHTML = h.states; $('#deal-city', root).innerHTML = h.cities;
+      $('#deal-state', root).innerHTML = h.states; $('#deal-city', root).innerHTML = h.cities; $('#deal-type', root).innerHTML = h.types;
       // a deal that is already picked stays in the list even if the place filter would hide it
       const shown = filterDeals(deals, st.dealFilter), keepIt = deals.find((d) => String(d.id) === String(cur));
       sel.innerHTML = '<option value="">Pick a deal</option>' + sortDeals(keepIt && !shown.includes(keepIt) ? [...shown, keepIt] : shown, st.dealSort).map((d) => `<option value="${d.id}" data-name="${esc(d.name)}">${esc(d.name)}${dealBrief(d) ? ' — ' + esc(dealBrief(d)) : ''}</option>`).join('');
@@ -292,7 +292,7 @@ export default {
     root.onchange = async (e) => {
       if (e.target.id === 'sender' || e.target.id === 'company') {
         try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
-      } else if (e.target.id === 'deal-state' || e.target.id === 'deal-city') { st.dealFilter = e.target.id === 'deal-state' ? { state: e.target.value, city: '' } : { ...st.dealFilter, city: e.target.value }; fillDeals(); }
+      } else if (['deal-state', 'deal-city', 'deal-type'].includes(e.target.id)) { st.dealFilter = e.target.id === 'deal-state' ? { ...st.dealFilter, state: e.target.value, city: '' } : { ...st.dealFilter, [e.target.id === 'deal-city' ? 'city' : 'type']: e.target.value }; fillDeals(); }
       else if (e.target.id === 'deal-sort') { st.dealSort = e.target.value; saveSort(st.dealSort); fillDeals(); }
       else if (e.target.id === 'deal') { autoFill(); later(); }
       else if (['tag', 'status', 'reply-mode', 'footer', 'skip-texted'].includes(e.target.id)) later();

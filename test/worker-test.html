@@ -44,10 +44,13 @@ try {
     t('deal brief tells deals apart: flip profit and how old', dealBrief(A, now) === 'flip 35% · 20 days old' && dealBrief(D, now) === 'flip 12% · new today' && dealBrief(E, now) === 'new today' && Object.keys(SORTS).length === 5, [dealBrief(A, now), dealBrief(D, now), dealBrief(E, now)]);
   }
   {
-    const dl = [['A', 'Austin', 'TX'], ['B', 'Austin', 'tx'], ['C', 'Dallas', 'TX'], ['D', 'Raleigh', 'NC'], ['E', '', ''], ['F', 'austin', 'NC']].map(([name, city, state], i) => ({ id: i + 1, name, city, state }));
+    const types = ['Single Family', 'single family', 'Condo', 'Single Family', '', 'Multi Family'];
+    const dl = [['A', 'Austin', 'TX'], ['B', 'Austin', 'tx'], ['C', 'Dallas', 'TX'], ['D', 'Raleigh', 'NC'], ['E', '', ''], ['F', 'austin', 'NC']].map(([name, city, state], i) => ({ id: i + 1, name, city, state, asset_type: types[i] }));
     const nm = (l) => l.map((d) => d.name).join('');
     t('filter by state ignores case and leaves out deals with no place', nm(filterDeals(dl, { state: 'tx' })) === 'ABC' && nm(filterDeals(dl, { state: 'NC' })) === 'DF');
     t('filter by city (and state together)', nm(filterDeals(dl, { city: 'AUSTIN' })) === 'ABF' && nm(filterDeals(dl, { state: 'TX', city: 'Austin' })) === 'AB' && nm(filterDeals(dl, {})) === 'ABCDEF');
+    t('filter by property type (case ignored) and together with state', nm(filterDeals(dl, { type: 'single family' })) === 'ABD' && nm(filterDeals(dl, { type: 'Condo' })) === 'C' && nm(filterDeals(dl, { type: 'Single Family', state: 'NC' })) === 'D', nm(filterDeals(dl, { type: 'single family' })));
+    t('the type box lists real types with counts, most deals first', JSON.stringify(placeOptions(dl).types) === '[["Single Family",3],["Condo",1],["Multi Family",1]]', placeOptions(dl).types);
     const po = placeOptions(dl, 'TX');
     t('state and city boxes list only real places, most deals first, cities narrowed to the chosen state', JSON.stringify(po.states) === '[["TX",3],["NC",2]]' && JSON.stringify(po.cities) === '[["Austin",2],["Dallas",1]]' && placeOptions(dl, '').cities.length === 3, po);
     const ph = placeSelectHtml(dl, { state: 'TX', city: 'Dallas' });
