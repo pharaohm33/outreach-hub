@@ -106,7 +106,7 @@ const DEFAULTS = {
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
-  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}}. {{numbers}} {{disclaimer}} Want more details?',
+  deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}}. {{fit}} {{numbers}} {{disclaimer}} Want more details?',
   deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{disclaimer}} {{extras}} Full details: {{link}} Let us know if you are interested.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
@@ -987,6 +987,12 @@ function dealBreakdown(deal, s = {}) {
 function dealNumbers(deal) {
   return [Number(deal.price) > 0 && `Asking ${money(deal.price)}.`, Number(deal.arv) > 0 && `ARV ${money(deal.arv)}.`, Number(deal.rehab) > 0 && `Est. rehab ${money(deal.rehab)}.`].filter(Boolean).join(' ');
 }
+/** When InvestorLift says the deal works for flippers AND for landlords, the first text says so (its verdict words, nothing more). */
+function dealFit(deal) {
+  let n = {};
+  try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
+  return /^works/i.test(n.flipper || '') && /^works/i.test(n.landlord || '') ? 'It works for both flip and buy-and-hold investors.' : '';
+}
 /** Tells the buyer what else we can send, only for what we really have (a real street address, photos). */
 function dealExtras(deal) {
   const addr = !!String(deal.address || '').trim(), pics = Number(deal.photos) > 0;
@@ -1001,11 +1007,11 @@ function dealTokens(deal, s) {
   return {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
-    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '',
+    type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
 }
-const DEAL_WORDS = /\{\{(address|city|state|county|price|arv|rehab|numbers|extras|disclaimer|type|link|breakdown|deal)\}\}/;
+const DEAL_WORDS = /\{\{(address|city|state|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
 function fillDeal(text, deal, s) {
   let out = fillTokens(text, dealTokens(deal, s));

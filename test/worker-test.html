@@ -998,6 +998,10 @@ try {
   t('the flip says the down payment the listing used (20%), even for a tight deal', /\(\$60,000\) with 20% down\./.test(x.text), x);
   x = await pf('uuid-il2');
   t('buy and hold uses the listing\'s down payment too ($500/mo on 20% of $200,000 = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)/.test(x.text), x);
+  await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-ft1', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Works for landlords', flip_profit: 40000 } }, { ...pdeal('uuid-ft2', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Landlords would lose money', flip_profit: 40000 } }, { ...pdeal('uuid-ft3', 150000, 40000), buyer: { flipper: 'Tight for flippers', landlord: 'Works for landlords' } }] });
+  const intro = async (smb) => { const d = (await call('GET', '/deals')).data.find((q) => q.smb_id === smb); return (await call('POST', '/campaigns/preview', { body: tpl, deal: d.id, append_footer: false, limit: 1 })).data.previews[0].text; };
+  t('works for both flip and hold: the first text says so', /We have a SFH deal in Duck, NC\. It works for both flip and buy-and-hold investors\. Asking \$150,000\./.test(await intro('uuid-ft1')), await intro('uuid-ft1'));
+  t('works for only one buyer type: nothing is said about it', !/works for both/i.test(await intro('uuid-ft2')) && !/works for both/i.test(await intro('uuid-ft3')), [await intro('uuid-ft2'), await intro('uuid-ft3')]);
   x = await pf('uuid-rt2');
   t('no profit line shown, no rates line either (rates only come with a breakdown)', !/Rates used/.test(x.text), x);
   const rpv = await call('POST', '/campaigns/preview', { body: tpl, deal: (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-rt1').id, reply_body: fu, append_footer: false, limit: 1 });

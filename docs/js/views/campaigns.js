@@ -200,7 +200,7 @@ export default {
           <div class="field-row"><label>Texts are signed by<input id="sender" value="${esc(s.sender_name || '')}" placeholder="Emmanuel"></label><label>Company named in texts<input id="company" value="${esc(s.company_name || '')}" placeholder="Suede Buffalo"></label></div>
           <div class="row" style="justify-content:space-between;margin-bottom:4px"><span>Message</span><button type="button" class="btn sm" data-act="use-tpl" title="Fills in your saved deal message">Use my deal message</button></div>
           <textarea id="body" rows="5" placeholder="Hi {{first_name}}, it's {{sender_name}} with {{company_name}}..."></textarea>
-          <div class="merge-chips">${['first_name', 'last_name', 'company', 'name', 'sender_name', 'company_name', 'address', 'city', 'state', 'county', 'price', 'arv', 'rehab', 'numbers', 'extras', 'type', 'link', 'breakdown'].map((f) => `<button type="button" class="chip btn-chip" data-act="chip" data-f="${f}">{{${f}}}</button>`).join('')}</div>
+          <div class="merge-chips">${['first_name', 'last_name', 'company', 'name', 'sender_name', 'company_name', 'address', 'city', 'state', 'county', 'price', 'arv', 'rehab', 'numbers', 'extras', 'fit', 'type', 'link', 'breakdown'].map((f) => `<button type="button" class="chip btn-chip" data-act="chip" data-f="${f}">{{${f}}}</button>`).join('')}</div>
           <div class="muted small" style="margin:4px 0 12px">The deal words (address, price, type, link, breakdown) fill in from the deal you pick above.</div>
           <div class="card" id="reply-box" style="padding:12px;margin:4px 0 14px;background:var(--panel-2)">
             <strong>When a buyer answers</strong>
