@@ -953,22 +953,35 @@ try {
   x = await pf('uuid-pf1');
   t('the minimums are yours to change ($10,000 and 5%: $25,000 on $200,000 now shows)', /Flip profit/.test(x.text), x);
   await call('PUT', '/settings', { profit_min: 30000, profit_min_pct: 1 });
-  // buy and hold: shown only above 8% cash-on-cash (a year of cash flow / 20% down + rehab)
+  // buy and hold: shown only above 8% cash-on-cash (a year of cash flow / 25% down + rehab)
   const rent = (id, price, monthly) => ({ id, code: id.toUpperCase(), city: 'Duck', state: 'NC', status: 'Active', type: 'SFH', price, buyer: { rental_cash_flow_month: monthly } });
   await call('POST', '/deals/sync', { deals: [rent('uuid-rn1', 200000, 500), rent('uuid-rn2', 200000, 200), rent('uuid-rn3', 200000, -140), rent('uuid-rn4', 200000, 500)] });
   await call('PUT', `/deals/${(await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-rn4').id}`, { rehab: 60000 });
   x = await pf('uuid-rn1');
-  t('buy and hold above 8% cash-on-cash is shown ($500/mo on $40,000 down = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)\. All numbers are estimates/.test(x.text), x);
+  t('buy and hold above 8% cash-on-cash is shown ($500/mo on $50,000 down = 12%)', /Buy and hold: about 12% cash-on-cash return \(\$500\/mo cash flow, 25% down\)\. All numbers are estimates/.test(x.text), x);
   x = await pf('uuid-rn2');
-  t('buy and hold at 6% cash-on-cash is left out', !/Buy and hold/.test(x.text) && /under your minimums/.test(x.warn), x);
+  t('buy and hold at 4.8% cash-on-cash is left out', !/Buy and hold/.test(x.text) && /under your minimums/.test(x.warn), x);
   x = await pf('uuid-rn3');
   t('a rental that loses money is left out', !/Buy and hold/.test(x.text), x);
   x = await pf('uuid-rn4');
-  t('the rehab counts as cash put in ($500/mo on $40,000 down + $60,000 rehab = 6%, so left out)', !/Buy and hold/.test(x.text), x);
+  t('the rehab counts as cash put in ($500/mo on $50,000 down + $60,000 rehab = 5.5%, so left out)', !/Buy and hold/.test(x.text), x);
   await call('PUT', '/settings', { coc_min: 5 });
   x = await pf('uuid-rn4');
-  t('the cash-on-cash minimum is yours to change (5%: that 6% now shows)', /Buy and hold: about 6% cash-on-cash/.test(x.text), x);
+  t('the cash-on-cash minimum is yours to change (5%: that 5.5% now shows)', /Buy and hold: about 5\.5% cash-on-cash/.test(x.text), x);
   await call('PUT', '/settings', { coc_min: 8 });
+  // ...and only when holding makes more money than flipping
+  const both = (id, flip) => ({ id, code: id.toUpperCase(), city: 'Duck', state: 'NC', status: 'Active', type: 'SFH', price: 200000, buyer: { flip_profit: flip, rental_cash_flow_month: 500 } });
+  await call('POST', '/deals/sync', { deals: [both('uuid-bh1', 60000), both('uuid-bh2', 2000), both('uuid-bh3', -5000)] });
+  x = await pf('uuid-bh1');
+  t('flip makes more ($60,000 on a flipper\'s $25,000 in beats a 12% rental): show the flip, leave the buy and hold out', /Flip profit/.test(x.text) && !/Buy and hold/.test(x.text), x);
+  x = await pf('uuid-bh2');
+  t('hold makes more (flip only $2,000 = 8% on the cash in; rental 12%): show buy and hold, no flip line (under the minimum)', /Buy and hold: about 12%/.test(x.text) && !/Flip profit/.test(x.text), x);
+  x = await pf('uuid-bh3');
+  t('a flip that loses money does not stop the rental from showing', /Buy and hold: about 12%/.test(x.text), x);
+  await call('PUT', '/settings', { hold_down_pct: 20, flip_down_pct: 10 });
+  x = await pf('uuid-bh2');
+  t('the down payments are yours to change (20% down: $500/mo on $40,000 = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)/.test(x.text), x);
+  await call('PUT', '/settings', { hold_down_pct: 25, flip_down_pct: 12.5 });
   t('skip already-texted: a second campaign about the same deal only queues the new buyer (and follow-ups would still line up)', r.data.total === 1, r.data);
   be.dsAnswer.text = 'NO';
   await be.webhook('/hook/sms', { From: au.A4.phone, Body: 'what about the school district', MessageSid: 'SMau4' });

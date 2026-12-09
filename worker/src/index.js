@@ -108,7 +108,7 @@ const DEFAULTS = {
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
   deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}. We have a {{type}} deal in {{city}}, {{state}}. {{numbers}} {{disclaimer}} Want more details?',
   deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}. {{numbers}} {{breakdown}} {{disclaimer}} {{extras}} Full details: {{link}} Let us know if you are interested.',
-  profit_min: 30000, profit_min_pct: 1, coc_min: 8, // show a deal's flip profit in texts only if it is at least this many dollars and more than this percent of the asking price
+  profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 12.5, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
@@ -126,7 +126,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', hold_down_pct: 'num',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -949,21 +949,24 @@ function profitShown(deal, s = {}) {
   const p = n.flip_profit;
   return typeof p === 'number' && p >= minAmt && (!(price > 0) || p > (price * minPct) / 100) ? n : null;
 }
-/** Buy and hold: cash-on-cash return = a year of cash flow / the cash a buyer puts in (20% down, the same down payment the listing's own rental math uses, plus the rehab estimate). Shown only above coc_min percent. */
+/** Buy and hold: cash-on-cash return = a year of cash flow / the cash a buyer puts in (hold_down_pct of the price, usually 25%, plus the rehab estimate). Shown only above coc_min percent, and only when it beats what flipping the deal would make (flip profit / the cash a flipper puts in: flip_down_pct of the price, usually 10-15%, plus rehab). */
 function rentalShown(deal, s = {}) {
   let n = {};
   try { n = deal.smb_numbers ? JSON.parse(deal.smb_numbers) : {}; } catch { n = {}; }
-  const monthly = n.rental_cash_flow_month, price = Number(deal.price) || 0, cash = price * 0.2 + (Number(deal.rehab) || 0);
+  const monthly = n.rental_cash_flow_month, price = Number(deal.price) || 0, rehab = Number(deal.rehab) || 0, holdDown = Number(s.hold_down_pct ?? 25), flipDown = Number(s.flip_down_pct ?? 12.5), cash = (price * holdDown) / 100 + rehab;
   if (typeof monthly !== 'number' || !(monthly > 0) || !(price > 0)) return null;
   const coc = Math.round(((monthly * 12) / cash) * 1000) / 10;
-  return coc > Number(s.coc_min ?? 8) ? { coc, monthly } : null;
+  // only when holding makes more money than flipping: the rental's cash-on-cash has to beat the flip's return on the (smaller) cash a flipper puts in
+  const flipCash = (price * flipDown) / 100 + rehab;
+  const flipPct = typeof n.flip_profit === 'number' && n.flip_profit > 0 && flipCash > 0 ? (n.flip_profit / flipCash) * 100 : 0;
+  return coc > Number(s.coc_min ?? 8) && coc > flipPct ? { coc, monthly, down: holdDown } : null;
 }
 /** The profit lines the listing supports, only the ones worth showing: the flip profit (see profitShown) and the buy-and-hold return (see rentalShown). Figures only, never the listing's own wording. */
 function dealBreakdown(deal, s = {}) {
   const n = profitShown(deal, s), r = rentalShown(deal, s);
   return [
     n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}).` : `Flip profit about ${money(n.flip_profit)}.`),
-    r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, 20% down).`,
+    r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, ${r.down}% down).`,
   ].filter(Boolean).join(' ');
 }
 /** "Asking $225,000. ARV $300,000. Est. rehab $40,000." with only the figures the deal has. */
@@ -1202,6 +1205,7 @@ const ROUTES = [
     for (const [k, type] of Object.entries(SETTING_TYPES)) {
       if (!(k in body)) continue;
       if (type === 'int') out[k] = Math.max(0, parseInt(body[k], 10) || 0);
+      else if (type === 'num') out[k] = Math.min(100, Math.max(0, Number(body[k]) || 0));
       else if (type === 'bool') out[k] = !!body[k];
       else out[k] = String(body[k] ?? '').trim();
     }

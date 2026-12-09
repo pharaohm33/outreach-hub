@@ -209,6 +209,7 @@ export default {
             <label>Follow-up text <small>sent after they say yes, maybe or send it</small><textarea id="reply-body" rows="4">${esc(s.deal_followup_template || '')}</textarea></label>
             <div class="muted small" id="reply-help"></div>
             <div class="field-row" style="margin-top:8px"><label>Show flip profit only if at least $<input id="pmin" inputmode="numeric" value="${esc(s.profit_min ?? 30000)}"></label><label>and more than this % of the price<input id="ppct" inputmode="numeric" value="${esc(s.profit_min_pct ?? 1)}"></label><label>Buy and hold only if cash-on-cash is above %<input id="pcoc" inputmode="numeric" value="${esc(s.coc_min ?? 8)}"></label></div>
+            <div class="field-row"><label>Typical flip down payment %<input id="pfd" inputmode="decimal" value="${esc(s.flip_down_pct ?? 12.5)}"></label><label>Typical buy and hold down payment %<input id="phd" inputmode="decimal" value="${esc(s.hold_down_pct ?? 25)}"></label></div>
             <div class="muted small">Smaller profits are left out of the text, so the buyer makes their own offer.</div>
             <div class="row" style="margin-top:8px"><button type="button" class="btn sm" data-act="save-tpl">Save these texts and profit rule as my defaults</button></div>
           </div>
@@ -237,8 +238,8 @@ export default {
         if (act === 'launch') await launch();
         else if (act === 'use-tpl') { $('#body', root).value = s.deal_template || ''; later(); }
         else if (act === 'save-tpl') {
-          await put('/settings', { deal_template: $('#body', root).value.trim() || s.deal_template, deal_followup_template: $('#reply-body', root).value.trim() || s.deal_followup_template, reply_mode: $('#reply-mode', root).value, profit_min: parseInt($('#pmin', root).value.replace(/[^\d]/g, ''), 10) || 0, profit_min_pct: parseInt($('#ppct', root).value, 10) || 0, coc_min: parseInt($('#pcoc', root).value, 10) || 0 });
-          s.profit_min = parseInt($('#pmin', root).value.replace(/[^\d]/g, ''), 10) || 0; s.profit_min_pct = parseInt($('#ppct', root).value, 10) || 0; s.coc_min = parseInt($('#pcoc', root).value, 10) || 0; later();
+          await put('/settings', { deal_template: $('#body', root).value.trim() || s.deal_template, deal_followup_template: $('#reply-body', root).value.trim() || s.deal_followup_template, reply_mode: $('#reply-mode', root).value, profit_min: parseInt($('#pmin', root).value.replace(/[^\d]/g, ''), 10) || 0, profit_min_pct: parseInt($('#ppct', root).value, 10) || 0, coc_min: parseInt($('#pcoc', root).value, 10) || 0, flip_down_pct: parseFloat($('#pfd', root).value) || 0, hold_down_pct: parseFloat($('#phd', root).value) || 0 });
+          s.profit_min = parseInt($('#pmin', root).value.replace(/[^\d]/g, ''), 10) || 0; s.profit_min_pct = parseInt($('#ppct', root).value, 10) || 0; s.coc_min = parseInt($('#pcoc', root).value, 10) || 0; s.flip_down_pct = parseFloat($('#pfd', root).value) || 0; s.hold_down_pct = parseFloat($('#phd', root).value) || 0; later();
           s.deal_template = $('#body', root).value.trim() || s.deal_template; s.deal_followup_template = $('#reply-body', root).value.trim() || s.deal_followup_template; s.reply_mode = $('#reply-mode', root).value;
           toast('Saved as your defaults', 'success');
         } else if (act === 'rp-send' || act === 'rp-skip') {
