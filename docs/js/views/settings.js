@@ -6,6 +6,7 @@ let root, ctx;
 function render() {
   const st = ctx.status, s = st.settings;
   const tzs = !s.timezone || TIMEZONES.includes(s.timezone) ? TIMEZONES : [s.timezone, ...TIMEZONES];
+  const hm = (m) => `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
   const hours = (sel, max) => Array.from({ length: max + 1 }, (_, h) => `<option value="${h}" ${h === sel ? 'selected' : ''}>${h === 0 || h === 24 ? 'Midnight' : h === 12 ? 'Noon' : h < 12 ? h + ' AM' : h - 12 + ' PM'}</option>`).join('');
   root.innerHTML = `
     <div class="page-head"><div><h1>Settings</h1></div></div>
@@ -39,6 +40,14 @@ function render() {
       </div>
 
       <div class="grid">
+        <div class="card">
+          <h2>Deal texting hours</h2>
+          <p class="muted small">Texts about a deal only go out between these times in the deal's own local time (taken from its state; Eastern for North Carolina, and so on). A text that would go out later waits and starts the next morning. Replies you approve are not held. Turn it off to text at any hour.</p>
+          <label class="inline"><input type="checkbox" id="deal_hours" ${s.deal_hours === false ? '' : 'checked'}> Only text a deal's buyers during these hours</label>
+          <div id="deal-hours-fields" class="field-row" style="margin-top:12px;${s.deal_hours === false ? 'opacity:.5' : ''}">
+            <label>From<input type="time" id="deal_window_start" value="${hm(s.deal_window_start ?? 420)}"></label><label>Until<input type="time" id="deal_window_end" value="${hm(s.deal_window_end ?? 1230)}"></label></div>
+        </div>
+
         <div class="card">
           <h2>Contact hours</h2>
           <p class="muted small">Off by default: texts and calls go out at any hour. Turn it on to hold campaign texts and block dialer calls outside a window (US rules generally allow 8 AM to 9 PM in the contact's own time zone).</p>
@@ -126,6 +135,7 @@ export default {
           await loadNumbers();
         } catch (err) { toast(err.message, 'error'); await loadNumbers(); }
       } else if (e.target.id === 'enforce_hours') $('#hours-fields', root).style.opacity = e.target.checked ? '' : '.5';
+      else if (e.target.id === 'deal_hours') $('#deal-hours-fields', root).style.opacity = e.target.checked ? '' : '.5';
       else if (/^tg_/.test(e.target.id)) { // alert switches save as soon as you flip them
         try { ctx.status.settings = await put('/settings', { [e.target.id]: e.target.checked }); toast('Saved', 'success'); } catch (err) { toast(err.message, 'error'); e.target.checked = !e.target.checked; }
       }
@@ -151,6 +161,8 @@ export default {
         } else if (act === 'save') {
           const body = {};
           for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script', 'tg_texts', 'tg_voicemails', 'tg_missed']) body[id] = val(id);
+          const mins = (id) => { const [h, m] = ($('#' + id, root).value || '').split(':').map(Number); return Number.isFinite(h) ? h * 60 + (m || 0) : undefined; };
+          body.deal_hours = $('#deal_hours', root).checked; body.deal_window_start = mins('deal_window_start'); body.deal_window_end = mins('deal_window_end');
           ctx.status.settings = await put('/settings', body);
           toast('Settings saved', 'success');
           await ctx.refreshStatus();

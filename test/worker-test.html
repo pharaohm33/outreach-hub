@@ -8,7 +8,7 @@ import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
 import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
-const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate } = worker.__test;
+const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ } = worker.__test;
 
 const out = document.getElementById('out');
 let pass = 0, fail = 0;
@@ -24,6 +24,7 @@ const call = async (method, path, body) => {
   return { status: r.status, data: await r.json().catch(() => null) };
 };
 const sw = (path) => be.swLog.filter((l) => l.path === path);
+await call('PUT', '/settings', { deal_hours: false }); // the deal-hours rule has its own tests below; the rest of the tests must not depend on the time of day
 
 try {
   // ordering deals (Deals page and campaign picker)
@@ -1096,6 +1097,54 @@ try {
   be.dsAnswer.text = 'UNSURE';
   await be.webhook('/hook/sms', { From: au.A5.phone, Body: 'hmm what else do you have', MessageSid: 'SMau5' });
   t('auto with DeepSeek: UNSURE waits for your OK', (await call('GET', '/replies')).data.length === 1, be.dsLog.length);
+  // a deal's texts only go out 7:00am-8:30pm where the deal is; the rest wait for the next morning
+  {
+    const S = { deal_hours: true, deal_window_start: 420, deal_window_end: 1230 };
+    const at = (iso) => new Date(iso);
+    const nc = (iso) => dealWindow(S, { state: 'nc' }, at(iso));
+    t('deal hours: 5pm Eastern is open with 3.5 hours left; the state is read in any case', nc('2026-12-09T22:00:00Z').open === true && nc('2026-12-09T22:00:00Z').minutes_left === 210 && nc('2026-12-09T22:00:00Z').tz_name === 'Eastern' && nc('2026-12-09T22:00:00Z').local_now === '5:00pm', nc('2026-12-09T22:00:00Z'));
+    t('deal hours: 9pm Eastern is closed and opens tomorrow at 7:00am; 5am opens today at 7:00am', nc('2026-12-10T02:00:00Z').open === false && nc('2026-12-10T02:00:00Z').opens === 'tomorrow at 7:00am' && nc('2026-12-09T10:00:00Z').opens === 'today at 7:00am', [nc('2026-12-10T02:00:00Z'), nc('2026-12-09T10:00:00Z')]);
+    t('deal hours: 8:29pm is open and 8:30pm is closed', dealWindow(S, { state: 'NC' }, at('2026-12-10T01:29:00Z')).open === true && dealWindow(S, { state: 'NC' }, at('2026-12-10T01:30:00Z')).open === false);
+    t('deal hours use the deal\'s own zone: 9pm Eastern is only 8pm in Texas (open) and 7pm in Arizona', dealWindow(S, { state: 'TX' }, at('2026-12-10T02:00:00Z')).open === true && dealWindow(S, { state: 'AZ' }, at('2026-12-10T02:00:00Z')).local_now === '7:00pm');
+    const cs = closedStates(S, at('2026-12-10T02:00:00Z'));
+    t('deal hours: only the Eastern states are closed at 9pm Eastern', cs.includes('NC') && cs.includes('FL') && !cs.includes('TX') && !cs.includes('CA') && !cs.includes('HI') && Object.keys(STATE_TZ).length === 51, [cs, Object.keys(STATE_TZ).length]);
+    t('deal hours: a deal with no state cannot be placed, and turning the rule off lifts it everywhere', dealWindow(S, { state: '' }, at('2026-12-10T02:00:00Z')).known === false && dealWindow({ ...S, deal_hours: false }, { state: 'NC' }, at('2026-12-10T02:00:00Z')).on === false && closedStates({ ...S, deal_hours: false }, at('2026-12-10T02:00:00Z')).length === 0);
+    const sch = (iso, total, drip) => dealSchedule({ ...S, sms_per_minute: 20 }, { state: 'NC' }, total, drip, at(iso));
+    t('schedule: closed now, everything waits for 7:00am', /outside 7:00am to 8:30pm Eastern time/.test(sch('2026-12-10T02:00:00Z', 57, 60).text) && /All 57 texts wait and start tomorrow at 7:00am/.test(sch('2026-12-10T02:00:00Z', 57, 60).text) && sch('2026-12-10T02:00:00Z', 57, 60).today === 0, sch('2026-12-10T02:00:00Z', 57, 60).text);
+    t('schedule: 57 texts at a 60 second drip fit before 8:30pm if you start at 5pm', sch('2026-12-09T22:00:00Z', 57, 60).later === 0 && /All 57 texts can go out today/.test(sch('2026-12-09T22:00:00Z', 57, 60).text), sch('2026-12-09T22:00:00Z', 57, 60).text);
+    t('schedule: what does not fit today goes out tomorrow', sch('2026-12-09T22:00:00Z', 400, 60).today === 210 && sch('2026-12-09T22:00:00Z', 400, 60).later === 190 && /the other 190 go out tomorrow starting 7:00am/.test(sch('2026-12-09T22:00:00Z', 400, 60).text), sch('2026-12-09T22:00:00Z', 400, 60).text);
+  }
+  {
+    // a real campaign: closed hours hold the texts, open hours send them, and other texts are never held
+    const etNow = (() => { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(new Date()).map((x) => [x.type, x.value])); return Number(p.hour) * 60 + Number(p.minute); })();
+    const closedWin = etNow <= 1300 ? { deal_window_start: etNow + 60, deal_window_end: Math.min(etNow + 120, 1440) } : { deal_window_start: 0, deal_window_end: etNow - 60 };
+    await call('POST', '/contacts/import', { tags: ['dh'], contacts: [{ first_name: 'Dee', phone: '4155559301' }, { first_name: 'Dan', phone: '4155559302' }] });
+    await call('POST', '/deals', { name: 'Hours deal' });
+    const hd = (await call('GET', '/deals')).data.find((d) => d.name === 'Hours deal');
+    await call('PUT', `/deals/${hd.id}`, { city: 'Duck', state: 'NC', price: 100000, arv: '$200,000', link: 'https://sendmybuyer.com/deals/hd.html' });
+    await call('POST', `/deals/${hd.id}/buyers`, { ids: (await call('GET', '/contacts?tag=dh&limit=50')).data.contacts.map((c) => c.id) });
+    r = await call('PUT', '/settings', { deal_hours: true, ...closedWin });
+    t('deal hours settings are saved', r.status === 200 && r.data.deal_hours === true && r.data.deal_window_start === closedWin.deal_window_start, r.data);
+    const pvw = await call('POST', '/campaigns/preview', { body: 'Hi {{first_name}}, a deal in {{city}}', deal: hd.id, drip_seconds: 60 });
+    t('the form says the texts wait when it is outside the deal\'s hours', pvw.data.schedule?.on === true && pvw.data.schedule.open === false && pvw.data.schedule.later === 2 && /wait and start/.test(pvw.data.schedule.text), pvw.data.schedule);
+    const dc = await call('POST', '/campaigns', { name: 'Hours deal', body: 'Hi {{first_name}}, a deal in {{city}}', deal: hd.id, drip_seconds: 0, reply_mode: 'off' });
+    r = await call('POST', '/sms/process');
+    const st1 = rows(`SELECT status FROM messages WHERE campaign_id = ${dc.data.id}`).map((x) => x[0]).join(',');
+    t('outside the deal\'s hours its texts stay queued (nothing sent, nothing lost)', st1 === 'queued,queued', [st1, r.data]);
+    await call('POST', '/campaigns', { name: 'Plain', body: 'Hello {{first_name}}', tag: 'dh', append_footer: false, drip_seconds: 0 });
+    await call('POST', '/sms/process');
+    t('a text that is not about a deal is not held by the deal hours', rows(`SELECT count(*) FROM messages m JOIN campaigns c ON c.id = m.campaign_id WHERE c.name = 'Plain' AND m.status IN ('sent', 'delivered')`)[0][0] === 2);
+    await call('PUT', '/settings', { deal_window_start: 0, deal_window_end: 1440 });
+    await call('POST', '/sms/process');
+    const st2 = rows(`SELECT status FROM messages WHERE campaign_id = ${dc.data.id}`).map((x) => x[0]).join(',');
+    t('when the hours open the held texts go out', st2 === 'sent,sent' || st2 === 'delivered,delivered', st2);
+    await call('PUT', '/settings', { deal_hours: false });
+    r = await call('PUT', '/settings', { deal_hours: true, deal_window_start: 600, deal_window_end: 500 });
+    t('hours that end before they start are refused', r.status === 400, r);
+    r = await call('PUT', '/settings', { deal_window_end: 1500 });
+    t('hours outside one day are refused', r.status === 400, r);
+    await call('PUT', '/settings', { deal_hours: false, deal_window_start: 420, deal_window_end: 1230 });
+  }
   // usage and cost: SignalWire's own prices (failed and inbound texts are not counted), an estimate for an unpriced one, DeepSeek only for calls it really made
   const noPat = (await call('GET', '/usage')).data;
   t('usage: without a SignalWire Personal Access Token it says what to add instead of showing a wrong balance', noPat.sms.balance.amount === null && noPat.sms.balance.needs_token === true, noPat.sms.balance);

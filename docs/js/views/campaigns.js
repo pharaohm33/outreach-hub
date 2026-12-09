@@ -37,7 +37,8 @@ async function refreshAudience() {
   const seq = ++previewSeq;
   const rp = replyPayload();
   const r = await post('/campaigns/preview', { body: $('#body', root).value, deal: $('#deal', root).value || undefined, tag: $('#tag', root).value, status: $('#status', root).value,
-    append_footer: $('#footer', root).checked, skip_texted: skipTexted(), reply_body: rp.reply_body, limit: 3 });
+    append_footer: $('#footer', root).checked, skip_texted: skipTexted(), reply_body: rp.reply_body, limit: 3,
+    drip_seconds: $('#drip', root).checked ? Math.max(1, Number($('#drip-s', root).value) || 60) : 0 });
   if (seq !== previewSeq) return;
   st.audience = r.total;
   st.shown = r;
@@ -52,7 +53,8 @@ function renderPreview() {
   const box = $('#preview', root);
   if (!ta.value.trim()) box.innerHTML = '<div class="bubble-preview">Your message appears here.</div>';
   else {
-    box.innerHTML = (r.warnings || []).map((w) => `<div class="alert" style="margin-bottom:8px">${esc(w)}</div>`).join('')
+    box.innerHTML = (r.schedule?.on && r.schedule.text ? `<div class="alert ${r.schedule.open && !r.schedule.later ? 'good' : ''}" style="margin-bottom:8px"><strong>When it sends.</strong> ${esc(r.schedule.text)}</div>` : '')
+      + (r.warnings || []).map((w) => `<div class="alert" style="margin-bottom:8px">${esc(w)}</div>`).join('')
       + `<div class="muted small" style="margin-bottom:6px"><strong>${r.previews.length === 1 ? 'First text' : `First ${r.previews.length} texts`}</strong> of ${(st.audience || 0).toLocaleString()}, exactly as they will go out:</div>`
       + r.previews.map((p) => `<div class="muted small" style="margin:8px 0 2px">To ${esc(p.name || 'a contact')}${p.phone ? ' · ' + esc(fmtPhone(p.phone)) : ''}</div><div class="bubble-preview">${esc(p.text)}</div>`).join('')
       + (r.previews.length ? '' : '<div class="muted small">Nobody matches this audience yet.</div>')
@@ -284,8 +286,14 @@ export default {
       $('#deal-state', root).innerHTML = h.states; $('#deal-city', root).innerHTML = h.cities; $('#deal-type', root).innerHTML = h.types;
       // a deal that is already picked stays in the list even if the place filter would hide it
       const shown = filterDeals(deals, st.dealFilter), keepIt = deals.find((d) => String(d.id) === String(cur));
-      sel.innerHTML = '<option value="">Pick a deal</option>' + sortDeals(keepIt && !shown.includes(keepIt) ? [...shown, keepIt] : shown, st.dealSort).map((d) => `<option value="${d.id}" data-name="${esc(d.name)}">${esc(d.name)}${dealBrief(d) ? ' — ' + esc(dealBrief(d)) : ''}</option>`).join('');
-      sel.value = cur || '';
+      // only deals with buyers assigned can be picked; the others are shown greyed out underneath
+      const label = (d) => `${esc(d.name)} — ${d.buyers || 0} buyer${d.buyers === 1 ? '' : 's'}${dealBrief(d) ? ' · ' + esc(dealBrief(d)) : ''}`;
+      const sorted = sortDeals(keepIt && !shown.includes(keepIt) ? [...shown, keepIt] : shown, st.dealSort);
+      const ready = sorted.filter((d) => (d.buyers || 0) > 0), empty = sorted.filter((d) => !(d.buyers || 0));
+      sel.innerHTML = '<option value="">Pick a deal</option>'
+        + (ready.length ? `<optgroup label="Ready to text (buyers assigned)">${ready.map((d) => `<option value="${d.id}" data-name="${esc(d.name)}">${label(d)}</option>`).join('')}</optgroup>` : '')
+        + (empty.length ? `<optgroup label="No buyers assigned yet (not selectable)">${empty.map((d) => `<option value="${d.id}" data-name="${esc(d.name)}" disabled style="color:#8a8f98;opacity:.45">${label(d)}</option>`).join('')}</optgroup>` : '');
+      sel.value = ready.some((d) => String(d.id) === String(cur)) ? cur : '';
     };
     fillDeals(String(params?.get?.('deal') || ''));
     root.oninput = (e) => { if (['body', 'footer', 'drip', 'drip-s', 'reply-body'].includes(e.target.id)) later(); };

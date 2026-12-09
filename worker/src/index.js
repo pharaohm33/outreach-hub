@@ -116,6 +116,7 @@ const DEFAULTS = {
   from_number: '', messaging_service_sid: '', agent_phone: '',
   // No time restriction until you turn it on in Settings.
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
+  deal_hours: true, deal_window_start: 420, deal_window_end: 1230, // deal texts only go out 7:00am-8:30pm in the deal's own local time (minutes after midnight); the rest wait for the next morning. Turn off with deal_hours
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
@@ -134,7 +135,7 @@ const DEFAULTS = {
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
 const SETTING_TYPES = {
-  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int',
+  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
   sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
@@ -199,6 +200,51 @@ function inWindow(s, now = new Date()) {
     return true;
   }
   return hour >= s.window_start && hour < s.window_end;
+}
+
+/* ---------- the deal's own texting hours ---------- */
+/** The time zone a deal's state mostly lives in (states split across two zones use the larger part: Tennessee, Kentucky, Florida, Indiana, Michigan, Kansas, Nebraska, the Dakotas, Texas, Oregon, Idaho). */
+const STATE_TZ = Object.fromEntries([
+  ['America/New_York', 'CT DE DC FL GA IN KY ME MD MA MI NH NJ NY NC OH PA RI SC VT VA WV'],
+  ['America/Chicago', 'AL AR IL IA KS LA MN MS MO NE ND OK SD TN TX WI'],
+  ['America/Denver', 'CO ID MT NM UT WY'], ['America/Phoenix', 'AZ'], ['America/Los_Angeles', 'CA NV OR WA'], ['America/Anchorage', 'AK'], ['Pacific/Honolulu', 'HI'],
+].flatMap(([tz, list]) => list.split(' ').map((st) => [st, tz])));
+const TZ_NAME = { 'America/New_York': 'Eastern', 'America/Chicago': 'Central', 'America/Denver': 'Mountain', 'America/Phoenix': 'Arizona', 'America/Los_Angeles': 'Pacific', 'America/Anchorage': 'Alaska', 'Pacific/Honolulu': 'Hawaii' };
+const dealTz = (deal) => STATE_TZ[String(deal?.state || '').trim().toUpperCase()] || '';
+const minutesIn = (tz, now) => { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(now).map((x) => [x.type, x.value])); return Number(p.hour) * 60 + Number(p.minute); };
+const clock = (m) => { const h = Math.floor(m / 60) % 24, mm = m % 60; return `${h % 12 || 12}${mm ? ':' + String(mm).padStart(2, '0') : ':00'}${h < 12 ? 'am' : 'pm'}`; };
+/** Is it inside the deal's texting hours where the deal is? { on: false } when you turned the rule off. known = false when the deal has no state we can place. */
+function dealWindow(s, deal, now = new Date()) {
+  const start = Number(s.deal_window_start ?? 420), end = Number(s.deal_window_end ?? 1230);
+  if (s.deal_hours === false || s.deal_hours === 0) return { on: false };
+  const tz = dealTz(deal);
+  const base = { on: true, start, end, window_text: `${clock(start)} to ${clock(end)}` };
+  if (!tz) return { ...base, known: false, open: true };
+  const m = minutesIn(tz, now), open = m >= start && m < end;
+  return { ...base, known: true, tz, tz_name: TZ_NAME[tz], local_now: clock(m), minutes_now: m, open, minutes_left: open ? end - m : 0, opens: open ? 'now' : m < start ? `today at ${clock(start)}` : `tomorrow at ${clock(start)}` };
+}
+/** States whose deals are outside the texting hours right now (their queued texts wait). */
+function closedStates(s, now = new Date()) {
+  if (s.deal_hours === false || s.deal_hours === 0) return [];
+  return Object.keys(STATE_TZ).filter((st) => { const w = dealWindow(s, { state: st }, now); return w.known && !w.open; });
+}
+
+/** What the campaign form says about timing: how many texts can go out today inside the deal's hours and when the rest go. */
+function dealSchedule(s, deal, total, dripBody, now = new Date()) {
+  const w = dealWindow(s, deal, now);
+  if (!w.on) return { on: false };
+  if (!w.known) return { on: true, known: false, text: `This deal has no state set, so its local time is unknown and the ${w.window_text} texting hours cannot be applied. Add the state to the deal.` };
+  const drip = Number(dripBody ?? s.drip_seconds) || 0;
+  const perMin = w.open && drip > 0 ? 60 / drip : Math.min(Number(s.sms_per_minute) || 20, 90);
+  const today = w.open ? Math.min(total, Math.floor(w.minutes_left * perMin)) : 0, later = Math.max(0, total - today);
+  const dayCap = Math.max(1, Math.floor((w.end - w.start) * perMin)), days = later ? Math.ceil(later / dayCap) : 0;
+  const hours = `${w.window_text} ${w.tz_name} time`;
+  let text;
+  if (!total) text = `Texts to this deal go out ${hours} (where the deal is).`;
+  else if (!w.open) text = `It is ${w.local_now} ${w.tz_name} where the deal is, outside ${hours}. All ${total} texts wait and start ${w.opens}${days > 1 ? `, spread over about ${days} days` : ''}.`;
+  else if (!later) text = `It is ${w.local_now} ${w.tz_name} where the deal is. All ${total} texts can go out today (texts go out ${hours}).`;
+  else text = `It is ${w.local_now} ${w.tz_name} where the deal is. About ${today} can go out today, until ${clock(w.end)}; the other ${later} go out ${days > 1 ? `over the next ${days} days` : 'tomorrow'} starting ${clock(w.start)}.`;
+  return { on: true, known: true, open: w.open, tz_name: w.tz_name, local_now: w.local_now, window_text: w.window_text, today, later, text };
 }
 
 /* ---------- settings ---------- */
@@ -438,12 +484,15 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
     prep(env, `UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND step > 0 AND EXISTS (SELECT 1 FROM messages p
       WHERE p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
   ]);
+  // A deal's texts only go out inside the deal's own hours (its state's local time); outside them they stay queued and go out the next morning.
+  const closed = closedStates(s);
+  const holdDeal = closed.length ? ` AND NOT EXISTS (SELECT 1 FROM deals dd WHERE dd.id = ca.deal_id AND UPPER(TRIM(dd.state)) IN (${closed.map(() => '?').join(',')}))` : '';
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
       LEFT JOIN campaigns ca ON ca.id = m.campaign_id
-      WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND (ca.id IS NULL OR ca.status = 'running')
+      WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND (ca.id IS NULL OR ca.status = 'running')${holdDeal}
       ORDER BY m.send_at, m.id LIMIT ?)
-      RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, n).all()).results;
+      RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, n).all()).results;
   let sent = 0, failed = 0;
   if (claimed.length) {
     claimed.sort((a, b) => a.send_at - b.send_at || a.id - b.id);
@@ -616,7 +665,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow, classifyRule, scoreBuyer, isoDate },
+  __test: { normPhone, inWindow, classifyRule, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1405,7 +1454,9 @@ const ROUTES = [
       try { new Intl.DateTimeFormat('en-US', { timeZone: out.timezone }); } catch { throw new ApiError(400, 'Unknown time zone'); }
     }
     if (('window_start' in out && out.window_start > 23) || ('window_end' in out && out.window_end > 24)) throw new ApiError(400, 'Hours must be 0-24');
+    if (('deal_window_start' in out && !(out.deal_window_start >= 0 && out.deal_window_start < 1440)) || ('deal_window_end' in out && !(out.deal_window_end > 0 && out.deal_window_end <= 1440))) throw new ApiError(400, 'Deal texting hours must be inside one day.');
     const merged = { ...(await getSettings(env)), ...out };
+    if (merged.deal_hours && merged.deal_window_start >= merged.deal_window_end) throw new ApiError(400, 'The deal texting hours must end after they start.');
     if (merged.enforce_hours && !merged.timezone) throw new ApiError(400, 'Pick a time zone to turn on contact hours.');
     if (merged.enforce_hours && merged.window_start >= merged.window_end) throw new ApiError(400, 'The end hour must be later than the start hour.');
     await saveSettings(env, out);
@@ -1801,7 +1852,7 @@ const ROUTES = [
     const previews = rows.map((c) => ({ contact_id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.company || '', phone: c.phone, text: mergeContact(text, c) }));
     if (!previews.length) previews.push({ contact_id: 0, name: 'Example (nobody matches yet)', phone: '', text: mergeContact(text, { first_name: 'Alex', last_name: 'Smith', company: 'Acme' }) });
     const fu = String(body.reply_body || '').trim();
-    return { total, previews, warnings, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '' };
+    return { total, previews, warnings, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '', schedule: deal ? dealSchedule(s, deal, total, body.drip_seconds) : null };
   }],
   /* buyer answers to deal texts: follow-ups waiting for your OK */
   ['GET', /^\/replies$/, async ({ env }) => all(env, `SELECT r.id, r.reply, r.verdict, r.draft, r.created_at, c.first_name, c.last_name, c.phone, c.company, d.name AS deal_name
