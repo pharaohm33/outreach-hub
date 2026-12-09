@@ -1088,15 +1088,26 @@ async function classifyWithAI(env, text) {
 /** The follow-up text for one buyer: deal and contact words filled in, opt-out line on. */
 const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillDeal(template, deal, s), contactTokens(c)), s, s.append_footer);
 
+/** A buyer who wants more on a deal moves to the Interested list. Never moves anyone backwards (negotiation, offer accepted, under contract, closed stay as they are) or off the do-not-text list. */
+const PAST_INTERESTED = ['buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed', 'dnc'];
+async function markInterested(env, c) {
+  if (c.dnc || c.sms_opt_out || PAST_INTERESTED.includes(c.status)) return;
+  await setList(env, c.id, 'buyer_interested');
+}
 /** A buyer answered a deal text. Decide what to do (nothing, send the follow-up, or put a draft in front of you). Never throws into the webhook. */
 async function handleDealReply(env, ctx, c, body, s) {
   const now = Date.now();
   const ca = await first(env, `SELECT ca.id, ca.deal_id, ca.reply_mode, ca.reply_body FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
-    WHERE m.contact_id = ? AND m.direction = 'out' AND m.step = 0 AND m.status IN ('sent', 'delivered') AND ca.reply_mode != 'off' AND ca.deal_id IS NOT NULL AND ca.reply_body != '' AND m.sent_at > ?
+    WHERE m.contact_id = ? AND m.direction = 'out' AND m.step = 0 AND m.status IN ('sent', 'delivered') AND ca.deal_id IS NOT NULL AND m.sent_at > ?
     ORDER BY m.id DESC LIMIT 1`, c.id, now - 14 * 86400000);
   if (!ca) return;
   let verdict = classifyRule(body);
-  if (verdict === 'unsure' && ca.reply_mode === 'auto') verdict = await classifyWithAI(env, body);
+  if (verdict === 'yes') await markInterested(env, c).catch(() => {});    // asking for more info on a deal puts them on the Interested list, whatever the reply setting
+  if (ca.reply_mode === 'off' || !ca.reply_body) return;
+  if (verdict === 'unsure' && ca.reply_mode === 'auto') {
+    verdict = await classifyWithAI(env, body);
+    if (verdict === 'yes') await markInterested(env, c).catch(() => {});
+  }
   const ins = await run(env, 'INSERT OR IGNORE INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(?, ?, ?, ?, ?, ?)',
     c.id, ca.id, String(body).slice(0, 500), verdict, verdict === 'no' ? 'declined' : 'draft', now);
   if (!ins.meta.changes || verdict === 'no') return; // already handled for this deal, or they said no
@@ -1129,6 +1140,7 @@ async function sendReplyDraft(env, replyId, text) {
     prep(env, "UPDATE deal_replies SET status = 'sent', draft = ? WHERE id = ?", body, replyId),
   ]);
   if (dealId) await setDealMember(env, dealId, c.id, true).catch(() => {});
+  await markInterested(env, c).catch(() => {});                              // you approved the follow-up, so they are interested
   return { contact_id: c.id };
 }
 

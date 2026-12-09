@@ -939,6 +939,11 @@ try {
   await call('POST', '/sms/process');
   t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking: \$300,000\nARV: \$400,000/.test((await outs(au.A1))[1].body) && /We have the address ready/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && !/Dune/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
   t('auto: that buyer joined the deal and nothing waits in the hub', (await call('GET', '/replies')).data.length === 0);
+  const stOf = async (c) => (await call('GET', '/contacts?tag=auto&limit=50')).data.contacts.find((x) => x.id === c.id)?.status;
+  t('a buyer who asks for more info moves to Interested by itself', await stOf(au.A1) === 'buyer_interested', await stOf(au.A1));
+  await call('PUT', `/contacts/${au.A1.id}/list`, { list: 'negotiation' });
+  await be.webhook('/hook/sms', { From: au.A1.phone, Body: 'send me more details', MessageSid: 'SMau1i' });
+  t('a buyer already further along (negotiation) is not moved back to Interested', await stOf(au.A1) === 'negotiation', await stOf(au.A1));
   await be.webhook('/hook/sms', { From: au.A2.phone, Body: 'what about taxes', MessageSid: 'SMau2' });
   t('auto without DeepSeek set up: an unclear answer waits for your OK', (await call('GET', '/replies')).data.length === 1 && be.dsLog.length === 0, be.dsLog);
   await call('POST', `/replies/${(await call('GET', '/replies')).data[0].id}/skip`);
