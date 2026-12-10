@@ -37,9 +37,10 @@ function pairedColumn(headers, idx, kind, phoneCols) {
  * - skipDnc: leave out numbers whose paired do-not-call column says yes
  * - skipLitigator: leave out numbers whose paired litigator column says yes (known to sue over unwanted texts)
  * - mobileFirst: numbers typed mobile/wireless/cell go ahead of landlines (original order otherwise)
- * Returns { phones: [raw strings], skippedDnc: n, skippedLitigator: n }.
+ * - mobileOnly: leave out numbers whose paired type column says anything other than mobile/wireless/cell (landline, VoIP...). A number with no type to read is kept.
+ * Returns { phones: [raw strings], skippedDnc: n, skippedLitigator: n, skippedNonMobile: n }.
  */
-export function extractPhones(row, headers, phoneCols, { skipDnc = true, skipLitigator = true, mobileFirst = true } = {}) {
+export function extractPhones(row, headers, phoneCols, { skipDnc = true, skipLitigator = true, mobileFirst = true, mobileOnly = false } = {}) {
   const items = [];
   phoneCols.forEach((idx) => {
     const typeCol = pairedColumn(headers, idx, 'type', phoneCols), dncCol = pairedColumn(headers, idx, 'dnc', phoneCols), litCol = pairedColumn(headers, idx, 'lit', phoneCols);
@@ -47,17 +48,18 @@ export function extractPhones(row, headers, phoneCols, { skipDnc = true, skipLit
     const dnc = dncCol >= 0 && YES.test(String(row[dncCol] || '').trim());
     const lit = litCol >= 0 && YES.test(String(row[litCol] || '').trim());
     for (const raw of String(row[idx] || '').split(/[;|\n]/).map((x) => x.trim()).filter(Boolean)) {
-      items.push({ raw, dnc, lit, mobile: MOBILE.test(type) || (typeCol < 0 && MOBILE.test(headers[idx])), order: items.length });
+      items.push({ raw, dnc, lit, nonMobile: typeCol >= 0 && type.trim() !== '' && !MOBILE.test(type), mobile: MOBILE.test(type) || (typeCol < 0 && MOBILE.test(headers[idx])), order: items.length });
     }
   });
-  let skippedDnc = 0, skippedLitigator = 0;
+  let skippedDnc = 0, skippedLitigator = 0, skippedNonMobile = 0;
   const kept = items.filter((x) => {
     if (skipDnc && x.dnc) { skippedDnc++; return false; }
     if (skipLitigator && x.lit) { skippedLitigator++; return false; }
+    if (mobileOnly && x.nonMobile) { skippedNonMobile++; return false; }
     return true;
   });
   if (mobileFirst) kept.sort((a, b) => Number(b.mobile) - Number(a.mobile) || a.order - b.order);
-  return { phones: kept.map((x) => x.raw), skippedDnc, skippedLitigator };
+  return { phones: kept.map((x) => x.raw), skippedDnc, skippedLitigator, skippedNonMobile };
 }
 
 /* ---------- names: people and companies ---------- */
@@ -113,13 +115,13 @@ const BUY_FIELDS = ['buy_address', 'buy_city', 'buy_state', 'buy_county', 'buy_p
  * Files with groups like Contact1Name + Contact1Phone_1... give one person per group that has a usable number (a row with two owners gives two people).
  * Returns { people, stats }. A person: { first_name, last_name, company, email, tags, phones[], buy_* }.
  */
-export function buildPeople(parsed, mapping, { skipDnc = true, skipLitigator = true, mobileFirst = true, perNumber = false } = {}) {
+export function buildPeople(parsed, mapping, { skipDnc = true, skipLitigator = true, mobileFirst = true, mobileOnly = false, perNumber = false } = {}) {
   const headers = parsed[0];
-  const stats = { rows: parsed.length - 1, people: 0, skippedDnc: 0, skippedLitigator: 0, noNumber: 0, companies: 0 };
+  const stats = { rows: parsed.length - 1, people: 0, skippedDnc: 0, skippedLitigator: 0, skippedNonMobile: 0, noNumber: 0, companies: 0 };
   const groups = contactGroups(headers, mapping.phones || []);
   const named = groups.some((g) => g.nameCol >= 0);
   const people = [];
-  const opts = { skipDnc, skipLitigator, mobileFirst };
+  const opts = { skipDnc, skipLitigator, mobileFirst, mobileOnly };
   for (const r of parsed.slice(1)) {
     const cell = (f) => (mapping[f] != null ? String(r[mapping[f]] ?? '').trim() : '');
     const rowFirst = cell('first_name'), rowLast = cell('last_name');
@@ -139,8 +141,8 @@ export function buildPeople(parsed, mapping, { skipDnc = true, skipLitigator = t
           who = looksLikeCompany(joined) ? { first_name: '', last_name: '', company: tidyName(joined, true) } : { first_name: tidyName(rowFirst), last_name: tidyName(rowLast), company: '' };
         } else who = splitName(cell('name'));
       } else who = { first_name: '', last_name: '', company: '' };
-      const { phones, skippedDnc, skippedLitigator } = extractPhones(r, headers, g.phoneCols, opts);
-      stats.skippedDnc += skippedDnc; stats.skippedLitigator += skippedLitigator;
+      const { phones, skippedDnc, skippedLitigator, skippedNonMobile } = extractPhones(r, headers, g.phoneCols, opts);
+      stats.skippedDnc += skippedDnc; stats.skippedLitigator += skippedLitigator; stats.skippedNonMobile += skippedNonMobile;
       if (!phones.length) return;
       usedAny = true;
       const email = g.emailCols.map((i) => String(r[i] ?? '').trim()).find(Boolean) || (gi === 0 || !named ? cell('email') : '');

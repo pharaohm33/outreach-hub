@@ -336,6 +336,15 @@ try {
   t('mobile first, DNC number left out', JSON.stringify(ex.phones) === JSON.stringify(['4155552222', '4155551111']) && ex.skippedDnc === 1, ex);
   ex = extractPhones(row, H, phoneCols, { skipDnc: false, mobileFirst: false });
   t('options off keep file order and all numbers', JSON.stringify(ex.phones) === JSON.stringify(['4155551111', '4155552222', '4155553333']) && ex.skippedDnc === 0, ex);
+  ex = extractPhones(row, H, phoneCols, { mobileOnly: true });
+  t('mobile only: the landline is left out, the DNC mobile too, and it is counted', JSON.stringify(ex.phones) === JSON.stringify(['4155552222']) && ex.skippedNonMobile === 1, ex);
+  row = ['Cy', 'Day', '3 Elm', '4155556666', 'VOIP', 'No', '4155557777', 'Wireless', 'No', '4155558888', '', 'No', '', ''];
+  ex = extractPhones(row, H, phoneCols, { mobileOnly: true });
+  t('mobile only: VoIP is left out, Wireless kept, a blank type is kept (nothing to read)', JSON.stringify(ex.phones) === JSON.stringify(['4155557777', '4155558888']) && ex.skippedNonMobile === 1, ex);
+  ex = extractPhones(['4155559999'], ['Phone'], [0], { mobileOnly: true });
+  t('mobile only: a lone Phone column with no type column is kept', ex.phones.length === 1 && ex.skippedNonMobile === 0, ex);
+  const bpl = buildPeople([H, ['Dee', 'Fox', '4 Ash', '4155550001', 'Landline', 'No', '', '', '', '', '', '', '', '']], { first_name: 0, last_name: 1, phones: [3, 6, 9] }, { mobileOnly: true });
+  t('a person whose only number is a landline is not imported, and the stats say so', bpl.people.length === 0 && bpl.stats.skippedNonMobile === 1 && bpl.stats.noNumber === 1, bpl.stats);
   row = ['Bob', 'Ray', '2 Oak', '', '', '', '', '', '', '4155554444', 'Mobile', 'yes', '', ''];
   ex = extractPhones(row, H, phoneCols);
   t('a row whose only number is DNC ends up empty', ex.phones.length === 0 && ex.skippedDnc === 1, ex);

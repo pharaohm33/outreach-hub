@@ -212,15 +212,15 @@ function openImport() {
           }
         } catch (e) { btn.disabled = false; return toast(e.message, 'error'); }
         m.close();
-        const left = stats.skippedDnc + stats.skippedLitigator;
-        toast(`${total.added} added, ${total.updated} updated${total.on_deal ? `, ${total.on_deal} on the deal` : ''}${total.invalid ? `, ${total.invalid} bad numbers` : ''}${stats.noNumber ? `, ${stats.noNumber} row${stats.noNumber === 1 ? '' : 's'} without a usable number` : ''}${left ? `, ${left} do-not-call or litigator numbers left out` : ''}`, 'success');
+        const left = stats.skippedDnc + stats.skippedLitigator + stats.skippedNonMobile;
+        toast(`${total.added} added, ${total.updated} updated${total.on_deal ? `, ${total.on_deal} on the deal` : ''}${total.invalid ? `, ${total.invalid} bad numbers` : ''}${stats.noNumber ? `, ${stats.noNumber} row${stats.noNumber === 1 ? '' : 's'} without a usable number` : ''}${left ? `, ${left} do-not-call, litigator or non-mobile numbers left out` : ''}`, 'success');
         await refreshTags(); renderShell(); await load();
       } },
     ],
   });
   get('/deals').then((ds) => { $('#ideal', m.el).insertAdjacentHTML('beforeend', ds.filter((d) => d.status === 'active').map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')); }).catch(() => {});
   const plan = () => buildPeople(parsed, mapping, { skipDnc: $('#skip-dnc', m.el)?.checked ?? false, skipLitigator: $('#skip-lit', m.el)?.checked ?? true,
-    mobileFirst: $('#mobile-first', m.el)?.checked ?? true, perNumber: $('input[name=multi]:checked', m.el)?.value === 'each' });
+    mobileFirst: $('#mobile-first', m.el)?.checked ?? true, mobileOnly: $('#mobile-only', m.el)?.checked ?? true, perNumber: $('input[name=multi]:checked', m.el)?.value === 'each' });
   /** The line that says exactly what Import will do with the current choices. */
   const summarize = () => {
     const el = $('#sum', m.el);
@@ -231,6 +231,7 @@ function openImport() {
       + (stats.companies ? `, ${stats.companies} of them companies` : '')
       + (stats.skippedDnc ? `. ${stats.skippedDnc} number${stats.skippedDnc === 1 ? '' : 's'} left out (do-not-call)` : '')
       + (stats.skippedLitigator ? `. ${stats.skippedLitigator} left out (litigator)` : '')
+      + (stats.skippedNonMobile ? `. ${stats.skippedNonMobile} left out (not mobile)` : '')
       + (stats.noNumber ? `. ${stats.noNumber} row${stats.noNumber === 1 ? ' has' : 's have'} no usable number` : '') + '.';
   };
   $('#file', m.el).onchange = async (e) => {
@@ -253,6 +254,7 @@ function openImport() {
         <div style="margin-top:8px"><label class="inline"><input type="checkbox" id="skip-dnc"> Leave out numbers marked do-not-call in the file (off = they stay in; anyone who asks us to stop is put on our own do-not-text list and never texted again)</label></div>
         <div><label class="inline"><input type="checkbox" id="skip-lit" checked> Leave out numbers marked litigator (people known to sue over texts)</label></div>
         <div><label class="inline"><input type="checkbox" id="mobile-first" checked> Put mobile numbers first</label></div>
+        <div><label class="inline"><input type="checkbox" id="mobile-only" checked> Only import numbers the file types as mobile / wireless / cell (leaves out landline, VoIP and other types; a number with no type is kept)</label></div>
         <div style="margin-top:8px" class="muted small">When a person has several numbers:</div>
         <div><label class="inline"><input type="radio" name="multi" value="one" checked> One contact, keep the other numbers on it (only the first is texted)</label></div>
         <div><label class="inline"><input type="radio" name="multi" value="each"> A separate contact for every number</label></div>
@@ -261,7 +263,7 @@ function openImport() {
       <p class="muted small">First row: ${esc(parsed[1].join(' | ').slice(0, 160))}</p>`;
     $$('select[data-f]', box).forEach((s) => (s.onchange = () => { if (s.value === '') delete mapping[s.dataset.f]; else mapping[s.dataset.f] = Number(s.value); summarize(); }));
     $$('.ph-col', box).forEach((cb) => (cb.onchange = () => { mapping.phones = $$('.ph-col', box).filter((x) => x.checked).map((x) => Number(x.value)); summarize(); }));
-    $$('#skip-dnc, #skip-lit, #mobile-first, input[name=multi]', box).forEach((x) => (x.onchange = summarize));
+    $$('#skip-dnc, #skip-lit, #mobile-first, #mobile-only, input[name=multi]', box).forEach((x) => (x.onchange = summarize));
     summarize();
   };
 }
