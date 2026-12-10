@@ -92,6 +92,7 @@ const COLUMNS = [
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
   ['contacts', 'alt_phones', "TEXT NOT NULL DEFAULT ''"],
+  ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
   ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
   ['campaigns', 'from_number', "TEXT NOT NULL DEFAULT ''"], // which of your numbers a campaign sends from ('' = the default number)
@@ -1584,14 +1585,15 @@ const ROUTES = [
         tags: tagStr([...tagArr(cur?.tags), ...(Array.isArray(c.tags) ? c.tags : String(c.tags || '').split(/[,;|]/)), ...extra]),
         buy_address: pick('buy_address'), buy_city: pick('buy_city'), buy_state: pick('buy_state').toUpperCase().slice(0, 2), buy_county: pick('buy_county'), buy_type: pick('buy_type'),
         buy_price: price > 0 ? price : cur?.buy_price || 0, buy_date: when || cur?.buy_date || '',
+        phone_score: Number.isFinite(Number(c.phone_score)) && c.phone_score !== null && c.phone_score !== '' ? Math.max(0, Math.min(100, Math.round(Number(c.phone_score)))) : cur?.phone_score ?? null,
       });
     }
     const now = Date.now();
-    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, buy_address, buy_city, buy_state, buy_county, buy_type, buy_price, buy_date, created_at, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
+    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, buy_address, buy_city, buy_state, buy_county, buy_type, buy_price, buy_date, phone_score, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
       email = excluded.email, company = excluded.company, alt_phones = excluded.alt_phones, tags = excluded.tags, buy_address = excluded.buy_address, buy_city = excluded.buy_city,
-      buy_state = excluded.buy_state, buy_county = excluded.buy_county, buy_type = excluded.buy_type, buy_price = excluded.buy_price, buy_date = excluded.buy_date, updated_at = excluded.updated_at`,
-      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, c.buy_address, c.buy_city, c.buy_state, c.buy_county, c.buy_type, c.buy_price, c.buy_date, now, now));
+      buy_state = excluded.buy_state, buy_county = excluded.buy_county, buy_type = excluded.buy_type, buy_price = excluded.buy_price, buy_date = excluded.buy_date, phone_score = excluded.phone_score, updated_at = excluded.updated_at`,
+      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, c.buy_address, c.buy_city, c.buy_state, c.buy_county, c.buy_type, c.buy_price, c.buy_date, c.phone_score, now, now));
     if (stmts.length) await env.DB.batch(stmts);
     // Optionally put everyone in this batch on a deal's buyer list in the same step.
     let onDeal = 0;
@@ -2118,6 +2120,25 @@ const ROUTES = [
   }],
 
   ['GET', /^\/usage$/, async ({ env }) => buildUsage(env, await getSettings(env))],
+  // What the skip-trace activity score tells you: for each score band, how many first texts were delivered, bounced, answered or answered with STOP.
+  ['GET', /^\/score-report$/, async ({ env }) => {
+    const band = (sc) => (sc == null ? 'No score' : sc < 30 ? '0 to 29' : sc < 50 ? '30 to 49' : sc < 70 ? '50 to 69' : sc < 90 ? '70 to 89' : '90 to 100');
+    const order = ['0 to 29', '30 to 49', '50 to 69', '70 to 89', '90 to 100', 'No score'];
+    const rows = await all(env, `SELECT c.phone_score AS score, c.sms_opt_out AS stopped, c.status AS cstatus,
+        (SELECT m.status FROM messages m WHERE m.contact_id = c.id AND m.direction = 'out' AND m.status IN ('sent', 'delivered', 'undelivered', 'failed') ORDER BY m.id LIMIT 1) AS first,
+        EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.direction = 'in') AS replied
+      FROM contacts c`);
+    const out = Object.fromEntries(order.map((k) => [k, { band: k, texted: 0, delivered: 0, not_delivered: 0, no_report: 0, replied: 0, stopped: 0 }]));
+    for (const r of rows) {
+      if (!r.first) continue;
+      const b = out[band(r.score)];
+      b.texted++;
+      if (r.first === 'delivered') b.delivered++; else if (r.first === 'sent') b.no_report++; else b.not_delivered++;
+      if (r.replied) b.replied++;
+      if (r.stopped) b.stopped++;
+    }
+    return { bands: order.map((k) => out[k]).filter((b) => b.texted) };
+  }],
   ['GET', /^\/stats$/, async ({ env }) => {
     const since = Date.now() - 86400000;
     return first(env, `SELECT

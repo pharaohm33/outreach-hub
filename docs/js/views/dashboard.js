@@ -13,6 +13,16 @@ const usd = (n, d = 2) => (n == null ? 'n/a' : '$' + Number(n).toLocaleString('e
 const PERIODS = [['24h', 'Last 24 hours'], ['7d', 'Last 7 days'], ['30d', 'Last 30 days']];
 const balText = (b, name, where) => (b && b.amount != null ? `${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : usd(b.amount)}${b.available === false ? ' (not available for use)' : ''}${b.low_threshold != null && b.amount < b.low_threshold ? ' (below your low-balance alert)' : ''}`
   : b && b.configured === false ? 'Not set up' : b && b.missing ? 'Not set up' : b && b.error ? esc(b.error) : b && b.needs_token ? `Add a Personal Access Token as the Worker secret <code>SIGNALWIRE_PAT</code> to show it, or check ${where}.` : `Not shown by ${name}'s API. Check ${where}.`);
+/** Activity score vs what actually happened to the first text, so you can see which scores are worth texting. */
+function scoreCard(r) {
+  if (!r) return '<h2>Activity score vs delivery</h2><p class="muted">Loading&hellip;</p>';
+  if (r.error) return `<h2>Activity score vs delivery</h2><p class="muted">${esc(r.error)}</p>`;
+  if (!r.bands.length) return '<h2>Activity score vs delivery</h2><p class="muted">Nothing to show yet. Import a file that has activity scores and send a campaign.</p>';
+  const pct = (n, d) => (d ? Math.round((n / d) * 100) + '%' : '');
+  return `<h2 style="margin:0 0 6px">Activity score vs delivery</h2>
+    <p class="muted small" style="margin:0 0 8px">First text to each person, grouped by the skip-trace file's activity score. "Not delivered" is a bounced text (disconnected or non-mobile number).</p>
+    <div class="table-wrap"><table><thead><tr><th>Score</th><th>Texted</th><th>Delivered</th><th>Not delivered</th><th>No report yet</th><th>Replied</th><th>Said stop</th></tr></thead><tbody>${r.bands.map((b) => `<tr><td>${esc(b.band)}</td><td>${b.texted}</td><td>${b.delivered} <span class="muted small">${pct(b.delivered, b.texted)}</span></td><td>${b.not_delivered} <span class="muted small">${pct(b.not_delivered, b.texted)}</span></td><td>${b.no_report}</td><td>${b.replied} <span class="muted small">${pct(b.replied, b.texted)}</span></td><td>${b.stopped}</td></tr>`).join('')}</tbody></table></div>`;
+}
 function usageCard(u) {
   if (!u) return '<h2>Usage and cost</h2><p class="muted">Loading&hellip;</p>';
   if (u.error) return `<h2>Usage and cost</h2><p class="muted">${esc(u.error)}</p>`;
@@ -66,6 +76,7 @@ export default {
       <div class="page-head"><div><h1>Dashboard</h1><div class="sub">Last 24 hours</div></div></div>
       ${s.configured ? `<div class="card" id="reg-card" style="margin-bottom:14px">${regCard(ctx.registration)}</div>` : ''}
       <div class="card" id="usage-card" style="margin-bottom:14px">${usageCard(null)}</div>
+      <div class="card" id="score-card" style="margin-bottom:14px">${scoreCard(null)}</div>
       <div class="grid cols-4" style="margin-bottom:14px">
         ${tile(st.sms_sent, 'Texts sent')}
         ${tile(st.replies, 'Replies received', '#/inbox')}
@@ -93,6 +104,8 @@ export default {
         Prerecorded voicemail drops count as calls under US rules (TCPA): only use them on numbers you have the right to contact, and scrub against the Do Not Call registry yourself.</p>
       </div>`;
     const uc = root.querySelector('#usage-card');
+    const sc = root.querySelector('#score-card');
+    if (sc) get('/score-report').then((r) => { sc.innerHTML = scoreCard(r); }).catch((e) => { sc.innerHTML = scoreCard({ error: e.message }); });
     if (uc) get('/usage').then((u) => { uc.innerHTML = usageCard(u); }).catch((e) => { uc.innerHTML = usageCard({ error: e.message }); });
     const card = root.querySelector('#reg-card');
     if (card) {

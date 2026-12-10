@@ -343,6 +343,10 @@ try {
   t('mobile only: VoIP is left out, Wireless kept, a blank type is kept (nothing to read)', JSON.stringify(ex.phones) === JSON.stringify(['4155557777', '4155558888']) && ex.skippedNonMobile === 1, ex);
   ex = extractPhones(['4155559999'], ['Phone'], [0], { mobileOnly: true });
   t('mobile only: a lone Phone column with no type column is kept', ex.phones.length === 1 && ex.skippedNonMobile === 0, ex);
+  ex = extractPhones(['4155550001', '12', '4155550002', '85'], ['Phone 1', 'Phone 1 ActivityScore', 'Phone 2', 'Phone 2 ActivityScore'], [0, 2], { minScore: 50 });
+  t('activity score: a number under the minimum is left out, the other kept with its score', JSON.stringify(ex.phones) === JSON.stringify(['4155550002']) && ex.skippedLowScore === 1 && ex.scores[0] === 85, ex);
+  ex = extractPhones(['4155550003', ''], ['Phone 1', 'Phone 1 ActivityScore'], [0], { minScore: 50 });
+  t('activity score: a number with no score is kept', ex.phones.length === 1 && ex.scores[0] === null, ex);
   const bpl = buildPeople([H, ['Dee', 'Fox', '4 Ash', '4155550001', 'Landline', 'No', '', '', '', '', '', '', '', '']], { first_name: 0, last_name: 1, phones: [3, 6, 9] }, { mobileOnly: true });
   t('a person whose only number is a landline is not imported, and the stats say so', bpl.people.length === 0 && bpl.stats.skippedNonMobile === 1 && bpl.stats.noNumber === 1, bpl.stats);
   row = ['Bob', 'Ray', '2 Oak', '', '', '', '', '', '', '4155554444', 'Mobile', 'yes', '', ''];
@@ -1127,6 +1131,26 @@ try {
     t('other failures (a temporary 30003) do not flag', (await be.webhook('/hook/sms-status', { MessageSid: sid('Good'), MessageStatus: 'undelivered', ErrorCode: '30003' }), stat('Good')[0] !== 'bad_number'));
     r = await call('POST', '/campaigns/preview', { body: 'Hi', tag: 'bn' });
     t('Bad number contacts are left out of new campaigns', r.data.total === 2, r.data.total);
+  }
+  // the activity score is saved on import, and the report compares it with what happened to the first text
+  {
+    r = await call('POST', '/contacts/import', { tags: ['sc'], contacts: [
+      { first_name: 'Hi1', phone: '4155559601', phone_score: 95 }, { first_name: 'Hi2', phone: '4155559602', phone_score: '92' },
+      { first_name: 'Lo1', phone: '4155559603', phone_score: 20 }, { first_name: 'Lo2', phone: '4155559604', phone_score: 25 }, { first_name: 'None', phone: '4155559605' }] });
+    const sc = (await call('GET', '/contacts?tag=sc&limit=50')).data.contacts;
+    t('phone_score is saved on import (and a missing one stays empty)', sc.find((c) => c.first_name === 'Hi2').phone_score === 92 && sc.find((c) => c.first_name === 'None').phone_score === null, sc.map((c) => [c.first_name, c.phone_score]));
+    await call('POST', '/campaigns', { name: 'Score test', body: 'Hi {{first_name}}', tag: 'sc', append_footer: false, drip_seconds: 0 });
+    await call('POST', '/sms/process');
+    const sidOf = (n) => rows(`SELECT provider_sid FROM messages WHERE contact_id = ${sc.find((c) => c.first_name === n).id} AND direction = 'out' AND provider_sid IS NOT NULL ORDER BY id LIMIT 1`)[0][0];
+    for (const n of ['Hi1', 'Hi2']) await be.webhook('/hook/sms-status', { MessageSid: sidOf(n), MessageStatus: 'delivered' });
+    await be.webhook('/hook/sms-status', { MessageSid: sidOf('Lo1'), MessageStatus: 'undelivered', ErrorCode: '30005' });
+    await be.webhook('/hook/sms-status', { MessageSid: sidOf('Lo2'), MessageStatus: 'delivered' });
+    await be.webhook('/hook/sms', { From: '+14155559602', To: '+14155550100', Body: 'tell me more', MessageSid: 'SMsc1' });
+    r = await call('GET', '/score-report');
+    const band = (k) => r.data.bands.find((b) => b.band === k);
+    t('score report: the 90+ band delivered both and one replied', band('90 to 100')?.texted === 2 && band('90 to 100').delivered === 2 && band('90 to 100').replied === 1, r.data);
+    t('score report: the low band shows one bounce and one delivery', band('0 to 29')?.texted === 2 && band('0 to 29').not_delivered === 1 && band('0 to 29').delivered === 1, band('0 to 29'));
+    t('score report: unscored contacts are grouped on their own', band('No score') !== undefined, r.data.bands.map((b) => b.band));
   }
   // several sender numbers: one campaign spreads its texts over the numbers it was given
   t('area codes: 252 and 919 are North Carolina, 415 California, 480 Arizona; unknown or short numbers give nothing', stateOfNumber('+12525550100') === 'NC' && stateOfNumber('(919) 555-0100') === 'NC' && stateOfNumber('+14155550100') === 'CA' && stateOfNumber('4805550100') === 'AZ' && stateOfNumber('+19995550100') === '' && stateOfNumber('555') === '' && Object.keys(AREA_STATE).length > 300);
