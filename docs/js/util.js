@@ -175,7 +175,7 @@ export const TIMEZONES = ['America/New_York', 'America/Chicago', 'America/Denver
 
 export const STATUS_LABELS = {
   new: 'New', attempted: 'Attempted', voicemailed: 'Voicemail left', contacted: 'Contacted', interested: 'Interested',
-  not_interested: 'Not interested', callback: 'Call back', wrong_number: 'Wrong number', dnc: 'Do not call',
+  not_interested: 'Not interested', callback: 'Call back', wrong_number: 'Wrong number', bad_number: 'Bad number (undeliverable)', dnc: 'Do not call',
   non_responsive_buyer: 'Non-Responsive Buyer', buyer_interested: 'Buyer Interested', negotiation: 'Negotiation',
   offer_accepted: 'Offer Accepted (Verbally)', under_contract: 'Under Contract', closed: 'Closed',
 };

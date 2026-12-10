@@ -445,6 +445,27 @@ async function pickSender(env, s, { campaignId, contact, step = 0 }) {
   return rules.find((r) => r.mode === 'deal' && mine.includes(r.deal_id))?.phone || '';
 }
 
+/* ---------- numbers that cannot be reached ---------- */
+// 30005 unknown/disconnected handset, 30006 landline or unreachable carrier, 21211 invalid number, 21614 not a mobile number.
+const BAD_NUMBER_CODES = {
+  30005: 'the carrier does not know this number (disconnected, or a VoIP/app number that cannot receive texts)',
+  30006: 'a landline or a carrier that cannot receive texts',
+  21211: 'not a valid phone number',
+  21614: 'not a mobile number',
+};
+/** Marks the contact "Bad number" (unless they already moved on to a real conversation), writes why in their notes, and drops any texts still waiting for them. */
+async function flagBadNumber(env, contactId, code) {
+  const c = await first(env, `SELECT status, notes FROM contacts WHERE id = ? AND status IN ('new', 'attempted', 'voicemailed', 'callback', 'wrong_number')
+    AND NOT EXISTS (SELECT 1 FROM messages WHERE contact_id = contacts.id AND direction = 'in')`, contactId); // someone who has written back clearly has a working number
+  if (!c) return;
+  const now = Date.now();
+  const note = `Bad number (${new Date(now).toISOString().slice(0, 10)}): error ${code}, ${BAD_NUMBER_CODES[code]}.`;
+  await env.DB.batch([
+    prep(env, "UPDATE contacts SET status = 'bad_number', notes = ?, updated_at = ? WHERE id = ?", c.notes ? `${c.notes}\n${note}` : note, now, contactId),
+    prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND direction = 'out' AND status IN ('queued', 'sending')", contactId),
+  ]);
+}
+
 /* ---------- SMS sending ---------- */
 async function sendOne(env, msg, contact, s, origin) {
   const params = { To: contact.phone, Body: msg.body, StatusCallback: hookUrl(origin, s, 'sms-status') };
@@ -467,6 +488,7 @@ async function sendOne(env, msg, contact, s, origin) {
     const stmts = [prep(env, "UPDATE messages SET status = 'failed', error = ?, sent_at = ? WHERE id = ?", e.message, now, msg.id)];
     if (e.code === 21610) stmts.push(prep(env, "UPDATE contacts SET sms_opt_out = 1, dnc = 1, status = 'dnc', updated_at = ? WHERE id = ?", now, contact.id)); // recipient replied STOP
     await env.DB.batch(stmts);
+    if (BAD_NUMBER_CODES[e.code]) await flagBadNumber(env, contact.id, e.code);
     return { ...msg, status: 'failed', error: e.message };
   }
 }
@@ -486,7 +508,7 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
   const now = Date.now();
   await env.DB.batch([
     prep(env, "UPDATE messages SET status = 'queued' WHERE status = 'sending' AND sent_at < ?", now - 300000), // recover crashed claims
-    prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1 OR dnc = 1)"),
+    prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1 OR dnc = 1 OR status = 'bad_number')"),
     // A follow-up is pointless if the text before it failed or was cancelled.
     prep(env, `UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND step > 0 AND EXISTS (SELECT 1 FROM messages p
       WHERE p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
@@ -819,6 +841,10 @@ async function webhook(request, env, url, ctx) {
       if (params.ErrorCode === '21610') {
         await run(env, 'UPDATE contacts SET sms_opt_out = 1 WHERE id = (SELECT contact_id FROM messages WHERE provider_sid = ?)', params.MessageSid);
       }
+      if (BAD_NUMBER_CODES[params.ErrorCode]) {
+        const m = await first(env, "SELECT contact_id FROM messages WHERE provider_sid = ? AND direction = 'out'", params.MessageSid);
+        if (m) await flagBadNumber(env, m.contact_id, params.ErrorCode);
+      }
     }
     return new Response(null, { status: 204 });
   }
@@ -978,8 +1004,8 @@ function isoDate(v) {
 /** Who a campaign texts: the chosen filters, minus anyone who opted out of texts or is marked do-not-contact. Shared by sending and the preview so they always agree. */
 function audienceWhere(q) {
   const f = contactFilter(q);
-  const base = 'c.sms_opt_out = 0 AND c.dnc = 0';
-  let where = f.where ? f.where.replace(/^WHERE /, `WHERE ${base} AND `).replace(/\b(tags|status|id)\b/g, 'c.$1') : `WHERE ${base}`;
+  const base = "c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number'";
+  let where = f.where ? `WHERE ${base} AND ${f.where.replace(/^WHERE /, '').replace(/\b(tags|status|id)\b/g, 'c.$1')}` : `WHERE ${base}`;
   const b = [...f.b];
   // optionally leave out buyers who already got a text about this deal (from any campaign but the one being queued)
   if (q.skipTexted && q.deal) {
@@ -1711,7 +1737,7 @@ const ROUTES = [
   ['GET', /^\/deals\/(\d+)\/matches$/, async ({ env, args, query }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
     const rows = await all(env, `SELECT c.*, EXISTS(SELECT 1 FROM deal_buyers b WHERE b.deal_id = ? AND b.contact_id = c.id) AS on_deal
-      FROM contacts c WHERE c.dnc = 0 AND c.sms_opt_out = 0 AND c.status NOT IN ('dnc', 'dead')`, deal.id);
+      FROM contacts c WHERE c.dnc = 0 AND c.sms_opt_out = 0 AND c.status NOT IN ('dnc', 'dead', 'bad_number')`, deal.id);
     const out = rows.map((c) => ({ c, ...scoreBuyer(c, deal) })).filter((r) => r.score > 0)
       .sort((a, b) => b.score - a.score || a.c.id - b.c.id).slice(0, Math.min(Number(query.limit) || 100, 500))
       .map((r) => ({ id: r.c.id, first_name: r.c.first_name, last_name: r.c.last_name, company: r.c.company, phone: r.c.phone, status: r.c.status,

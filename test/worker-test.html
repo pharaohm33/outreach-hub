@@ -1098,6 +1098,27 @@ try {
   be.dsAnswer.text = 'UNSURE';
   await be.webhook('/hook/sms', { From: au.A5.phone, Body: 'hmm what else do you have', MessageSid: 'SMau5' });
   t('auto with DeepSeek: UNSURE waits for your OK', (await call('GET', '/replies')).data.length === 1, be.dsLog.length);
+  // a text that comes back undeliverable (dead or VoIP number) marks the contact "Bad number" and stops further texts to them
+  {
+    await call('POST', '/contacts/import', { tags: ['bn'], contacts: [{ first_name: 'Bad', phone: '4155559501' }, { first_name: 'Good', phone: '4155559502' }, { first_name: 'Talker', phone: '4155559503' }] });
+    const bn = (await call('GET', '/contacts?tag=bn&limit=50')).data.contacts;
+    const idOf = (n) => bn.find((c) => c.first_name === n).id;
+    await call('POST', '/campaigns', { name: 'Bad number test', body: 'Hi {{first_name}}', tag: 'bn', append_footer: false, drip_seconds: 0 });
+    await call('POST', '/sms/process');
+    const sid = (n) => rows(`SELECT provider_sid FROM messages WHERE contact_id = ${idOf(n)} AND direction = 'out' AND provider_sid IS NOT NULL ORDER BY id DESC LIMIT 1`)[0][0];
+    await call('POST', '/campaigns', { name: 'Bad number follow', body: 'Second {{first_name}}', tag: 'bn', append_footer: false, drip_seconds: 3600 });
+    await be.webhook('/hook/sms', { From: '+14155559503', To: '+14155550100', Body: 'who is this', MessageSid: 'SMin1' });
+    await be.webhook('/hook/sms-status', { MessageSid: sid('Bad'), MessageStatus: 'undelivered', ErrorCode: '30005' });
+    await be.webhook('/hook/sms-status', { MessageSid: sid('Talker'), MessageStatus: 'undelivered', ErrorCode: '30005' });
+    await be.webhook('/hook/sms-status', { MessageSid: sid('Good'), MessageStatus: 'delivered' });
+    const stat = (n) => rows(`SELECT status, notes FROM contacts WHERE id = ${idOf(n)}`)[0];
+    t('an undeliverable text (30005) marks the contact Bad number and writes why', stat('Bad')[0] === 'bad_number' && /error 30005/.test(stat('Bad')[1]) && /VoIP/.test(stat('Bad')[1]), stat('Bad'));
+    t('their waiting texts are dropped', rows(`SELECT count(*) FROM messages WHERE contact_id = ${idOf('Bad')} AND status IN ('queued', 'sending')`)[0][0] === 0);
+    t('a delivered text, or someone who already wrote back, is not flagged', stat('Good')[0] !== 'bad_number' && stat('Talker')[0] !== 'bad_number', [stat('Good'), stat('Talker')]);
+    t('other failures (a temporary 30003) do not flag', (await be.webhook('/hook/sms-status', { MessageSid: sid('Good'), MessageStatus: 'undelivered', ErrorCode: '30003' }), stat('Good')[0] !== 'bad_number'));
+    r = await call('POST', '/campaigns/preview', { body: 'Hi', tag: 'bn' });
+    t('Bad number contacts are left out of new campaigns', r.data.total === 2, r.data.total);
+  }
   // several sender numbers: one campaign spreads its texts over the numbers it was given
   t('area codes: 252 and 919 are North Carolina, 415 California, 480 Arizona; unknown or short numbers give nothing', stateOfNumber('+12525550100') === 'NC' && stateOfNumber('(919) 555-0100') === 'NC' && stateOfNumber('+14155550100') === 'CA' && stateOfNumber('4805550100') === 'AZ' && stateOfNumber('+19995550100') === '' && stateOfNumber('555') === '' && Object.keys(AREA_STATE).length > 300);
   {
