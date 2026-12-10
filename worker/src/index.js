@@ -1104,7 +1104,8 @@ function dealBreakdown(deal, s = {}) {
     n && (typeof n.flip_profit_pct === 'number' ? `Flip profit about ${n.flip_profit_pct}% of ARV (${money(n.flip_profit)}) with ${fd}% down.` : `Flip profit about ${money(n.flip_profit)} with ${fd}% down.`),
     n && `That profit is after financing, holding${typeof all.hold_days === 'number' && all.hold_days > 0 ? ` (about ${all.hold_days > 100 ? `${Math.round(all.hold_days / 30)} months` : `${all.hold_days} days`})` : ''} and closing costs.`,
     r && `Buy and hold: about ${r.coc}% cash-on-cash return (${money(r.monthly)}/mo cash flow, ${r.down}% down).`,
-    (hm || dscr) && `Example rates used: ${[hm, dscr].filter(Boolean).join(' vs ')}.`,
+    // Only the rate behind a profit figure the text really shows: the hard money rate for the flip, the DSCR rate for buy and hold (never a rate for a strategy that is left out).
+    ((n && hm) || (r && dscr)) && (n && hm && r && dscr ? `Rates used: ${hm} for the flip, ${dscr} for buy and hold.` : `Rate used: ${(n && hm) ? hm : dscr}${n && hm ? ' for the flip' : ' for buy and hold'}.`),
   ].filter(Boolean).join('\n');
 }
 /** One figure per line ("Asking: $225,000", "ARV: $300,000", "Est. rehab: $40,000"), only the figures the deal has. */
