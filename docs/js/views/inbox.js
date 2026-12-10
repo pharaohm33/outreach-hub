@@ -6,6 +6,7 @@ let st, root, ctx, timer, composeDraft = '';
 async function loadConvs() {
   st.convs = await get('/conversations');
   renderList();
+  syncBadge();
 }
 
 function renderList() {
@@ -31,9 +32,40 @@ async function openThread(id, { keepScroll = false } = {}) {
   st.thread = r;
   if (!unchanged) renderThread(keepScroll);
   if (r.contact.unread) {
-    post(`/contacts/${id}/read`).then(() => { const c = st.convs.find((x) => x.id === id); if (c) c.unread = 0; renderList(); });
+    post(`/contacts/${id}/read`).then(() => { const c = st.convs.find((x) => x.id === id); if (c) c.unread = 0; renderList(); syncBadge(); });
   }
   renderList();
+}
+
+/** The nav badge counts conversations with something unread. */
+function syncBadge() {
+  ctx.unread = st.convs.filter((c) => c.unread).length;
+  ctx.refreshNav?.();
+  const b = $('#read-all', root);
+  if (b) b.disabled = !ctx.unread;
+}
+async function markAllRead(btn) {
+  btn.disabled = true;
+  try {
+    const r = await post('/conversations/read-all');
+    st.convs.forEach((c) => { c.unread = 0; });
+    if (st.thread) st.thread.contact.unread = 0;
+    renderList(); syncBadge();
+    toast(r.marked ? `Marked ${r.marked} conversation${r.marked === 1 ? '' : 's'} as read` : 'Everything was already read', 'success');
+  } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
+}
+/** Closes the conversation (otherwise opening it would mark it read again) and puts it back as unread. */
+async function markUnread() {
+  const id = st.active;
+  if (!id) return;
+  try {
+    await post(`/contacts/${id}/unread`);
+    const c = st.convs.find((x) => x.id === id);
+    if (c) c.unread = c.unread || 1;
+    st.thread = null; st.active = null;
+    renderThread(); renderList(); syncBadge();
+    toast('Marked as unread', 'success');
+  } catch (e) { toast(e.message, 'error'); }
 }
 
 function statusMark(m) {
@@ -57,6 +89,7 @@ function renderThread(keepScroll) {
       <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div></div>
       <span class="spacer"></span>
       ${c.sms_opt_out ? '<span class="badge red">Opted out</span>' : ''}
+      <button class="btn sm" data-act="unread" title="Mark this conversation unread again">Mark unread</button>
       <button class="btn sm" data-act="deals">${(c.deal_ids || []).length ? 'Deals (' + c.deal_ids.length + ')' : 'Add to deal'}</button>
       <select class="list-pick" id="list-pick" aria-label="Put on a list">${listOptions(c.status)}</select>
       <button class="btn sm" data-act="call" ${c.dnc ? 'disabled' : ''}>Call</button>
@@ -152,7 +185,7 @@ export default {
     root.innerHTML = `
       <div class="page-head"><div><h1>Inbox</h1><div class="sub">Two-way texting with your contacts</div></div><button class="btn primary" data-act="new">New message</button></div>
       <div class="card flush"><div class="split">
-        <div class="conv-list"><div style="padding:10px"><input type="search" id="filter" placeholder="Search conversations">
+        <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search conversations" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
           <select id="list-filter" style="margin-top:8px" aria-label="Show a list"><option value="">All conversations</option><option value="none">No list</option>${LISTS.map((k) => `<option value="${k}">${STATUS_LABELS[k]}</option>`).join('')}</select></div><div id="convs"></div></div>
         <div class="thread" id="thread"></div>
       </div></div>`;
@@ -164,6 +197,8 @@ export default {
       if (b.dataset.act === 'send') send();
       else if (b.dataset.act === 'new') newConversation();
       else if (b.dataset.act === 'deals') pickDeals();
+      else if (b.dataset.act === 'read-all') markAllRead(b);
+      else if (b.dataset.act === 'unread') markUnread();
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
     };

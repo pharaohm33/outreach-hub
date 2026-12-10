@@ -1152,6 +1152,24 @@ try {
     t('score report: the low band shows one bounce and one delivery', band('0 to 29')?.texted === 2 && band('0 to 29').not_delivered === 1 && band('0 to 29').delivered === 1, band('0 to 29'));
     t('score report: unscored contacts are grouped on their own', band('No score') !== undefined, r.data.bands.map((b) => b.band));
   }
+  // inbox: mark one conversation unread again, and mark everything read in one go
+  {
+    await call('POST', '/contacts/import', { tags: ['ur'], contacts: [{ first_name: 'U1', phone: '4155559701' }, { first_name: 'U2', phone: '4155559702' }] });
+    await be.webhook('/hook/sms', { From: '+14155559701', To: '+14155550100', Body: 'hello', MessageSid: 'SMur1' });
+    await be.webhook('/hook/sms', { From: '+14155559702', To: '+14155550100', Body: 'hello', MessageSid: 'SMur2' });
+    const unread = () => rows("SELECT count(*) FROM contacts WHERE unread > 0")[0][0];
+    t('new replies are unread', unread() >= 2, unread());
+    r = await call('POST', '/conversations/read-all');
+    t('mark all read clears every unread conversation and says how many', r.status === 200 && r.data.marked >= 2 && unread() === 0, r.data);
+    r = await call('POST', '/conversations/read-all');
+    t('marking all read again changes nothing', r.data.marked === 0, r.data);
+    const u1 = rows("SELECT id FROM contacts WHERE phone = '+14155559701'")[0][0];
+    r = await call('POST', `/contacts/${u1}/unread`);
+    t('a conversation can be marked unread again (shows 1)', r.status === 200 && rows(`SELECT unread FROM contacts WHERE id = ${u1}`)[0][0] === 1);
+    r = await call('POST', `/contacts/${u1}/unread`);
+    t('marking unread twice does not grow the count', rows(`SELECT unread FROM contacts WHERE id = ${u1}`)[0][0] === 1);
+    await call('POST', `/contacts/${u1}/read`);
+  }
   // several sender numbers: one campaign spreads its texts over the numbers it was given
   t('area codes: 252 and 919 are North Carolina, 415 California, 480 Arizona; unknown or short numbers give nothing', stateOfNumber('+12525550100') === 'NC' && stateOfNumber('(919) 555-0100') === 'NC' && stateOfNumber('+14155550100') === 'CA' && stateOfNumber('4805550100') === 'AZ' && stateOfNumber('+19995550100') === '' && stateOfNumber('555') === '' && Object.keys(AREA_STATE).length > 300);
   {

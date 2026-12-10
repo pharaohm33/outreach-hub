@@ -1780,6 +1780,9 @@ const ROUTES = [
   }],
   ['PUT', /^\/contacts\/(\d+)\/list$/, async ({ env, args, body }) => setList(env, args[0], String(body.list || ''))],
   ['POST', /^\/contacts\/(\d+)\/read$/, async ({ env, args }) => { await run(env, 'UPDATE contacts SET unread = 0 WHERE id = ?', Number(args[0])); return { ok: true }; }],
+  // Put a conversation back to unread (shows 1 if it had nothing unread), or mark every conversation as read in one go.
+  ['POST', /^\/contacts\/(\d+)\/unread$/, async ({ env, args }) => { await run(env, 'UPDATE contacts SET unread = CASE WHEN unread > 0 THEN unread ELSE 1 END WHERE id = ?', Number(args[0])); return { ok: true }; }],
+  ['POST', /^\/conversations\/read-all$/, async ({ env }) => ({ ok: true, marked: (await run(env, 'UPDATE contacts SET unread = 0 WHERE unread > 0')).meta.changes || 0 })],
   ['POST', /^\/contacts\/(\d+)\/messages$/, async ({ env, args, body, origin }) => {
     const c = await getContact(env, args[0]);
     const text = String(body.body || '').trim();
