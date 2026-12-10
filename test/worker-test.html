@@ -1102,6 +1102,20 @@ try {
   x = await pf('uuid-il2');
   t('buy and hold uses the listing\'s down payment too ($500/mo on 20% of $200,000 = 15%)', /Buy and hold: about 15% cash-on-cash return \(\$500\/mo cash flow, 20% down\)/.test(x.text), x);
   await call('POST', '/deals/sync', { deals: [{ ...pdeal('uuid-ft1', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Works for landlords', flip_profit: 40000, rental_cash_flow_month: 600 } }, { ...pdeal('uuid-ft4', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Works for landlords', flip_profit: 40000, rental_cash_flow_month: 150 } }, { ...pdeal('uuid-ft2', 150000, 40000), buyer: { flipper: 'Works for flippers', landlord: 'Landlords would lose money', flip_profit: 40000 } }, { ...pdeal('uuid-ft3', 150000, 40000), buyer: { flipper: 'Tight for flippers', landlord: 'Works for landlords' } }] });
+  // the zip code rule: every deal text names the zip after the city and state when the deal's address ends with one
+  await call('POST', '/deals/sync', { deals: [pdeal('uuid-zp1', 200000, 60000), pdeal('uuid-zp2', 200000, 60000)] });
+  const zd = (await call('GET', '/deals')).data.find((q) => q.smb_id === 'uuid-zp1');
+  await call('PUT', `/deals/${zd.id}`, { address: '12 Main St, Duck, NC 27949' });
+  const zp = async (smb, body) => { const d = (await call('GET', '/deals')).data.find((q) => q.smb_id === smb); return (await call('POST', '/campaigns/preview', { body, reply_body: body, deal: d.id, append_footer: false, limit: 1 })).data; };
+  let zr = await zp('uuid-zp1', 'We have a {{type}} deal in {{city}}, {{state}}. Hello');
+  t('zip rule: a template with only city and state gets the zip after the state', /deal in Duck, NC 27949\. Hello/.test(zr.previews[0].text), zr.previews[0].text);
+  t('zip rule: the follow-up gets it too', /deal in Duck, NC 27949\. Hello/.test(zr.reply_preview), zr.reply_preview);
+  zr = await zp('uuid-zp1', 'In {{city}}, {{state}} {{zip}}. Hi');
+  t('zip rule: the {{zip}} word by hand does not double it', /In Duck, NC 27949\. Hi/.test(zr.previews[0].text) && !/27949.*27949/.test(zr.previews[0].text), zr.previews[0].text);
+  zr = await zp('uuid-zp1', 'In {{city}}, {{state}} 27949. Hi');
+  t('zip rule: a text that already has the zip is left alone', /In Duck, NC 27949\. Hi/.test(zr.previews[0].text) && !/27949.*27949/.test(zr.previews[0].text), zr.previews[0].text);
+  zr = await zp('uuid-zp2', 'We have a deal in {{city}}, {{state}} {{zip}}. Hello');
+  t('zip rule: a deal with no zip leaves it out cleanly (no stray space) and warns', /deal in Duck, NC\. Hello/.test(zr.previews[0].text) && zr.warnings.some((w) => /no zip code/.test(w)), zr);
   const intro = async (smb) => { const d = (await call('GET', '/deals')).data.find((q) => q.smb_id === smb); return (await call('POST', '/campaigns/preview', { body: tpl, deal: d.id, append_footer: false, limit: 1 })).data.previews[0].text; };
   t('works for both flip and hold: the first text says so', /We have a SFH deal in Duck, NC\. It works for both flip and buy-and-hold investors\.\n\nAsking: \$150,000/.test(await intro('uuid-ft1')), await intro('uuid-ft1'));
   t('works for only one buyer type, or the hold return is under 8%: nothing is said about it', !/works for both/i.test(await intro('uuid-ft2')) && !/works for both/i.test(await intro('uuid-ft4')) && !/works for both/i.test(await intro('uuid-ft3')), [await intro('uuid-ft2'), await intro('uuid-ft3'), await intro('uuid-ft4')]);

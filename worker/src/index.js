@@ -1130,18 +1130,24 @@ function dealExtras(deal) {
 const DISCLAIMER = 'All numbers are estimates. Please verify everything with your own due diligence.';
 const hasFigures = (deal, s) => !!(dealNumbers(deal) || dealBreakdown(deal, s));
 /** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
+/** The deal's 5-digit zip code, read from the end of its address ("6233 N Bouvier St, Philadelphia, PA 19141"), or ''. */
+const dealZip = (deal) => (String(deal?.address || '').trim().match(/\b(\d{5})(?:-\d{4})?$/) || [])[1] || '';
 function dealTokens(deal, s) {
   const place = [deal.city, deal.state].filter(Boolean).join(', ');
   return {
-    address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', county: deal.county || '',
+    address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', zip: dealZip(deal), county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
     type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
 }
-const DEAL_WORDS = /\{\{(address|city|state|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
+const DEAL_WORDS = /\{\{(address|city|state|zip|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
 function fillDeal(text, deal, s) {
+  // RULE: every deal text names the deal's zip code after the city and state ("Philadelphia, PA 19141") when the deal has one, even in a template that only has {{city}}, {{state}}.
+  const zip = dealZip(deal);
+  if (!zip) text = String(text).replace(/[ \t]*\{\{zip\}\}/g, '');                // no zip on the deal: the word and the space before it disappear
+  if (zip && !/\{\{zip\}\}/.test(text) && !text.includes(zip)) text = String(text).replace(/\{\{city\}\},\s*\{\{state\}\}/, '$& {{zip}}');
   let out = fillTokens(text, dealTokens(deal, s));
   if (hasFigures(deal, s) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal, s)].some((f) => f && out.includes(f))) out += '\n\n' + DISCLAIMER;
   return out;
@@ -1154,6 +1160,7 @@ const addFooter = (text, s, on) => (on && s.sms_footer && !/stop|quit/i.test(tex
 /** Problems worth showing before sending: tokens the deal has nothing for. */
 function dealWarnings(text, deal, s) {
   const w = [];
+  if (/\{\{zip\}\}/.test(text) && !dealZip(deal)) w.push('This deal has no zip code yet (type it at the end of its address, like "12 Main St, Duck, NC 27949"), so texts leave it out.');
   if (/\{\{address\}\}/.test(text) && !deal.address) w.push('This deal has no street address yet, so texts show only the city and state. Add it on the deal.');
   if (/\{\{link\}\}/.test(text) && !deal.link) w.push('This deal has no link yet.');
   if (/\{\{price\}\}/.test(text) && !(Number(deal.price) > 0)) w.push('This deal has no price yet.');
