@@ -1116,6 +1116,28 @@ try {
   t('zip rule: a text that already has the zip is left alone', /In Duck, NC 27949\. Hi/.test(zr.previews[0].text) && !/27949.*27949/.test(zr.previews[0].text), zr.previews[0].text);
   zr = await zp('uuid-zp2', 'We have a deal in {{city}}, {{state}} {{zip}}. Hello');
   t('zip rule: a deal with no zip leaves it out cleanly (no stray space) and warns', /deal in Duck, NC\. Hello/.test(zr.previews[0].text) && zr.warnings.some((w) => /no zip code/.test(w)), zr);
+  // offer deadline rule: the deal page's Offer Deadline becomes the call to action at the end of the first text (before the opt-out line) and a plain line in the follow-up
+  const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const dlWord = (iso) => new Date(iso + 'T00:00:00Z').toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+  await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(8) });
+  const dl1 = (await call('POST', '/campaigns/preview', { body: 'Hi. We have a deal.\n\nWant more details?', reply_body: 'Thanks!\n\nFull details.\n\nLet us know if you are interested.', deal: zd.id, append_footer: true, limit: 1 })).data;
+  t('deadline rule: the first text ends with the More Info call to action, right before the opt-out line', new RegExp('We have a deal\\.\n\nOffers are due ' + dlWord(inDays(8)) + ' \\(8 days left\\)\\. Reply "More Info" for more details\\.\nReply QUIT to opt out\\.$').test(dl1.previews[0].text) && !/Want more details/.test(dl1.previews[0].text), dl1.previews[0].text);
+  t('deadline rule: the follow-up says the deadline before its closing line and does not ask for More Info', /Offers are due [A-Z][a-z]+ \d+ \(8 days left\)\.\n\nLet us know if you are interested/.test(dl1.reply_preview) && !/More Info/.test(dl1.reply_preview), dl1.reply_preview);
+  await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(1) });
+  t('deadline rule: one day left reads naturally', /\(1 day left\)/.test((await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', deal: zd.id, append_footer: false, limit: 1 })).data.previews[0].text));
+  await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(-1) });
+  const dl3 = (await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', deal: zd.id, append_footer: false, limit: 1 })).data;
+  t('deadline rule: a deadline that has passed adds nothing and keeps the old closing question', !/Offers are due/.test(dl3.previews[0].text) && /Want more details\?/.test(dl3.previews[0].text), dl3.previews[0].text);
+  await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(5) });
+  const dl4 = (await call('POST', '/campaigns/preview', { body: 'Hi.\n\nOffers are due soon. Want more details?', deal: zd.id, append_footer: false, limit: 1 })).data;
+  t('deadline rule: a text that already mentions the deadline is not doubled', (dl4.previews[0].text.match(/Offers are due/g) || []).length === 1, dl4.previews[0].text);
+  await call('PUT', '/settings', { deadline_cta: false });
+  const dl5 = (await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', deal: zd.id, append_footer: false, limit: 1 })).data;
+  t('deadline rule: can be switched off in settings', !/Offers are due/.test(dl5.previews[0].text), dl5.previews[0].text);
+  await call('PUT', '/settings', { deadline_cta: true });
+  const dl6 = await call('PUT', '/deals/' + zd.id, { offer_deadline: 'next friday' });
+  t('deadline rule: a deadline that is not a date is refused', dl6.status === 400 || dl6.ok === false, dl6);
+  await call('PUT', '/deals/' + zd.id, { offer_deadline: '' });
   const intro = async (smb) => { const d = (await call('GET', '/deals')).data.find((q) => q.smb_id === smb); return (await call('POST', '/campaigns/preview', { body: tpl, deal: d.id, append_footer: false, limit: 1 })).data.previews[0].text; };
   t('works for both flip and hold: the first text says so', /We have a SFH deal in Duck, NC\. It works for both flip and buy-and-hold investors\.\n\nAsking: \$150,000/.test(await intro('uuid-ft1')), await intro('uuid-ft1'));
   t('works for only one buyer type, or the hold return is under 8%: nothing is said about it', !/works for both/i.test(await intro('uuid-ft2')) && !/works for both/i.test(await intro('uuid-ft4')) && !/works for both/i.test(await intro('uuid-ft3')), [await intro('uuid-ft2'), await intro('uuid-ft3'), await intro('uuid-ft4')]);

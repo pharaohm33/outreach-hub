@@ -106,7 +106,8 @@ const COLUMNS = [
   // what a text about a deal can say, and what matching a buyer to a deal looks at. The address is typed by you, never synced (the site keeps addresses private).
   ['deals', 'city', "TEXT NOT NULL DEFAULT ''"], ['deals', 'state', "TEXT NOT NULL DEFAULT ''"], ['deals', 'county', "TEXT NOT NULL DEFAULT ''"],
   ['deals', 'arv', 'REAL NOT NULL DEFAULT 0'], ['deals', 'rehab', 'REAL NOT NULL DEFAULT 0'], ['deals', 'photos', 'INTEGER NOT NULL DEFAULT 0'], // after-repair value, rehab estimate, how many photos the site has
-  ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"],
+  ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"], ['deals', 'offer_deadline', "TEXT NOT NULL DEFAULT ''"], // offer deadline as yyyy-mm-dd, from the deal page
+  
   // the last property a buyer bought (from a skip-traced list): where, what and for how much
   ['contacts', 'buy_address', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_city', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_state', "TEXT NOT NULL DEFAULT ''"],
   ['contacts', 'buy_county', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_price', 'REAL NOT NULL DEFAULT 0'], ['contacts', 'buy_type', "TEXT NOT NULL DEFAULT ''"],
@@ -125,6 +126,7 @@ const DEFAULTS = {
   deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\n{{extras}}\n\nFull details:\n{{link}}\n\nLet us know if you are interested.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   sms_rate_est: 0.0085, deepseek_in_per_m: 0.28, deepseek_out_per_m: 0.42, // dollars: a text's estimated cost when SignalWire has not priced it yet; DeepSeek's price per million input / output tokens (change them if the prices change)
+  deadline_cta: true, // deal texts mention the offer deadline (and ask for a 'More Info' reply in the first text) when the deal has one
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
@@ -142,7 +144,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -607,15 +609,16 @@ async function syncSmbDeals(env, list) {
       if (has(src)) det[k] = clip(d[src], n);
     }
     for (const k of ['price', 'arv', 'rehab']) if (has(k)) det[k] = Number(d[k]) > 0 ? Number(d[k]) : 0;
+    if (has('offer_deadline')) det.offer_deadline = /^\d{4}-\d{2}-\d{2}$/.test(clip(d.offer_deadline, 10)) ? clip(d.offer_deadline, 10) : '';
     if (has('photos')) det.photos = Math.max(0, Math.min(Math.round(Number(d.photos)) || 0, 999));
     const row = await first(env, 'SELECT * FROM deals WHERE smb_id = ?', id);
     if (!row) {
       if (!live) { out.skipped++; continue; }
       const price = Number(d.price) > 0 ? `Asking $${Math.round(Number(d.price)).toLocaleString('en-US')}` : '';
-      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos, offer_deadline)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active', nums || '',
-        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0);
+        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0, det.offer_deadline || '');
       out.created++;
       continue;
     }
@@ -1143,7 +1146,24 @@ function dealTokens(deal, s) {
 }
 const DEAL_WORDS = /\{\{(address|city|state|zip|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
-function fillDeal(text, deal, s) {
+/** The urgency line for a deal that has an offer deadline in the future (the deal page's 'Offer Deadline'): 'Offers are due December 18 (8 days left).' The first text adds the call to action to reply "More Info". '' when there is no deadline, it has passed, or deadline_cta is off. */
+function deadlineLine(deal, s, kind) {
+  const due = /^\d{4}-\d{2}-\d{2}$/.test(deal?.offer_deadline || '') ? deal.offer_deadline : '';
+  if (!due || s?.deadline_cta === false) return '';
+  const today = new Date().toLocaleDateString('en-CA', { timeZone: s?.timezone || 'America/New_York' });
+  const n = Math.round((Date.parse(due + 'T00:00:00Z') - Date.parse(today + 'T00:00:00Z')) / 86400000);
+  if (!(n >= 0)) return '';
+  const when = new Date(due + 'T00:00:00Z').toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
+  return `Offers are due ${when} (${n === 0 ? 'today' : n === 1 ? '1 day left' : `${n} days left`}).` + (kind === 'first' ? ' Reply "More Info" for more details.' : '');
+}
+function fillDeal(text, deal, s, kind = 'first') {
+  // RULE: a deal with an offer deadline says so. First text: the call to action ends the text (it replaces "Want more details?"), right before the opt-out line. Follow-up: before "Let us know if you are interested".
+  const dl = deadlineLine(deal, s, kind);
+  if (dl && !/Offers are due/i.test(text)) {
+    const t = String(text);
+    if (kind === 'first') text = t.replace(/\s*Want more details\?\s*$/i, '').trimEnd() + '\n\n' + dl;
+    else { const i = t.lastIndexOf('Let us know if you are interested'); text = i >= 0 ? t.slice(0, i).trimEnd() + '\n\n' + dl + '\n\n' + t.slice(i) : t.trimEnd() + '\n\n' + dl; }
+  }
   // RULE: every deal text names the deal's zip code after the city and state ("Philadelphia, PA 19141") when the deal has one, even in a template that only has {{city}}, {{state}}.
   const zip = dealZip(deal);
   if (!zip) text = String(text).replace(/[ \t]*\{\{zip\}\}/g, '');                // no zip on the deal: the word and the space before it disappear
@@ -1207,7 +1227,7 @@ async function classifyWithAI(env, text) {
   } catch { return 'unsure'; }
 }
 /** The follow-up text for one buyer: deal and contact words filled in, opt-out line on. */
-const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillDeal(template, deal, s), contactTokens(c)), s, s.append_footer);
+const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillDeal(template, deal, s, 'follow'), contactTokens(c)), s, s.append_footer);
 
 /** A buyer who wants more on a deal moves to the Interested list. Never moves anyone backwards (negotiation, offer accepted, under contract, closed stay as they are) or off the do-not-text list. */
 const PAST_INTERESTED = ['buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed', 'dnc'];
@@ -1740,6 +1760,7 @@ const ROUTES = [
     for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
     for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
     if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }
+    if ('offer_deadline' in body) { const v = String(body.offer_deadline ?? '').trim(); if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new ApiError(400, 'The offer deadline must look like 2026-12-18'); sets.push('offer_deadline = ?'); b.push(v); }
     if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, Number(args[0]));
     return first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0]));
   }],
@@ -1862,7 +1883,7 @@ const ROUTES = [
     }
     const now = Date.now();
     const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400)); // 0 = no drip, send in fast batches
-    const withFooter = (b) => addFooter(deal ? fillDeal(b, deal, s) : b, s, body.append_footer ?? s.append_footer);
+    const withFooter = (b) => addFooter(deal ? fillDeal(b, deal, s, 'follow') : b, s, body.append_footer ?? s.append_footer);
     const followups = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => ({
       body: String(f?.body || '').trim(), delay_ms: Math.round(Number(f?.delay_minutes) * 60000),
     }));
