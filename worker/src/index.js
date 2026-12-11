@@ -99,6 +99,7 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_inbound_status ON inbound_calls(status, heard)`,
   `CREATE INDEX IF NOT EXISTS idx_deal_buyers_contact ON deal_buyers(contact_id)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_contact_dir ON messages(contact_id, direction)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_failed ON messages(id) WHERE status IN ('undelivered', 'failed')`,
 ];
 
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
@@ -524,6 +525,42 @@ const BAD_NUMBER_CODES = {
   21211: 'not a valid phone number',
   21614: 'not a mobile number',
 };
+/** Every text that came back undeliverable, one row per person (their latest failed text): why, their activity score, whether they ever replied or opted out, and the failure rate of each of your sending numbers. A dead number (permanent) and a hiccup (temporary) are told apart by the carrier's own error code. */
+async function failedReport(env) {
+  const rows = await all(env, `SELECT m.id, m.contact_id AS cid, m.error, m.from_number AS from_number, m.campaign_id, COALESCE(m.sent_at, m.created_at) AS at, c.first_name, c.last_name, c.phone,
+      c.phone_score AS score, c.sms_opt_out AS stopped, c.status, (SELECT name FROM campaigns WHERE id = m.campaign_id) AS campaign,
+      EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = c.id AND r.direction = 'in') AS replied
+    FROM messages m JOIN contacts c ON c.id = m.contact_id WHERE m.direction = 'out' AND m.status IN ('undelivered', 'failed') ORDER BY m.id DESC`);
+  const people = new Map();
+  for (const r of rows) {
+    if (people.has(r.cid)) { people.get(r.cid).texts++; continue; }
+    const code = (String(r.error || '').match(/\d{5}/) || [''])[0];
+    const kind = BAD_NUMBER_CODES[code] ? 'permanent' : code === '21610' ? 'opted out' : 'temporary';
+    people.set(r.cid, { contact_id: r.cid, name: `${r.first_name} ${r.last_name}`.trim(), phone: r.phone, score: r.score, code, kind,
+      why: BAD_NUMBER_CODES[code] || (code === '21610' ? 'they had already replied STOP' : r.error || 'no reason given'),
+      campaign: r.campaign || '', campaign_id: r.campaign_id, from_number: r.from_number || '', at: r.at, replied: !!r.replied, stopped: !!r.stopped, status: r.status, texts: 1 });
+  }
+  const list = [...people.values()], scored = list.filter((x) => x.score != null);
+  const okAvg = await first(env, `SELECT avg(phone_score) AS a, count(*) AS n FROM contacts c WHERE phone_score IS NOT NULL
+    AND EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.direction = 'out' AND m.status = 'delivered')
+    AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.direction = 'out' AND m.status IN ('undelivered', 'failed'))`);
+  const byNumber = await all(env, `SELECT from_number AS number, count(*) AS texted, sum(status IN ('undelivered', 'failed')) AS failed FROM messages
+    WHERE direction = 'out' AND from_number != '' AND status IN ('sent', 'delivered', 'undelivered', 'failed') GROUP BY from_number ORDER BY from_number`);
+  const camps = await all(env, `SELECT ca.id, ca.name, count(DISTINCT m.contact_id) AS texted FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
+    WHERE m.direction = 'out' AND m.status IN ('sent', 'delivered', 'undelivered', 'failed') GROUP BY ca.id ORDER BY ca.id`);
+  const by_campaign = camps.map((c) => {
+    const f = list.filter((x) => x.campaign_id === c.id), sc = f.filter((x) => x.score != null);
+    return { id: c.id, name: c.name, texted: c.texted, failed: f.length, permanent: f.filter((x) => x.kind === 'permanent').length, temporary: f.filter((x) => x.kind === 'temporary').length,
+      replied: f.filter((x) => x.replied).length, stopped: f.filter((x) => x.stopped).length, avg_score: sc.length ? sc.reduce((a, x) => a + x.score, 0) / sc.length : null, scored: sc.length };
+  });
+  return {
+    summary: { texts: rows.length, people: list.length, permanent: list.filter((x) => x.kind === 'permanent').length, temporary: list.filter((x) => x.kind === 'temporary').length,
+      replied: list.filter((x) => x.replied).length, stopped: list.filter((x) => x.stopped).length,
+      avg_score_failed: scored.length ? scored.reduce((a, x) => a + x.score, 0) / scored.length : null, scored_failed: scored.length,
+      avg_score_delivered: okAvg?.a ?? null, scored_delivered: okAvg?.n || 0 },
+    by_number: byNumber, by_campaign, people: list,
+  };
+}
 /** Marks the contact "Bad number" (unless they already moved on to a real conversation), writes why in their notes, and drops any texts still waiting for them. */
 async function flagBadNumber(env, contactId, code) {
   const c = await first(env, `SELECT status, notes FROM contacts WHERE id = ? AND status IN ('new', 'attempted', 'voicemailed', 'callback', 'wrong_number')
@@ -1921,10 +1958,10 @@ const ROUTES = [
   }],
 
   /* inbox */
-  // The Inbox. scope=replied (the Inbox's default) lists only people who answered you, are unread, or sit on a list, so hundreds of texts you sent today do not push the real conversations out of view; any search looks at everyone.
+  // The Inbox. scope=recent (the default) = the last 10 texts you sent (recent=10, so you can watch things going out) plus everyone who answered, is unread or sits on a list, so older replies never get buried under today's sends; scope=replied = only those who answered, are unread or listed; scope=all = everyone you texted. Any search looks at everyone.
   ['GET', /^\/conversations$/, async ({ env, query }) => {
     const q = String(query.q || '').trim().toLowerCase().slice(0, 80), like = `%${q.replace(/[%_]/g, '')}%`;
-    const replied = String(query.scope || '') === 'replied' && !q;
+    const scope = q ? 'all' : String(query.scope || 'recent'), replied = scope === 'replied' || scope === 'recent', recent = Math.max(0, Math.min(parseInt(query.recent, 10) || 10, 1000));
     const limit = Math.max(1, Math.min(parseInt(query.limit, 10) || 200, 1000));
     const rows = await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at, c.tags,
       (SELECT group_concat(deal_id) FROM deal_buyers WHERE contact_id = c.id) AS deals_in,
@@ -1932,7 +1969,7 @@ const ROUTES = [
       (SELECT ca.deal_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.contact_id = c.id AND m.direction = 'out' AND ca.deal_id IS NOT NULL ORDER BY m.id DESC LIMIT 1) AS deal_id,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_body,
       (SELECT direction FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_dir
-      FROM contacts c WHERE c.last_message_at IS NOT NULL${replied ? ` AND (c.unread > 0 OR c.status IN (${LISTS.map(() => '?').join(',')}) OR EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = c.id AND r.direction = 'in'))` : ''}
+      FROM contacts c WHERE c.last_message_at IS NOT NULL${replied ? ` AND (c.unread > 0 OR c.status IN (${LISTS.map(() => '?').join(',')}) OR EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = c.id AND r.direction = 'in')${scope === 'recent' ? ' OR c.id IN (SELECT id FROM contacts WHERE last_message_at IS NOT NULL ORDER BY last_message_at DESC LIMIT ' + recent + ')' : ''})` : ''}
       AND (? = '' OR lower(c.first_name || ' ' || c.last_name || ' ' || c.phone || ' ' || c.company) LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.status != 'cancelled' AND lower(m.body) LIKE ?))
       ORDER BY c.last_message_at DESC LIMIT ${limit}`, q, like, ...(replied ? LISTS : []), q, like, like);
     return rows.map(({ tags, deals_in, ...c }) => ({ ...c, tags: tagArr(tags), deal_ids: String(deals_in || '').split(',').filter(Boolean).map(Number) }));
@@ -2529,7 +2566,7 @@ const ROUTES = [
       if (r.replied) b.replied++;
       if (r.stopped) b.stopped++;
     }
-    return { bands: order.map((k) => out[k]).filter((b) => b.texted) };
+    return { bands: order.map((k) => out[k]).filter((b) => b.texted), failed: await failedReport(env) };
   }],
   // What the screens poll: three tiny reads. They reload the heavy lists only when this changes.
   ['GET', /^\/pulse$/, async ({ env }) => first(env, `SELECT

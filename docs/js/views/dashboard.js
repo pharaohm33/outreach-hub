@@ -1,5 +1,5 @@
 import { get } from '../api.js';
-import { esc, fullName, fmtDateTime, fmtDuration, toast } from '../util.js';
+import { esc, fullName, fmtDateTime, fmtDuration, fmtPhone, toast, download } from '../util.js';
 
 const CALL_LABEL = (c) => {
   if (c.vm_dropped) return '<span class="badge s-voicemailed">Voicemail dropped</span>';
@@ -22,6 +22,32 @@ function scoreCard(r) {
   return `<h2 style="margin:0 0 6px">Activity score vs delivery</h2>
     <p class="muted small" style="margin:0 0 8px">First text to each person, grouped by the skip-trace file's activity score. "Not delivered" is a bounced text (disconnected or non-mobile number).</p>
     <div class="table-wrap"><table><thead><tr><th>Score</th><th>Texted</th><th>Delivered</th><th>Not delivered</th><th>No report yet</th><th>Replied</th><th>Said stop</th></tr></thead><tbody>${r.bands.map((b) => `<tr><td>${esc(b.band)}</td><td>${b.texted}</td><td>${b.delivered} <span class="muted small">${pct(b.delivered, b.texted)}</span></td><td>${b.not_delivered} <span class="muted small">${pct(b.not_delivered, b.texted)}</span></td><td>${b.no_report}</td><td>${b.replied} <span class="muted small">${pct(b.replied, b.texted)}</span></td><td>${b.stopped}</td></tr>`).join('')}</tbody></table></div>`;
+}
+/** Texts that did not go through: why, the person's activity score, whether they replied or opted out, and how each of your numbers is doing. */
+function failedCard(r, campId = '') {
+  const head = '<h2 style="margin:0 0 6px">Failed texts</h2>';
+  if (!r) return head + '<p class="muted">Loading&hellip;</p>';
+  if (r.error) return head + `<p class="muted">${esc(r.error)}</p>`;
+  const f = r.failed;
+  if (!f || !f.summary.texts) return head + '<p class="muted">No failed texts. When a text bounces it is listed here with the reason and the activity score.</p>';
+  const m = f.summary, avg = (a, n) => (a == null ? 'n/a' : `${a.toFixed(0)} <span class="muted small">(${n} scored)</span>`);
+  const rate = (n, d) => (d ? Math.round((n / d) * 100) + '%' : '');
+  const kind = (k) => `<span class="badge${k === 'permanent' ? '' : ' green'}">${k === 'permanent' ? 'Dead number' : k === 'opted out' ? 'Opted out' : 'Temporary'}</span>`;
+  const nums = f.by_number.map((n) => `<tr><td>${esc(fmtPhone(n.number))}</td><td>${n.texted}</td><td>${n.failed}</td><td>${rate(n.failed, n.texted)}</td></tr>`).join('');
+  const people = campId ? f.people.filter((x) => String(x.campaign_id) === String(campId)) : f.people;
+  const camps = f.by_campaign.map((c) => `<tr><td>${esc(c.name)}</td><td>${c.texted}</td><td>${c.failed} <span class="muted small">${rate(c.failed, c.texted)}</span></td><td>${c.permanent}</td><td>${c.temporary}</td><td>${c.avg_score == null ? '<span class="muted">none</span>' : c.avg_score.toFixed(0) + ` <span class="muted small">(${c.scored})</span>`}</td><td>${c.replied}</td><td>${c.stopped}</td></tr>`).join('');
+  const rowsHtml = people.map((x) => `<tr><td>${fmtDateTime(x.at)}</td><td>${esc(x.name)}</td><td>${esc(fmtPhone(x.phone))}</td><td>${x.score == null ? '<span class="muted">none</span>' : x.score}</td>
+    <td>${kind(x.kind)} <span class="muted small">${esc(x.why)}${x.texts > 1 ? ` (${x.texts} texts)` : ''}</span></td><td>${esc(x.campaign)}</td><td>${esc(fmtPhone(x.from_number))}</td><td>${x.replied ? 'Yes' : '<span class="muted">No</span>'}</td><td>${x.stopped ? 'Yes' : '<span class="muted">No</span>'}</td></tr>`).join('');
+  return `${head}
+    <p style="margin:0 0 8px"><b>${m.people}</b> ${m.people === 1 ? 'person' : 'people'} had a text that did not go through (${m.texts} failed ${m.texts === 1 ? 'text' : 'texts'}):
+      <b>${m.permanent}</b> dead or non-mobile numbers, <b>${m.temporary}</b> temporary. <b>${m.replied}</b> replied anyway, <b>${m.stopped}</b> opted out.</p>
+    <p class="muted small" style="margin:0 0 8px">Average activity score: failed ${avg(m.avg_score_failed, m.scored_failed)} vs delivered ${avg(m.avg_score_delivered, m.scored_delivered)}. A group of fewer than 50 texts is only a rough guide.</p>
+    ${nums ? `<div class="table-wrap" style="margin-bottom:8px"><table><thead><tr><th>Your number</th><th>Texted</th><th>Failed</th><th>Failure rate</th></tr></thead><tbody>${nums}</tbody></table></div>` : ''}
+    ${camps ? `<h3 style="margin:8px 0 6px">By campaign</h3><div class="table-wrap" style="margin-bottom:8px"><table><thead><tr><th>Campaign</th><th>People texted</th><th>Failed</th><th>Dead number</th><th>Temporary</th><th>Avg activity score of failed</th><th>Replied</th><th>Opted out</th></tr></thead><tbody>${camps}</tbody></table></div>` : ''}
+    <div class="row" style="justify-content:space-between;margin:8px 0 6px;gap:8px"><h3 style="margin:0">Every failed person${campId ? ' in this campaign' : ''} <span class="muted small">(${people.length})</span></h3>
+      <span class="row" style="gap:6px"><select id="failed-camp" aria-label="Show one campaign"><option value="">All campaigns</option>${f.by_campaign.filter((c) => c.failed).map((c) => `<option value="${c.id}"${String(c.id) === String(campId) ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select><button class="btn sm" id="failed-csv">Download all as CSV</button></span></div>
+    <div class="table-wrap"><table><thead><tr><th>When</th><th>Name</th><th>Number</th><th>Activity score</th><th>Why</th><th>Campaign</th><th>Sent from</th><th>Replied</th><th>Opted out</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+`;
 }
 function usageCard(u) {
   if (!u) return '<h2>Usage and cost</h2><p class="muted">Loading&hellip;</p>';
@@ -77,6 +103,7 @@ export default {
       ${s.configured ? `<div class="card" id="reg-card" style="margin-bottom:14px">${regCard(ctx.registration)}</div>` : ''}
       <div class="card" id="usage-card" style="margin-bottom:14px">${usageCard(null)}</div>
       <div class="card" id="score-card" style="margin-bottom:14px">${scoreCard(null)}</div>
+      <div class="card" id="failed-card" style="margin-bottom:14px">${failedCard(null)}</div>
       <div class="grid cols-4" style="margin-bottom:14px">
         ${tile(st.sms_sent, 'Texts sent')}
         ${tile(st.replies, 'Replies received', '#/inbox')}
@@ -105,7 +132,18 @@ export default {
       </div>`;
     const uc = root.querySelector('#usage-card');
     const sc = root.querySelector('#score-card');
-    if (sc) get('/score-report').then((r) => { sc.innerHTML = scoreCard(r); }).catch((e) => { sc.innerHTML = scoreCard({ error: e.message }); });
+    const fc = root.querySelector('#failed-card');
+    const showFailed = (r, campId = '') => {
+      fc.innerHTML = failedCard(r, campId);
+      const sel = fc.querySelector('#failed-camp');
+      if (sel) sel.onchange = () => showFailed(r, sel.value);
+      const csv = fc.querySelector('#failed-csv');
+      if (csv) csv.onclick = () => {
+        const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`, head = ['When', 'Name', 'Number', 'Activity score', 'Kind', 'Error code', 'Why', 'Campaign', 'Sent from', 'Failed texts', 'Replied', 'Opted out', 'Status'];
+        download('failed-texts.csv', [head.map(q).join(','), ...r.failed.people.map((x) => [new Date(x.at).toISOString(), x.name, x.phone, x.score, x.kind, x.code, x.why, x.campaign, x.from_number, x.texts, x.replied ? 'yes' : 'no', x.stopped ? 'yes' : 'no', x.status].map(q).join(','))].join('\n'));
+      };
+    };
+    if (sc || fc) get('/score-report').then((r) => { if (sc) sc.innerHTML = scoreCard(r); if (fc) showFailed(r); }).catch((e) => { if (sc) sc.innerHTML = scoreCard({ error: e.message }); if (fc) fc.innerHTML = failedCard({ error: e.message }); });
     if (uc) get('/usage').then((u) => { uc.innerHTML = usageCard(u); }).catch((e) => { uc.innerHTML = usageCard({ error: e.message }); });
     const card = root.querySelector('#reg-card');
     if (card) {

@@ -407,6 +407,11 @@ try {
     { const all = (await call('GET', '/conversations?scope=all')).data, rep = (await call('GET', '/conversations?scope=replied')).data;
       const drip = all.find((q) => q.phone === '+14155557001'), ann = rep.find((q) => q.phone === '+14155550101');
       t('Inbox scope: people you only texted (no reply, nothing unread, no list) are left out of Replied, but still in Everything', !!drip && !rep.some((q) => q.phone === '+14155557001') && !!ann && rep.length < all.length, { all: all.length, rep: rep.length });
+      const rec = (await call('GET', '/conversations?scope=recent&recent=1')).data, def = (await call('GET', '/conversations')).data;
+      t('Inbox scope: the default shows the newest text you sent plus everyone who replied', rec.length > rep.length && rec.length <= rep.length + 1 && rep.every((q) => rec.some((x) => x.id === q.id)) && def.length >= rec.length, { rec: rec.length, rep: rep.length, def: def.length });
+      t('Inbox scope: the default keeps a send-only buyer when it is among the newest texts', (await call('GET', '/conversations?recent=500')).data.some((q) => q.phone === '+14155557001'));
+      { const ordered = [...all].sort((x, y) => y.last_message_at - x.last_message_at), sendOnly = ordered.filter((q) => !rep.some((x) => x.id === q.id)), defIds = new Set(def.map((q) => q.id));
+        t('Inbox scope: by default only the last 10 texts you sent show next to the replies; older send-only threads stay out', sendOnly.length > 10 ? sendOnly.slice(0, 10).every((q) => defIds.has(q.id)) && !defIds.has(sendOnly[sendOnly.length - 1].id) : true, { sendOnly: sendOnly.length, def: def.length }); }
       t('Inbox scope: a search always looks at everyone you texted', (await call('GET', '/conversations?scope=replied&q=D1')).data.some((q) => q.phone === '+14155557001'));
       t('Inbox limit: you can ask for fewer or more rows', (await call('GET', '/conversations?scope=all&limit=2')).data.length === 2 && (await call('GET', '/conversations?scope=all&limit=5000')).data.length === all.length); }
     t('the cheap check agrees with the full stats on unread and new voicemails', p.unread === full.unread && p.new_voicemails === full.new_voicemails && p.msg_max > 0, { p, unread: full.unread });
@@ -1347,6 +1352,12 @@ try {
     const band = (k) => r.data.bands.find((b) => b.band === k);
     t('score report: the 90+ band delivered both and one replied', band('90 to 100')?.texted === 2 && band('90 to 100').delivered === 2 && band('90 to 100').replied === 1, r.data);
     t('score report: the low band shows one bounce and one delivery', band('0 to 29')?.texted === 2 && band('0 to 29').not_delivered === 1 && band('0 to 29').delivered === 1, band('0 to 29'));
+    { const f = r.data.failed, lo = f.people.find((x) => x.name === 'Lo1');
+      t('failed report: the bounced person is listed with their score, the carrier reason and a permanent kind', !!lo && lo.score === 20 && lo.code === '30005' && lo.kind === 'permanent' && /VoIP/.test(lo.why) && lo.replied === false && lo.stopped === false, lo);
+      t('failed report: totals count people and texts, and the per-number table adds up', f.summary.people === f.people.length && f.summary.texts >= f.summary.people && f.summary.permanent + f.summary.temporary + f.people.filter((x) => x.kind === 'opted out').length === f.summary.people && f.by_number.reduce((a, n) => a + n.failed, 0) <= f.summary.texts, f.summary);
+      const sc2 = f.by_campaign.find((c) => c.name === 'Score test');
+      t('failed report: every failed person is returned (no cut-off) and the by-campaign table adds up', f.people.length === f.summary.people && !!sc2 && sc2.failed >= 1 && sc2.texted >= sc2.failed && f.by_campaign.reduce((a, c) => a + c.failed, 0) <= f.summary.people && f.people.every((x) => 'campaign_id' in x), { camps: f.by_campaign, people: f.people.length });
+      t('failed report: a person who replied after failing shows as replied, not hidden', f.summary.replied === f.people.filter((x) => x.replied).length, f.summary); }
     t('score report: unscored contacts are grouped on their own', band('No score') !== undefined, r.data.bands.map((b) => b.band));
   }
   // inbox: mark one conversation unread again, and mark everything read in one go

@@ -21,7 +21,14 @@ function syncFilters() {
   fill('deal-filter', 'Any deal', deals.map((d) => [d.id, dealLabel(d) || d.name]), st.dealF);
 }
 
+const SCOPE_NOTE = {
+  recent: '<b>Reminder:</b> this Inbox shows replies, plus the last 10 texts you sent so you can see sending is working. Every other text is still saved but not listed here. Pick <b>Everything texted</b> in the first menu to see them all.',
+  replied: '<b>Reminder:</b> showing only people who replied, are unread or on a list. The last-10-sent view is off. Pick <b>Replies + last 10 sent</b> to watch texts going out.',
+  all: '<b>Reminder:</b> showing every thread you have texted. Pick <b>Replies + last 10 sent</b> for the usual Inbox.',
+};
 function renderList() {
+  const note = $('#inbox-note', root);
+  if (note) note.innerHTML = SCOPE_NOTE[st.scope] || '';
   const el = $('#convs', root);
   if (!el) return;
   const q = st.filter.toLowerCase();
@@ -35,7 +42,7 @@ function renderList() {
       <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) || c.deal_id ? `<div class="list-tag">${LISTS.includes(c.status) ? statusBadge(c.status) : ''} ${c.deal_id ? dealTag(c.deal_id) : ''}</div>` : ''}</div>
       ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}
       <button class="readbtn" data-act="toggle-read" data-id="${c.id}" title="${c.unread ? 'Mark as read' : 'Mark as unread'}" aria-label="${c.unread ? 'Mark as read' : 'Mark as unread'}">${c.unread ? '\u2713' : '\u25CF'}</button></div>`).join('') + (st.convs.length >= st.limit && !q ? '<div style="padding:10px;text-align:center"><button class="btn sm" data-act="more">Show more</button></div>' : '')
-    : `<div class="empty">${st.scope === 'replied' && !q && !st.list && !st.tag && !st.dealF && !st.read ? 'No replies yet. Switch to Everything texted to see the texts you sent.' : st.read === 'unread' && !q && !st.list && !st.tag && !st.dealF ? 'Nothing unread. You are all caught up.' : q || st.list || st.read || st.tag || st.dealF ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
+    : `<div class="empty">${st.scope !== 'all' && !q && !st.list && !st.tag && !st.dealF && !st.read ? 'Nothing here yet. Switch to Everything texted to see every text you sent.' : st.read === 'unread' && !q && !st.list && !st.tag && !st.dealF ? 'Nothing unread. You are all caught up.' : q || st.list || st.read || st.tag || st.dealF ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
 }
 
 async function openThread(id, { keepScroll = false } = {}) {
@@ -327,14 +334,15 @@ function newConversation() {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { convs: [], active: null, thread: null, filter: '', list: '', read: '', tag: '', dealF: '', scope: 'replied', limit: 300 };
+    st = { convs: [], active: null, thread: null, filter: '', list: '', read: '', tag: '', dealF: '', scope: 'recent', limit: 300 };
     composeDraft = '';
     root.innerHTML = `
       <div class="page-head"><div><h1>Inbox</h1><div class="sub">Two-way texting with your contacts</div></div><button class="btn primary" data-act="new">New message</button></div>
+      <div class="alert" id="inbox-note" style="margin-bottom:12px;background:var(--panel-2);color:var(--text);border-color:var(--line)"></div>
       <div class="card flush"><div class="split">
         <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search names, numbers and messages" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
           <div class="filters">
-          <select id="scope-filter" aria-label="Which conversations"><option value="replied">Replied, unread or on a list</option><option value="all">Everything texted</option></select>
+          <select id="scope-filter" aria-label="Which conversations"><option value="recent">Replies + last 10 sent</option><option value="replied">Replied, unread or on a list</option><option value="all">Everything texted</option></select>
           <select id="read-filter" aria-label="Show read or unread"><option value="">Read and unread</option><option value="unread">Unread only</option><option value="read">Read only</option></select>
           <select id="tag-filter" aria-label="Show one tag"><option value="">Any tag</option></select>
           <select id="deal-filter" aria-label="Show one deal"><option value="">Any deal</option></select>
