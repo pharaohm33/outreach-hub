@@ -209,6 +209,30 @@ try {
     t(`not a stop request: "${msg}"`, c.dnc === 0 && c.sms_opt_out === 0, c);
     k++;
   }
+  // reactions (iPhone/Android hearts and thumbs) quote OUR text, including its "Reply QUIT to opt out" line: never an opt-out
+  const ours = 'Hi Frederick, this is Emmanuel with Suede Buffalo.\n\nWe have a Townhouse deal in Philadelphia, PA 19141.\n\nWant more details?\nReply QUIT to opt out.';
+  for (const msg of [`Reacted ❤️ to “${ours}”`, `Loved “${ours}”`, `Liked “${ours}”`, `Emphasized “${ours}”`, `Laughed at “${ours}”`, `Reacted 👍 to “Hi Frederick, this is Emmanuel with Suede Buffalo. We have a Townhouse deal in Philadelphia, PA 19141. Want more details? Reply QUIT to opt…`, '❤️', '👍']) {
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts', { phone: ph, first_name: 'React' + k });
+    await be.webhook('/hook/sms', { From: ph, Body: msg, MessageSid: 'SMreact' + k });
+    const c = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t(`a reaction is not an opt-out: "${msg.slice(0, 26)}"`, c.dnc === 0 && c.sms_opt_out === 0 && c.status !== 'dnc', c);
+    k++;
+  }
+  {
+    // a real STOP typed around a quote still counts, and a reaction never creates a follow-up draft
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts', { phone: ph, first_name: 'Real' + k });
+    await be.webhook('/hook/sms', { From: ph, Body: 'STOP', MessageSid: 'SMreal' + k });
+    t('a real STOP is still an opt-out (reaction rule did not loosen it)', (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0].sms_opt_out === 1);
+    k++;
+    // put back on texts
+    const c2 = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    const back = await call('POST', `/contacts/${c2.id}/opt-in`, {});
+    t('put back on texts clears opt-out and do-not-text, takes them off the dnc list and leaves a note', back.data.sms_opt_out === 0 && back.data.dnc === 0 && back.data.status === 'contacted' && /put back on texts by you/.test(back.data.notes), back.data);
+    const again = await call('POST', `/contacts/${c2.id}/opt-in`, {});
+    t('put back on texts twice is harmless', again.data.sms_opt_out === 0 && again.data.dnc === 0, again.data);
+  }
   hook = await be.webhook('/hook/sms', { From: '+14155550102', Body: 'yes', MessageSid: 'SMin2b' });
   t('a later YES does not lift our own do-not-text list', (await call('GET', '/contacts?q=0102')).data.contacts[0].dnc === 1);
   r = await call('POST', `/contacts/${bob.id}/messages`, { body: 'hello' });
@@ -901,7 +925,7 @@ try {
   const pv = r.data;
   t('preview: shows the first 3 of the deal\'s buyers', r.status === 200 && pv.total === 4 && pv.previews.length === 3, pv);
   t('preview: greeting, Suede Buffalo disclosure, the deal and the quit line, nothing left in {{braces}}', pv.previews.every((p) => /^Hi (Greta|Hal|Ivy)/.test(p.text) && /Suede Buffalo/.test(p.text) && /Point Harbor, NC/.test(p.text) && /Reply QUIT to opt out\.$/.test(p.text) && !/\{\{/.test(p.text)), pv.previews);
-  t('preview: shows what a yes will get (price, ARV, rehab, we-have-address-and-photos, link, interested question, opt-out; the street address itself is held back)', /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details:\nhttps:\/\/[^\s]+uuid-ph\.html\n\nLet us know/.test(pv.reply_preview) && /We have the address and photos ready/.test(pv.reply_preview) && !/Beachcomber/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
+  t('preview: shows what a yes will get (price, ARV, rehab, we-have-address-and-photos, link, interested question, opt-out; the follow-up gives the full street address)', /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details:\nhttps:\/\/[^\s]+uuid-ph\.html\n\nLet us know/.test(pv.reply_preview) && /Address: 105 Beachcomber Ct[^\n]*\nWe have photos ready/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
   t('intro text: has the basic numbers, the due-diligence line, no "looks like what you have been buying", and the quit line last', pv.previews.every((p) => /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\. Please verify everything with your own due diligence\.\n\nWant more details\?/.test(p.text) && !/looks like/.test(p.text)), pv.previews[0]);
   t('follow-up: the profit numbers come with the due-diligence line, once', /Flip profit/.test(pv.reply_preview) ? (pv.reply_preview.match(/due diligence/g) || []).length === 1 : true, pv.reply_preview);
   r = await call('POST', '/campaigns/preview', { body: 'Deal numbers: {{numbers}}', deal: phd.id, append_footer: false, limit: 1 });
@@ -999,7 +1023,7 @@ try {
   nT = be.tgLog.length;
   await be.webhook('/hook/sms', { From: au.A1.phone, Body: 'yes interested', MessageSid: 'SMau1' });
   await call('POST', '/sms/process');
-  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking: \$300,000\nARV: \$400,000/.test((await outs(au.A1))[1].body) && /We have the address ready/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && !/Dune/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
+  t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking: \$300,000\nARV: \$400,000/.test((await outs(au.A1))[1].body) && /Address: 9 Dune Rd, Duck, NC/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
   t('auto: that buyer joined the deal and nothing waits in the hub', (await call('GET', '/replies')).data.length === 0);
   const stOf = async (c) => (await call('GET', '/contacts?tag=auto&limit=50')).data.contacts.find((x) => x.id === c.id)?.status;
   t('a buyer who asks for more info moves to Interested by itself', await stOf(au.A1) === 'buyer_interested', await stOf(au.A1));
@@ -1117,12 +1141,13 @@ try {
   zr = await zp('uuid-zp2', 'We have a deal in {{city}}, {{state}} {{zip}}. Hello');
   t('zip rule: a deal with no zip leaves it out cleanly (no stray space) and warns', /deal in Duck, NC\. Hello/.test(zr.previews[0].text) && zr.warnings.some((w) => /no zip code/.test(w)), zr);
   // offer deadline rule: the deal page's Offer Deadline becomes the call to action at the end of the first text (before the opt-out line) and a plain line in the follow-up
-  const inDays = (n) => new Date(Date.now() + n * 86400000).toISOString().slice(0, 10);
+  const todayNY = new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' });          // the hub counts days in your timezone, so the test does too
+  const inDays = (n) => new Date(Date.parse(todayNY + 'T00:00:00Z') + n * 86400000).toISOString().slice(0, 10);
   const dlWord = (iso) => new Date(iso + 'T00:00:00Z').toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' });
   await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(8) });
   const dl1 = (await call('POST', '/campaigns/preview', { body: 'Hi. We have a deal.\n\nWant more details?', reply_body: 'Thanks!\n\nFull details.\n\nLet us know if you are interested.', deal: zd.id, append_footer: true, limit: 1 })).data;
   t('deadline rule: the first text ends with the More Info call to action, right before the opt-out line', new RegExp('We have a deal\\.\n\nOffers are due ' + dlWord(inDays(8)) + ' \\(8 days left\\)\\. Reply "More Info" for more details\\.\nReply QUIT to opt out\\.$').test(dl1.previews[0].text) && !/Want more details/.test(dl1.previews[0].text), dl1.previews[0].text);
-  t('deadline rule: the follow-up says the deadline before its closing line and does not ask for More Info', /Offers are due [A-Z][a-z]+ \d+ \(8 days left\)\.\n\nLet us know if you are interested/.test(dl1.reply_preview) && !/More Info/.test(dl1.reply_preview), dl1.reply_preview);
+  t('deadline rule: the follow-up says the deadline before its closing line, gives the full address, and does not ask for More Info', /Offers are due [A-Z][a-z]+ \d+ \(8 days left\)\.[\s\S]*Let us know if you are interested/.test(dl1.reply_preview) && /Address: 12 Main St, Duck, NC 27949/.test(dl1.reply_preview) && !/More Info/.test(dl1.reply_preview), dl1.reply_preview);
   await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(1) });
   t('deadline rule: one day left reads naturally', /\(1 day left\)/.test((await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', deal: zd.id, append_footer: false, limit: 1 })).data.previews[0].text));
   await call('PUT', '/deals/' + zd.id, { offer_deadline: inDays(-1) });

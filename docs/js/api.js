@@ -1,14 +1,20 @@
 // Talks to your Cloudflare Worker. The URL and password live only in this browser's localStorage.
 const KEY = 'outreach-hub.config';
 
+// The Worker URL is remembered on its own, so signing out (or a rejected password) does not make you paste it again: the login page offers it and Tab fills it in.
+const URL_KEY = 'outreach-hub.lastUrl';
+export const lastUrl = () => { try { return localStorage.getItem(URL_KEY) || ''; } catch { return ''; } };
+
 export const config = {
   get() {
     try { return JSON.parse(localStorage.getItem(KEY)) || {}; } catch { return {}; }
   },
   set(c) {
+    try { if (c && c.url) localStorage.setItem(URL_KEY, c.url); } catch { /* ignore */ }
     try { localStorage.setItem(KEY, JSON.stringify(c)); } catch { /* private mode: stays in memory only */ memory = c; }
   },
   clear() {
+    try { const u = this.get().url; if (u) localStorage.setItem(URL_KEY, u); } catch { /* ignore */ }   // keep the URL for the login page
     try { localStorage.removeItem(KEY); } catch { /* ignore */ }
     memory = null;
   },

@@ -1,4 +1,4 @@
-import { get, config, workerUrl } from './api.js';
+import { get, config, workerUrl, lastUrl } from './api.js';
 import { $, esc, toast } from './util.js';
 
 const VIEWS = {
@@ -46,8 +46,14 @@ function showLogin(message = '') {
   $('#login-error').textContent = message;
   const c = config.get();
   const f = $('#login-form');
-  if (c.url) f.url.value = c.url;
+  const known = c.url || lastUrl();
+  if (known) { f.url.value = c.url || ''; f.url.placeholder = known; f.url.dataset.suggest = known; }   // shown greyed (or already filled); Tab fills it in
+  setTimeout(() => f.url.focus(), 0);                                                                     // so the first key you press can be Tab, then your password
 }
+document.addEventListener('keydown', (e) => {
+  const u = e.target;
+  if (e.key === 'Tab' && !e.shiftKey && u && u.name === 'url' && u.closest('#login-form') && !u.value && u.dataset.suggest) u.value = u.dataset.suggest;
+});
 
 const badge = (k, tag = 'span') => {
   const n = k === 'inbox' ? ctx.unread : k === 'voicemail' ? ctx.newVoicemails : 0;

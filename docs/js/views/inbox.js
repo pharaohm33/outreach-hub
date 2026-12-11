@@ -55,6 +55,18 @@ async function markAllRead(btn) {
   } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
 }
 /** Closes the conversation (otherwise opening it would mark it read again) and puts it back as unread. */
+async function putBack() {
+  const id = st.active;
+  if (!id || !confirm('Put this person back on texts? Do this only if they did not really ask us to stop (a heart or thumbs up reaction is not a stop).')) return;
+  try {
+    const c = await post(`/contacts/${id}/opt-in`, {});
+    if (st.active === id) { st.thread.contact = c; renderThread(true); }
+    const row = st.convs.find((x) => x.id === id);
+    if (row) { row.sms_opt_out = 0; row.status = c.status; }
+    renderList();
+    toast('Back on texts', 'success');
+  } catch (e) { toast(e.message, 'error'); }
+}
 async function markUnread() {
   const id = st.active;
   if (!id) return;
@@ -88,7 +100,7 @@ function renderThread(keepScroll) {
       <span class="avatar">${esc(initials(c))}</span>
       <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div></div>
       <span class="spacer"></span>
-      ${c.sms_opt_out ? '<span class="badge red">Opted out</span>' : ''}
+      ${c.sms_opt_out ? '<span class="badge red">Opted out</span><button class="btn sm" data-act="optin" title="Wrongly marked? Put them back on texts">Put back on texts</button>' : ''}
       <button class="btn sm" data-act="unread" title="Mark this conversation unread again">Mark unread</button>
       <button class="btn sm" data-act="deals">${(c.deal_ids || []).length ? 'Deals (' + c.deal_ids.length + ')' : 'Add to deal'}</button>
       <select class="list-pick" id="list-pick" aria-label="Put on a list">${listOptions(c.status)}</select>
@@ -199,6 +211,7 @@ export default {
       else if (b.dataset.act === 'deals') pickDeals();
       else if (b.dataset.act === 'read-all') markAllRead(b);
       else if (b.dataset.act === 'unread') markUnread();
+      else if (b.dataset.act === 'optin') putBack();
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
     };

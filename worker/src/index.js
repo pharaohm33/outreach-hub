@@ -17,8 +17,11 @@ const STOP_ASK = [
   /\btake\s+(me|my\s+(phone\s+)?number|this\s+number)\s+(off|out|from)\b/i,
   /\b(unsubscribe|opt[\s-]?out|leave\s+me\s+alone|lose\s+(my|this)\s+number)\b/i,
 ];
-/** Did they ask us to stop texting? The carrier words alone (STOP, QUIT...) or a plain request. Either way they go on our own do-not-text list. */
-const asksToStop = (body) => OPT_OUT.test(String(body || '')) || STOP_ASK.some((re) => re.test(String(body || '')));
+/** An iPhone or Android reaction to one of our texts: 'Reacted ❤️ to “Hi Frederick, ...”', 'Loved “...”', 'Liked', 'Disliked', 'Laughed at', 'Emphasized', 'Questioned', 'Removed a heart from “...”'. It quotes OUR text, so words in it (like the "Reply QUIT to opt out" line) are ours, not theirs: it is never an opt-out, and never an answer either. */
+const REACTION = /^\s*(?:reacted\s+\S{1,16}\s+to|(?:loved|liked|disliked|laughed\s+at|emphasi[sz]ed|questioned)|removed\s+(?:a\s+|an\s+)?\S{1,16}\s+from)\s+["“”‘'«]/i;
+const isReaction = (body) => REACTION.test(String(body || ''));
+/** Did they ask us to stop texting? The carrier words alone (STOP, QUIT...) or a plain request. Either way they go on our own do-not-text list. A reaction (a heart, a thumbs up) is not a request. */
+const asksToStop = (body) => !isReaction(body) && (OPT_OUT.test(String(body || '')) || STOP_ASK.some((re) => re.test(String(body || ''))));
 const OPT_IN = /^\s*(start|unstop|yes)\s*[.!]*\s*$/i;
 const MACHINE = /^(machine|fax)/;
 const NOT_YET = 9000000000000000; // send_at of a follow-up whose earlier text has not gone out yet
@@ -829,9 +832,9 @@ async function webhook(request, env, url, ctx) {
     await env.DB.batch(stmts);
     if (s.tg_texts) {
       const stop = asksToStop(body);
-      await notify(env, ctx, `${stop ? '🚫' : '💬'} ${whoIs(c, phone)}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
+      await notify(env, ctx, `${stop ? '🚫' : isReaction(body) ? '👍' : '💬'} ${whoIs(c, phone)}${!stop && isReaction(body) ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
     }
-    if (!asksToStop(body) && !OPT_IN.test(body)) await handleDealReply(env, ctx, c, body, s).catch(() => {});
+    if (!asksToStop(body) && !OPT_IN.test(body) && !isReaction(body)) await handleDealReply(env, ctx, c, body, s).catch(() => {});   // a reaction quotes our own text: it is not an answer
     return cxml(reply);
   }
 
@@ -1125,8 +1128,17 @@ function dealFit(deal, s = {}) {
   return coc > Number(s.coc_min ?? 8) ? 'It works for both flip and buy-and-hold investors.' : '';
 }
 /** Tells the buyer what else we can send, only for what we really have (a real street address, photos). */
-function dealExtras(deal) {
-  const addr = !!String(deal.address || '').trim(), pics = Number(deal.photos) > 0;
+/** The deal's full street address as the source gave it ("6233 N Bouvier St, Philadelphia, PA 19141"), with the city and state added if the address left them off. '' until the source has a real one. */
+function dealFullAddress(deal) {
+  const a = String(deal?.address || '').trim().replace(/\s+/g, ' ');
+  if (!a) return '';
+  const place = [deal.city, deal.state].filter(Boolean).join(', ');
+  return deal.city && !a.toLowerCase().includes(String(deal.city).toLowerCase()) && place ? `${a}, ${place}` : a;
+}
+/** What else we have for the buyer. In the first text (kind 'first') it only says an address exists; in the follow-up (kind 'follow') the full address itself is given. */
+function dealExtras(deal, kind = 'first') {
+  const addr = dealFullAddress(deal), pics = Number(deal.photos) > 0;
+  if (kind === 'follow') return addr && pics ? `Address: ${addr}\nWe have photos ready for you.` : addr ? `Address: ${addr}` : pics ? 'We have photos ready for you.' : '';
   return addr && pics ? 'We have the address and photos ready for you.' : addr ? 'We have the address ready for you.' : pics ? 'We have photos ready for you.' : '';
 }
 /** Said whenever a text shows figures about a deal: the buyer checks everything and owns their own decision. */
@@ -1135,11 +1147,11 @@ const hasFigures = (deal, s) => !!(dealNumbers(deal) || dealBreakdown(deal, s));
 /** The {{tokens}} a deal fills in. {{address}} is the full line (street, city, state) and falls back to just city and state until you have a street address. */
 /** The deal's 5-digit zip code, read from the end of its address ("6233 N Bouvier St, Philadelphia, PA 19141"), or ''. */
 const dealZip = (deal) => (String(deal?.address || '').trim().match(/\b(\d{5})(?:-\d{4})?$/) || [])[1] || '';
-function dealTokens(deal, s) {
+function dealTokens(deal, s, kind = 'first') {
   const place = [deal.city, deal.state].filter(Boolean).join(', ');
   return {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', zip: dealZip(deal), county: deal.county || '',
-    price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal),
+    price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
     type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
@@ -1168,7 +1180,13 @@ function fillDeal(text, deal, s, kind = 'first') {
   const zip = dealZip(deal);
   if (!zip) text = String(text).replace(/[ \t]*\{\{zip\}\}/g, '');                // no zip on the deal: the word and the space before it disappear
   if (zip && !/\{\{zip\}\}/.test(text) && !text.includes(zip)) text = String(text).replace(/\{\{city\}\},\s*\{\{state\}\}/, '$& {{zip}}');
-  let out = fillTokens(text, dealTokens(deal, s));
+  // RULE: the follow-up always gives the deal's full street address when the source has one, even in a template without {{extras}} or {{address}}. Before 'Full details:' (or the closing line).
+  const fa = dealFullAddress(deal);
+  if (kind === 'follow' && fa && !/\{\{(extras|address)\}\}/.test(text) && !String(text).includes(deal.address)) {
+    const t = String(text), i = t.search(/Full details:|Let us know if you are interested/i);
+    text = i >= 0 ? t.slice(0, i).trimEnd() + '\n\nAddress: ' + fa + '\n\n' + t.slice(i) : t.trimEnd() + '\n\nAddress: ' + fa;
+  }
+  let out = fillTokens(text, dealTokens(deal, s, kind));
   if (hasFigures(deal, s) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal, s)].some((f) => f && out.includes(f))) out += '\n\n' + DISCLAIMER;
   return out;
 }
@@ -1806,6 +1824,13 @@ const ROUTES = [
     for (const d of want) if (!have.has(d)) await setDealMember(env, d, cid, true);
     for (const d of have) if (!want.has(d)) await setDealMember(env, d, cid, false);
     return { deal_ids: await dealsOf(env, cid) };
+  }],
+  // Put someone back on texts after a mistake (a heart reaction read as STOP, a wrong STOP...). Clears our do-not-text flags; the carrier's own block (if they really texted STOP to the carrier) still shows when a text fails.
+  ['POST', /^\/contacts\/(\d+)\/opt-in$/, async ({ env, args }) => {
+    const c = await getContact(env, args[0]);
+    const note = `${new Date().toISOString().slice(0, 10)}: put back on texts by you${c.sms_opt_out || c.dnc ? ' (was opted out)' : ''}.`;
+    await run(env, "UPDATE contacts SET sms_opt_out = 0, dnc = 0, status = CASE WHEN status = 'dnc' THEN 'contacted' ELSE status END, notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE id = ?", note, note, Date.now(), c.id);
+    return contactOut(await getContact(env, c.id));
   }],
   ['PUT', /^\/contacts\/(\d+)\/list$/, async ({ env, args, body }) => setList(env, args[0], String(body.list || ''))],
   ['POST', /^\/contacts\/(\d+)\/read$/, async ({ env, args }) => { await run(env, 'UPDATE contacts SET unread = 0 WHERE id = ?', Number(args[0])); return { ok: true }; }],
