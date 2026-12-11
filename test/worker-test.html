@@ -233,6 +233,76 @@ try {
     const again = await call('POST', `/contacts/${c2.id}/opt-in`, {});
     t('put back on texts twice is harmless', again.data.sms_opt_out === 0 && again.data.dnc === 0, again.data);
   }
+  // "No" / "No thanks" are about one deal, never an opt-out
+  for (const msg of ['No', 'No thanks', 'No thank you', 'no', 'Not interested', 'Pass on this one']) {
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts', { phone: ph, first_name: 'Nope' + k });
+    await be.webhook('/hook/sms', { From: ph, Body: msg, MessageSid: 'SMno' + k });
+    const c = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t(`"${msg}" is not an opt-out (only this deal)`, c.dnc === 0 && c.sms_opt_out === 0 && c.status !== 'dnc', c);
+    k++;
+  }
+  // a picture or video they text us is kept and shown, not lost as "[media message]"
+  {
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts', { phone: ph, first_name: 'Pic' + k });
+    await be.webhook('/hook/sms', { From: ph, Body: '', NumMedia: '2', MediaUrl0: 'https://api.example.com/pic1.jpg', MediaContentType0: 'image/jpeg', MediaUrl1: 'https://api.example.com/clip.mp4', MediaContentType1: 'video/mp4', MessageSid: 'SMmedia' + k });
+    const c = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    const thread = (await call('GET', `/contacts/${c.id}/messages`)).data.messages;
+    const items = JSON.parse(thread.find((m) => m.direction === 'in')?.media || '[]');
+    t('a texted picture and video are saved with a private link token and type', items.length === 2 && items[0].k.length === 24 && items[0].t === 'image/jpeg' && items[1].t === 'video/mp4' && items[0].u === 'https://api.example.com/pic1.jpg', thread);
+    const bad = await fetch(WORKER_ORIGIN + '/mm/' + '0'.repeat(24));
+    t('a made-up picture link is not found', bad.status === 404, bad.status);
+    k++;
+  }
+  // buy box: what a buyer asks for is remembered, tagged, and matched; the value of what they own goes in the note
+  {
+    const ph = `+1415555${String(9100 + k)}`;
+    await call('POST', '/contacts/import', { contacts: [{ phone: ph, first_name: 'Boxy', last_name: 'Buyer', buy_address: '5919 Belmar Ter', buy_city: 'Philadelphia', buy_state: 'PA', buy_type: 'Town Home', buy_price: 95000, buy_value: '$96,212', buy_date: '2026-03-02' }] });
+    const c0 = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t('import keeps the value of the property they own (AVM)', c0.buy_value === 96212, c0);
+    await be.webhook('/hook/sms', { From: ph, Body: 'Multi family please ', MessageSid: 'SMbox' + k });
+    const c1 = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t('"Multi family please" fills the buy box, adds the tag, moves them to Responsive Buyer and notes what they own',
+      /multifamily \(likely 2-4 units\)/.test(c1.buy_box) && c1.tags.includes('wants-multifamily') && c1.status === 'responsive_buyer' && /\$96,212 \(AVM\)/.test(c1.notes) && /bought for \$95,000/.test(c1.notes) && c1.sms_opt_out === 0, c1);
+    await be.webhook('/hook/sms', { From: ph, Body: 'Multi family please ', MessageSid: 'SMbox2' + k });
+    const c2 = (await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0];
+    t('asking twice does not repeat the note', c2.notes === c1.notes && c2.buy_box === c1.buy_box, c2);
+    await be.webhook('/hook/sms', { From: ph, Body: "We don't buy land", MessageSid: 'SMbox3' + k });
+    t('saying no to a kind of property does not add it to the buy box', !/land/.test((await call('GET', `/contacts?q=${ph.slice(-4)}`)).data.contacts[0].buy_box));
+    const lst = await call('PUT', `/contacts/${c1.id}/list`, { list: 'responsive_buyer' });
+    t('Responsive Buyer is a list you can put someone on', lst.data.status === 'responsive_buyer', lst.data);
+    k++;
+  }
+  // snippets
+  {
+    const before = (await call('GET', '/snippets')).data;
+    t('snippets start with a few ready-made ones', before.length >= 3 && before.some((x) => /follow-up/i.test(x.name)), before);
+    const made = await call('POST', '/snippets', { name: 'Test snippet', body: 'Hi {{first_name}}, about the {{type}} in {{city}}, {{state}}.' });
+    t('a snippet can be saved', made.data.id > 0 && made.data.name === 'Test snippet', made.data);
+    const who = (await call('GET', '/contacts?q=Boxy')).data.contacts[0];
+    const dnew = await call('POST', '/deals', { name: 'Snippet test deal' });
+    await call('PUT', `/deals/${dnew.data.id}`, { city: 'Duck', state: 'nc', address: '12 Main St, Duck, NC 27949', price: 200000, arv: 300000, rehab: 40000, asset_type: 'SFH', link: 'https://sendmybuyer.com/deals/snip.html' });
+    const d = { id: dnew.data.id };
+    const r = await call('POST', '/snippets/render', { id: made.data.id, contact_id: who.id, deal_id: d.id });
+    t('a snippet is filled in with their name and the deal (zip included)', /^Hi Boxy, about the .* in Duck, NC 27949\./.test(r.data.text), r.data);
+    const fu = (await call('GET', '/snippets')).data.find((x) => /Deal follow-up/.test(x.name));
+    const r2 = await call('POST', '/snippets/render', { id: fu.id, contact_id: who.id, deal_id: d.id });
+    t('the follow-up snippet gives the full address and the opt-out line', /Address: 12 Main St, Duck, NC 27949/.test(r2.data.text) && /QUIT to opt out/.test(r2.data.text), r2.data.text);
+    const noDeal = await call('POST', '/snippets/render', { id: made.data.id, contact_id: who.id });
+    t('a deal snippet with no deal asks you to pick one', noDeal.status === 400 || noDeal.ok === false, noDeal);
+    await call('PUT', `/snippets/${made.data.id}`, { name: 'Renamed', body: 'Hello {{first_name}}' });
+    t('a snippet can be edited', (await call('GET', '/snippets')).data.some((x) => x.name === 'Renamed'));
+    await call('DELETE', `/snippets/${made.data.id}`);
+    t('a snippet can be deleted', !(await call('GET', '/snippets')).data.some((x) => x.id === made.data.id));
+  }
+  // inbox search reads what was said
+  {
+    const hitRows = (await call('GET', '/conversations?q=multi%20family')).data;
+    t('inbox search finds a conversation by what was said', hitRows.length >= 1 && hitRows.every((r) => /multi family/i.test(r.hit || '') || /multi family/i.test(r.last_body || '')), hitRows.map((r) => r.hit));
+    const all = (await call('GET', '/conversations')).data;
+    t('with no search the inbox lists everyone as before', all.length >= hitRows.length && all.length > 1, all.length);
+  }
   hook = await be.webhook('/hook/sms', { From: '+14155550102', Body: 'yes', MessageSid: 'SMin2b' });
   t('a later YES does not lift our own do-not-text list', (await call('GET', '/contacts?q=0102')).data.contacts[0].dnc === 1);
   r = await call('POST', `/contacts/${bob.id}/messages`, { body: 'hello' });

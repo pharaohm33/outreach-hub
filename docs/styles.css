@@ -101,6 +101,7 @@ tbody tr.click:hover { background: var(--panel-2); }
 .badge.s-buyer_interested, .badge.s-offer_accepted, .badge.s-closed { background: var(--good-soft); color: var(--good); }
 .badge.s-negotiation, .badge.s-under_contract { background: var(--warn-soft); color: var(--warn); }
 .badge.s-non_responsive_buyer { background: var(--panel-2); color: var(--muted); }
+.badge.s-responsive_buyer { background: var(--accent-soft, var(--panel-2)); color: var(--accent, var(--text)); }
 .thread-head select.list-pick { width: auto; max-width: 190px; padding: 6px 8px; font-size: 13px; }
 .conv .list-tag { margin-top: 3px; }
 .badge.s-voicemailed, .badge.s-attempted { background: var(--brand-soft); color: var(--brand); }

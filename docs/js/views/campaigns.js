@@ -1,7 +1,7 @@
 import { get, post, put, qs } from '../api.js';
 import { SORTS, savedSort, saveSort, sortDeals, dealBrief, filterDeals, placeSelectHtml } from '../dealsort.js';
 import { stateOfNumber } from '../areacodes.js';
-import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, STATUS_LABELS } from '../util.js';
+import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, modal, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer;
 const UNITS = [[1, 'minutes'], [60, 'hours'], [1440, 'days']];
@@ -20,6 +20,57 @@ function readFollowups(root) {
   }));
 }
 const fmtSpan = (sec) => (sec < 90 ? `${Math.round(sec)} seconds` : sec < 5400 ? `${Math.round(sec / 60)} minutes` : `${(sec / 3600).toFixed(1)} hours`);
+
+/** Everything a running or paused campaign is using right now, loaded fresh from the hub, and the parts you can change while it keeps going. */
+async function openSettings(id) {
+  const d = await get(`/campaigns/${id}/settings`);
+  const c = d.campaign, g = d.global, dl = d.deal;
+  const hm = (n) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
+  const toMin = (v) => { const [h, mi] = String(v).split(':').map(Number); return (h || 0) * 60 + (mi || 0); };
+  const from = c.from_number ? (c.from_number === 'rotate' ? 'rotate' : c.from_number === 'deal' ? 'deal' : c.from_number) : '';
+  const m = modal({
+    title: `Settings in use: ${c.name}`, wide: true,
+    body: `<div class="card" style="padding:10px;background:var(--panel-2);margin-bottom:10px"><div class="small">
+        <strong>${esc(c.status)}</strong> &middot; ${d.counts.sent} sent, ${d.counts.queued} waiting, ${d.counts.failed} failed of ${c.total}
+        ${dl ? `<br><strong>Deal:</strong> ${esc(dl.name)}${dl.address ? ' &middot; ' + esc(dl.address) : ''}${dl.offer_deadline ? ' &middot; offers due ' + esc(dl.offer_deadline) : ''}` : ''}
+        ${d.followups.length ? `<br><strong>Timed follow-ups:</strong> ${d.followups.length} (not editable here)` : ''}</div></div>
+      <label>First text <small>Changes the ${d.counts.queued} texts still waiting. The ${d.counts.sent} already sent are not changed. The deal's zip, deadline and opt-out line are added automatically.</small>
+        <textarea id="cs-body" rows="9">${esc(c.body)}</textarea></label>
+      <div class="field-row"><label>When a buyer replies
+          <select id="cs-mode"><option value="off" ${c.reply_mode === 'off' ? 'selected' : ''}>Do nothing</option><option value="manual" ${c.reply_mode === 'manual' ? 'selected' : ''}>Draft the follow-up for me to approve</option><option value="auto" ${c.reply_mode === 'auto' ? 'selected' : ''}>Send the follow-up by itself on a clear yes</option></select></label>
+        <label>Seconds between texts <small>Drip. Re-spaces the waiting texts from now.</small><input id="cs-drip" type="number" min="0" value="${c.drip_seconds}"></label></div>
+      <label>Follow-up text <small>Goes out when a buyer asks for details. It includes the full address, the deadline and the opt-out line automatically.</small>
+        <textarea id="cs-reply" rows="8">${esc(c.reply_body)}</textarea></label>
+      <label>Send from <small>Leave empty for your default number (${esc(g.default_from_number || 'none set')}). Or: rotate, deal, or numbers like +12525551234 separated by commas.</small><input id="cs-from" value="${esc(from)}"></label>
+      <label class="inline"><input type="checkbox" id="cs-stop" ${c.stop_on_reply ? 'checked' : ''}> Stop timed follow-ups to anyone who replies</label>
+      <div class="card" style="padding:10px;margin-top:12px"><strong class="small">Sending hours (applies to every deal campaign)</strong>
+        <div class="row" style="margin-top:6px"><label class="inline"><input type="checkbox" id="cs-hours" ${g.deal_hours ? 'checked' : ''}> Only send ${hm(g.deal_window_start)} to ${hm(g.deal_window_end)} in the deal's local time</label></div>
+        <div class="row" style="margin-top:6px"><label class="inline">From <input type="time" id="cs-ws" value="${hm(g.deal_window_start)}"></label><label class="inline">to <input type="time" id="cs-we" value="${hm(g.deal_window_end)}"></label></div>
+        <div class="muted small" style="margin-top:6px">Also in use: up to ${g.sms_per_minute} texts a minute, timezone ${esc(g.timezone || 'default')}, opt-out line ${g.append_footer ? '"' + esc(g.sms_footer) + '"' : 'off'}, deadline line ${g.deadline_cta ? 'on' : 'off'}.</div></div>`,
+    actions: [{ label: 'Save changes', kind: 'primary', onClick: async () => {
+      const body = {};
+      const v = (sel) => m.$(sel).value;
+      if (v('#cs-body').trim() !== c.body.trim()) body.body = v('#cs-body');
+      if (v('#cs-mode') !== c.reply_mode) body.reply_mode = v('#cs-mode');
+      if (v('#cs-reply').trim() !== (c.reply_body || '').trim()) body.reply_body = v('#cs-reply');
+      if (Number(v('#cs-drip')) !== Number(c.drip_seconds)) body.drip_seconds = Number(v('#cs-drip'));
+      if (v('#cs-from').trim() !== from) body.from_number = v('#cs-from').trim();
+      if (m.$('#cs-stop').checked !== c.stop_on_reply) body.stop_on_reply = m.$('#cs-stop').checked;
+      if ('reply_mode' in body || 'reply_body' in body) { body.reply_mode = body.reply_mode ?? c.reply_mode; body.reply_body = body.reply_body ?? c.reply_body; }
+      const gl = {};
+      if (m.$('#cs-hours').checked !== g.deal_hours) gl.deal_hours = m.$('#cs-hours').checked;
+      if (toMin(v('#cs-ws')) !== g.deal_window_start) gl.deal_window_start = toMin(v('#cs-ws'));
+      if (toMin(v('#cs-we')) !== g.deal_window_end) gl.deal_window_end = toMin(v('#cs-we'));
+      try {
+        let r = null;
+        if (Object.keys(gl).length) await put('/settings', gl);
+        if (Object.keys(body).length) r = await put(`/campaigns/${id}`, body);
+        toast(Object.keys(body).length || Object.keys(gl).length ? `Saved${r && 'body' in body ? `. ${r.queued_texts_updated} waiting texts updated` : ''}` : 'Nothing changed', 'success');
+        await loadList();
+      } catch (err) { toast(err.message, 'error'); return false; }
+    } }, { label: 'Close' }],
+  });
+}
 
 const STATUS_BADGE = { running: 'green', paused: '', done: '', cancelled: 'red' };
 
@@ -161,6 +212,7 @@ async function loadList() {
       <div class="progress" title="${c.sent} sent, ${c.queued} queued, ${c.failed} failed"><i style="width:${pct(c.sent)}%"></i><i class="f" style="width:${pct(c.failed)}%"></i><i class="q" style="width:${pct(c.queued)}%"></i></div>
       <div class="row small muted" style="margin-top:8px"><span>${c.total} total</span><span>${c.sent} sent</span><span>${c.delivered} delivered</span><span>${c.queued} waiting</span><span>${c.failed} failed</span>${c.followup_count ? `<span>${c.followups_sent} follow-ups sent</span><span>${c.followups_waiting} scheduled</span>` : ''}<span><strong>${c.replies} replied</strong></span>
         <span class="spacer"></span>
+        ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm" data-act="settings" data-id="${c.id}">Settings in use</button>` : ''}
         ${c.status === 'running' ? `<button class="btn sm" data-act="pause" data-id="${c.id}">Pause</button>` : ''}
         ${c.status === 'paused' ? `<button class="btn sm" data-act="resume" data-id="${c.id}">Resume</button>` : ''}
         ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm danger" data-act="cancel" data-id="${c.id}">Cancel</button>` : ''}</div>
@@ -308,6 +360,8 @@ export default {
           const r2 = await post('/sms/process');
           toast(r2.skipped ? ({ outside_hours: 'Outside your sending hours, nothing sent', no_sender: 'Choose your SignalWire number in Settings first' }[r2.skipped]) : `${r2.sent} sent${r2.failed ? `, ${r2.failed} failed` : ''}`);
           await loadList();
+        } else if (act === 'settings') {
+          await openSettings(Number(b.dataset.id));
         } else if (['pause', 'resume', 'cancel'].includes(act)) {
           if (act === 'cancel' && !(await confirmDialog('Cancel campaign?', 'Texts that have not been sent yet will be dropped.', 'Cancel campaign', true))) return;
           await post(`/campaigns/${b.dataset.id}/${act}`);

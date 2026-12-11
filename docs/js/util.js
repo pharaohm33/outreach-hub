@@ -176,10 +176,10 @@ export const TIMEZONES = ['America/New_York', 'America/Chicago', 'America/Denver
 export const STATUS_LABELS = {
   new: 'New', attempted: 'Attempted', voicemailed: 'Voicemail left', contacted: 'Contacted', interested: 'Interested',
   not_interested: 'Not interested', callback: 'Call back', wrong_number: 'Wrong number', bad_number: 'Bad number (undeliverable)', dnc: 'Do not call',
-  non_responsive_buyer: 'Non-Responsive Buyer', buyer_interested: 'Buyer Interested', negotiation: 'Negotiation',
+  non_responsive_buyer: 'Non-Responsive Buyer', responsive_buyer: 'Responsive Buyer', buyer_interested: 'Buyer Interested', negotiation: 'Negotiation',
   offer_accepted: 'Offer Accepted (Verbally)', under_contract: 'Under Contract', closed: 'Closed',
 };
 /** The lists a text conversation can be put on, in pipeline order. "Not interested" deliberately has no list. */
-export const LISTS = ['dnc', 'non_responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed'];
+export const LISTS = ['dnc', 'non_responsive_buyer', 'responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed'];
 export const listOptions = (cur) => `<option value="">No list</option>${LISTS.map((k) => `<option value="${k}" ${k === cur ? 'selected' : ''}>${STATUS_LABELS[k]}</option>`).join('')}`;
 export const statusBadge = (s) => `<span class="badge s-${esc(s)}">${esc(STATUS_LABELS[s] || s)}</span>`;

@@ -1,4 +1,4 @@
-import { get, post, put, qs } from '../api.js';
+import { get, post, put, qs, workerUrl, api } from '../api.js';
 import { $, esc, fmtPhone, fullName, initials, timeAgo, fmtDateTime, modal, toast, smsInfo, statusBadge, listOptions, LISTS, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer, composeDraft = '';
@@ -13,12 +13,13 @@ function renderList() {
   const el = $('#convs', root);
   if (!el) return;
   const q = st.filter.toLowerCase();
-  const list = st.convs.filter((c) => (!q || (fullName(c) + c.phone).toLowerCase().includes(q)) && (!st.list || (st.list === 'none' ? !LISTS.includes(c.status) : c.status === st.list)));
+  const hits = st.hits || new Map();
+  const list = st.convs.filter((c) => (!q || (fullName(c) + c.phone).toLowerCase().includes(q) || hits.has(c.id)) && (!st.list || (st.list === 'none' ? !LISTS.includes(c.status) : c.status === st.list)));
   el.innerHTML = list.length ? list.map((c) => `
     <div class="conv ${c.id === st.active ? 'active' : ''} ${c.unread ? 'unread' : ''}" data-id="${c.id}">
       <span class="avatar">${esc(initials(c))}</span>
       <div class="meta"><div class="top"><span class="name">${esc(fullName(c))}</span><span class="muted small">${timeAgo(c.last_message_at)}</span></div>
-      <div class="last">${c.last_dir === 'out' ? 'You: ' : ''}${esc(c.last_body || '')}</div>${LISTS.includes(c.status) ? `<div class="list-tag">${statusBadge(c.status)}</div>` : ''}</div>
+      <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) ? `<div class="list-tag">${statusBadge(c.status)}</div>` : ''}</div>
       ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}</div>`).join('')
     : `<div class="empty">${q || st.list ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
 }
@@ -55,6 +56,90 @@ async function markAllRead(btn) {
   } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
 }
 /** Closes the conversation (otherwise opening it would mark it read again) and puts it back as unread. */
+/** Pictures and videos a buyer texted: shown small, tap to open full size. The file is served by your Worker through a long private link. */
+function mediaHtml(raw) {
+  let items = [];
+  try { items = JSON.parse(raw) || []; } catch { items = []; }
+  return items.map((x) => {
+    const u = `${workerUrl()}/mm/${encodeURIComponent(x.k)}`;
+    return /^image\//i.test(x.t || '') || !x.t ? `<a href="${u}" target="_blank" rel="noopener"><img src="${u}" alt="Picture they sent" style="max-width:240px;max-height:240px;border-radius:8px;display:block;margin-bottom:4px"></a>`
+      : `<a href="${u}" target="_blank" rel="noopener">Open ${esc(String(x.t).split('/')[0] || 'attachment')} they sent</a><br>`;
+  }).join('');
+}
+/** Searches what was said (not just names and numbers) on the Worker, a moment after you stop typing. */
+let searchTimer, searchSeq = 0;
+function searchMessages() {
+  clearTimeout(searchTimer);
+  const q = st.filter.trim();
+  if (q.length < 2) { st.hits = new Map(); renderList(); return; }
+  const seq = ++searchSeq;
+  searchTimer = setTimeout(async () => {
+    try {
+      const rows = await get('/conversations' + qs({ q }));
+      if (seq !== searchSeq) return;
+      st.hits = new Map(rows.map((r) => [r.id, r.hit || '']));
+      for (const r of rows) if (!st.convs.some((c) => c.id === r.id)) st.convs.push(r);
+      renderList();
+    } catch { /* the local name/number filter still works */ }
+  }, 250);
+}
+
+/** Snippets: saved messages (like GoHighLevel). Click one and it is filled in for this buyer (their name, and the deal's words, zip, full address and deadline) and put in the text box for you to read and send. */
+async function openSnippets() {
+  if (!st.thread) return;
+  const contactId = st.active;
+  let snippets = await get('/snippets');
+  let dealId = '';
+  const m = modal({ title: 'Snippets', wide: true, body: '<div id="sn-body"></div>', actions: [{ label: 'Close' }] });
+  const box = m.$('#sn-body');
+  const draw = () => {
+    box.innerHTML = `<div class="muted small" style="margin-bottom:8px">Pick one to put it in the text box (nothing is sent). It fills in their name and, for a deal, the deal's details.</div>
+      <label class="small">Deal <select id="sn-deal"><option value="">Their deal (automatic)</option></select></label>
+      <div id="sn-list" style="margin-top:8px">${snippets.map((x) => `<div class="card" style="padding:10px;margin-bottom:8px">
+        <div class="row"><strong>${esc(x.name)}</strong><span class="spacer"></span>
+          <button class="btn sm primary" data-use="${x.id}">Use</button><button class="btn sm" data-edit="${x.id}">Edit</button><button class="btn sm danger" data-del="${x.id}">Delete</button></div>
+        <div class="muted small" style="white-space:pre-wrap;margin-top:6px;max-height:84px;overflow:hidden">${esc(x.body)}</div></div>`).join('') || '<div class="empty">No snippets yet.</div>'}</div>
+      <div class="card" style="padding:10px"><strong class="small">New snippet</strong>
+        <input id="sn-name" placeholder="Name, e.g. Follow-up with address" style="margin:6px 0">
+        <textarea id="sn-text" rows="4" placeholder="Hi {{first_name}}, ... You can use {{first_name}}, {{type}}, {{city}}, {{state}}, {{zip}}, {{price}}, {{arv}}, {{rehab}}, {{numbers}}, {{extras}}, {{link}}"></textarea>
+        <div class="row" style="margin-top:6px"><button class="btn sm primary" data-save>Save snippet</button></div></div>`;
+    get('/deals').then((ds) => {
+      const sel = m.$('#sn-deal');
+      if (!sel) return;
+      sel.insertAdjacentHTML('beforeend', ds.filter((d) => d.status === 'active').map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join(''));
+      sel.value = dealId; sel.onchange = () => { dealId = sel.value; };
+    }).catch(() => {});
+  };
+  draw();
+  box.onclick = async (e) => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    try {
+      if (b.dataset.use) {
+        const r = await post('/snippets/render', { id: Number(b.dataset.use), contact_id: contactId, deal_id: dealId ? Number(dealId) : undefined });
+        const ta = $('#body', root);
+        ta.value = r.text; updateSeg(); ta.focus();
+        if (r.deal) toast(`Filled in for ${r.deal.name}. Read it, then press Send.`, 'success');
+        if (r.warnings?.length) toast(r.warnings[0], 'info');
+        m.close();
+      } else if (b.dataset.del) {
+        if (!confirm('Delete this snippet?')) return;
+        await api('DELETE', `/snippets/${b.dataset.del}`);
+        snippets = await get('/snippets'); draw();
+      } else if (b.dataset.edit) {
+        const x = snippets.find((q) => String(q.id) === b.dataset.edit);
+        m.$('#sn-name').value = x.name; m.$('#sn-text').value = x.body; m.$('[data-save]').dataset.save = String(x.id);
+        m.$('[data-save]').textContent = 'Save changes';
+      } else if ('save' in b.dataset) {
+        const name = m.$('#sn-name').value.trim(), text = m.$('#sn-text').value.trim();
+        if (!name || !text) { toast('Give it a name and a message', 'error'); return; }
+        if (b.dataset.save) await put(`/snippets/${b.dataset.save}`, { name, body: text }); else await post('/snippets', { name, body: text });
+        snippets = await get('/snippets'); draw();
+      }
+    } catch (err) { toast(err.message, 'error'); }
+  };
+}
+
 async function putBack() {
   const id = st.active;
   if (!id || !confirm('Put this person back on texts? Do this only if they did not really ask us to stop (a heart or thumbs up reaction is not a stop).')) return;
@@ -107,11 +192,12 @@ function renderThread(keepScroll) {
       <button class="btn sm" data-act="call" ${c.dnc ? 'disabled' : ''}>Call</button>
     </div>
     <div class="msgs">${messages.length ? messages.map((m) => `
-      <div class="msg ${m.direction === 'out' ? 'out' : ''} ${m.status === 'failed' || m.status === 'undelivered' ? 'failed' : ''}">${esc(m.body)}
+      <div class="msg ${m.direction === 'out' ? 'out' : ''} ${m.status === 'failed' || m.status === 'undelivered' ? 'failed' : ''}">${m.media ? mediaHtml(m.media) : ''}${m.media && m.body === '[media message]' ? '' : esc(m.body)}
         <div class="when">${fmtDateTime(m.created_at)}${statusMark(m)}</div></div>`).join('') : '<div class="empty" style="margin:auto">No messages yet. Say hello below.</div>'}</div>
     <div class="composer">
-      <div style="flex:1"><textarea id="body" rows="1" placeholder="${c.sms_opt_out ? 'This contact opted out of texts' : (window.matchMedia('(max-width: 900px)').matches ? 'Write a message' : 'Write a message (Enter to send, Shift+Enter for a new line)')}" ${c.sms_opt_out ? 'disabled' : ''}></textarea>
+      <div style="flex:1"><textarea id="body" rows="1" placeholder="${c.sms_opt_out ? 'This contact opted out of texts' : (window.matchMedia('(max-width: 900px)').matches ? 'Write a message' : 'Write a message (Enter makes a new line; press Send to send)')}" ${c.sms_opt_out ? 'disabled' : ''}></textarea>
         <div class="muted small" id="seg"></div></div>
+      <button class="btn" data-act="snippets" title="Saved messages you drop in with one click">Snippets</button>
       <button class="btn primary" data-act="send" ${c.sms_opt_out ? 'disabled' : ''}>Send</button>
     </div>`;
   const ta = $('#body', el);
@@ -197,7 +283,7 @@ export default {
     root.innerHTML = `
       <div class="page-head"><div><h1>Inbox</h1><div class="sub">Two-way texting with your contacts</div></div><button class="btn primary" data-act="new">New message</button></div>
       <div class="card flush"><div class="split">
-        <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search conversations" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
+        <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search names, numbers and messages" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
           <select id="list-filter" style="margin-top:8px" aria-label="Show a list"><option value="">All conversations</option><option value="none">No list</option>${LISTS.map((k) => `<option value="${k}">${STATUS_LABELS[k]}</option>`).join('')}</select></div><div id="convs"></div></div>
         <div class="thread" id="thread"></div>
       </div></div>`;
@@ -211,6 +297,7 @@ export default {
       else if (b.dataset.act === 'deals') pickDeals();
       else if (b.dataset.act === 'read-all') markAllRead(b);
       else if (b.dataset.act === 'unread') markUnread();
+      else if (b.dataset.act === 'snippets') openSnippets();
       else if (b.dataset.act === 'optin') putBack();
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
@@ -232,10 +319,10 @@ export default {
     };
     root.oninput = (e) => {
       if (e.target.id === 'body') updateSeg();
-      else if (e.target.id === 'filter') { st.filter = e.target.value; renderList(); }
+      else if (e.target.id === 'filter') { st.filter = e.target.value; renderList(); searchMessages(); }
     };
     root.onkeydown = (e) => {
-      if (e.target.id === 'body' && e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
+      // Enter makes a new line; a text only goes out when you press the Send button
     };
     renderThread();
     await loadConvs();

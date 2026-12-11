@@ -133,9 +133,10 @@ const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString
 /** At the top of a contact: the deals they are on and the property they last bought (what buyer matching uses). */
 function contactSummary(c) {
   if (!c.id) return '';
-  const bought = [c.buy_address, [c.buy_city, c.buy_state].filter(Boolean).join(', '), c.buy_county ? c.buy_county + ' County' : '', c.buy_type, money(c.buy_price), c.buy_date ? 'on ' + c.buy_date : ''].filter(Boolean).join(' · ');
+  const bought = [c.buy_address, [c.buy_city, c.buy_state].filter(Boolean).join(', '), c.buy_county ? c.buy_county + ' County' : '', c.buy_type, money(c.buy_price), c.buy_date ? 'on ' + c.buy_date : '', c.buy_value > 0 ? 'worth about ' + money(c.buy_value) + ' (AVM)' : ''].filter(Boolean).join(' · ');
   return `<div class="card" style="padding:10px 12px;margin-bottom:12px;background:var(--panel-2)">
     <div class="small"><strong>Deals:</strong> ${dealChips(c) || '<span class="muted">not on any deal yet</span>'}</div>
+    ${c.buy_box ? `<div class="small" style="margin-top:4px"><strong>Buy box:</strong> ${esc(c.buy_box)}</div>` : ''}
     <div class="small" style="margin-top:4px"><strong>Last bought:</strong> ${bought ? esc(bought) : '<span class="muted">nothing on file</span>'}</div></div>`;
 }
 
@@ -146,6 +147,7 @@ function contactForm(c = {}) {
     <div class="field-row"><label>Company<input name="company" value="${esc(c.company)}"></label>
       ${c.id ? `<label>Status<select name="status">${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${k === c.status ? 'selected' : ''}>${v}</option>`).join('')}</select></label>` : ''}</div>
     <label>Other numbers <small>Optional, comma separated. Only the main number above is texted and called.</small><input name="alt_phones" value="${esc((c.alt_phones || []).join(', '))}"></label>
+    <label>Buy box <small>What they told us they want, e.g. multifamily 1-4 units, up to $300,000. Buyers who asked for a kind of property are only matched to that kind.</small><input name="buy_box" value="${esc(c.buy_box)}"></label>
     <label>Tags <small>Comma separated, e.g. subscriber, webinar</small><input name="tags" value="${esc((c.tags || []).join(', '))}"></label>
     <label>Notes<textarea name="notes">${esc(c.notes)}</textarea></label>
     ${c.id ? `<div class="row"><label class="inline"><input type="checkbox" name="sms_opt_out" ${c.sms_opt_out ? 'checked' : ''}> Opted out of texts</label>
@@ -154,7 +156,7 @@ function contactForm(c = {}) {
 function readForm(m) {
   const g = (n) => m.el.querySelector(`[name=${n}]`);
   const out = { first_name: g('first_name').value.trim(), last_name: g('last_name').value.trim(), phone: g('phone').value.trim(), email: g('email').value.trim(),
-    company: g('company').value.trim(), notes: g('notes').value, alt_phones: g('alt_phones').value.split(',').map((x) => x.trim()).filter(Boolean), tags: g('tags').value.split(',').map((x) => x.trim()).filter(Boolean) };
+    company: g('company').value.trim(), notes: g('notes').value, buy_box: g('buy_box').value.trim(), alt_phones: g('alt_phones').value.split(',').map((x) => x.trim()).filter(Boolean), tags: g('tags').value.split(',').map((x) => x.trim()).filter(Boolean) };
   if (g('status')) out.status = g('status').value;
   if (g('sms_opt_out')) { out.sms_opt_out = g('sms_opt_out').checked; out.dnc = g('dnc').checked; }
   return out;

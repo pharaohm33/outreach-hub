@@ -74,6 +74,9 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS number_rules (
     phone TEXT PRIMARY KEY, mode TEXT NOT NULL DEFAULT 'general', deal_id INTEGER)`,
+  // quick saved messages you drop into a text with one click (like GoHighLevel snippets); {{first_name}} and the deal words fill in
+  `CREATE TABLE IF NOT EXISTS snippets (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS recordings (
     id TEXT PRIMARY KEY, name TEXT NOT NULL, mime TEXT NOT NULL, seconds REAL NOT NULL DEFAULT 0,
     data TEXT NOT NULL, created_at INTEGER NOT NULL)`,
@@ -97,6 +100,8 @@ const COLUMNS = [
   ['contacts', 'alt_phones', "TEXT NOT NULL DEFAULT ''"],
   ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
+  ['contacts', 'buy_box', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_value', 'REAL NOT NULL DEFAULT 0'], // what they told us they want ("multifamily (2-4 units)"), and what the property they own is worth (AVM)
+  ['messages', 'media', "TEXT NOT NULL DEFAULT ''"],        // pictures/videos a buyer texted us (MMS): JSON [{k: token, u: where SignalWire keeps it, t: type}]
   ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
   ['campaigns', 'from_number', "TEXT NOT NULL DEFAULT ''"], // which of your numbers a campaign sends from ('' = the default number)
   ['contacts', 'sender', "TEXT NOT NULL DEFAULT ''"], // the number of yours this person last texted or was texted from, so replies come from the same number
@@ -129,6 +134,7 @@ const DEFAULTS = {
   deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\n{{extras}}\n\nFull details:\n{{link}}\n\nLet us know if you are interested.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   sms_rate_est: 0.0085, deepseek_in_per_m: 0.28, deepseek_out_per_m: 0.42, // dollars: a text's estimated cost when SignalWire has not priced it yet; DeepSeek's price per million input / output tokens (change them if the prices change)
+  snippets_seeded: false,
   deadline_cta: true, // deal texts mention the offer deadline (and ask for a 'More Info' reply in the first text) when the deal has one
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
@@ -147,7 +153,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -288,6 +294,26 @@ function swHost(env) {
   const h = String(env.SIGNALWIRE_SPACE).trim().replace(/^https?:\/\//, '').replace(/\/.*$/, '');
   return h.includes('.') ? h : `${h}.signalwire.com`;
 }
+/** Pictures and videos in an inbound text (MMS), as stored JSON: a token for our own /mm/ link, where SignalWire keeps the file, and its type. '' when there is none. */
+const randTok = () => [...crypto.getRandomValues(new Uint8Array(12))].map((b) => b.toString(16).padStart(2, '0')).join('');
+function mediaFromParams(params) {
+  const out = [];
+  for (let i = 0; i < Math.min(Number(params.NumMedia) || 0, 10); i++) {
+    const u = String(params['MediaUrl' + i] || '');
+    if (/^https:\/\//.test(u)) out.push({ k: randTok(), u, t: String(params['MediaContentType' + i] || '') });
+  }
+  return out.length ? JSON.stringify(out) : '';
+}
+/** An older "[media message]" that was saved without its files: ask SignalWire for them now and keep them. */
+async function backfillMedia(env, m) {
+  if (m.direction !== 'in' || m.media || !m.provider_sid || !/^\[media message\]$/.test(m.body || '')) return m;
+  try {
+    const d = await sw(env, 'GET', `/Messages/${encodeURIComponent(m.provider_sid)}/Media.json`);
+    const out = (d.media_list || d.media || []).slice(0, 10).map((x) => ({ k: randTok(), u: `https://${swHost(env)}${String(x.uri || '').replace(/\.json$/, '')}`, t: String(x.content_type || '') })).filter((x) => /\/Media\/[\w-]+$/.test(x.u));
+    if (out.length) { const j = JSON.stringify(out); await run(env, 'UPDATE messages SET media = ? WHERE id = ?', j, m.id); return { ...m, media: j }; }
+  } catch { /* SignalWire could not be asked: try again next time the thread is opened */ }
+  return m;
+}
 async function sw(env, method, path, params) {
   needSW(env);
   const init = { method, headers: { Authorization: 'Basic ' + btoa(`${env.SIGNALWIRE_PROJECT_ID}:${env.SIGNALWIRE_API_TOKEN}`), Accept: 'application/json' } };
@@ -333,11 +359,11 @@ function notify(env, ctx, text, markup) {
 const prettyPhone = (p) => { const d = String(p || '').replace(/\D/g, ''); const n = d.length === 11 && d[0] === '1' ? d.slice(1) : d; return n.length === 10 ? `(${n.slice(0, 3)}) ${n.slice(3, 6)}-${n.slice(6)}` : String(p || 'unknown number'); };
 const whoIs = (c, phone) => { const name = [c?.first_name, c?.last_name].filter(Boolean).join(' '); return name ? `${name} (${prettyPhone(phone)})` : prettyPhone(phone); };
 /** Tap-to-file buttons under an alert. "L|<contact id>|<list>" is what Telegram sends back when one is pressed. */
-const LIST_SHORT = { dnc: 'DNC', non_responsive_buyer: 'Non-Responsive', buyer_interested: 'Interested', negotiation: 'Negotiation', offer_accepted: 'Offer Accepted', under_contract: 'Under Contract', closed: 'Closed' };
+const LIST_SHORT = { dnc: 'DNC', non_responsive_buyer: 'Non-Responsive', responsive_buyer: 'Responsive', buyer_interested: 'Interested', negotiation: 'Negotiation', offer_accepted: 'Offer Accepted', under_contract: 'Under Contract', closed: 'Closed' };
 const activeDeals = (env) => all(env, "SELECT id, name FROM deals WHERE status = 'active' ORDER BY id DESC LIMIT 8");
 async function alertKeyboard(env, contactId, current) {
   const btn = (k) => ({ text: (k === current ? '✅ ' : '') + (k === 'dnc' ? '🚫 ' : '') + LIST_SHORT[k], callback_data: `L|${contactId}|${k}` });
-  const rows = [['buyer_interested', 'negotiation'], ['offer_accepted', 'under_contract'], ['closed', 'non_responsive_buyer'], ['dnc']].map((r) => r.map(btn));
+  const rows = [['buyer_interested', 'negotiation'], ['offer_accepted', 'under_contract'], ['closed', 'non_responsive_buyer'], ['responsive_buyer', 'dnc']].map((r) => r.map(btn));
   if (LISTS.includes(current)) rows.push([{ text: '↩️ Take off list', callback_data: `L|${contactId}|-` }]);
   if ((await activeDeals(env)).length) rows.push([{ text: '📁 Add to a deal', callback_data: `DM|${contactId}` }]);
   return { inline_keyboard: rows };
@@ -561,7 +587,7 @@ const DISPOSITIONS = {
   dnc: { status: 'dnc', dnc: 1 },
 };
 /* Lists a contact can sit in (the pipeline). Stored in contacts.status; "no list" is the plain 'contacted' status. */
-const LISTS = ['dnc', 'non_responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed'];
+const LISTS = ['dnc', 'non_responsive_buyer', 'responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed'];
 async function setList(env, id, list) {
   const c = await getContact(env, id);
   const now = Date.now();
@@ -713,6 +739,7 @@ export default {
       if (url.pathname.startsWith('/hook/')) res = await webhook(request, env, url, ctx);
       else if (url.pathname.startsWith('/audio/')) res = await serveAudio(env, url);
       else if (url.pathname.startsWith('/vm/')) res = await serveVoicemail(env, request, url);
+      else if (url.pathname.startsWith('/mm/')) res = await serveMedia(env, url);
       else if (url.pathname.startsWith('/api/')) res = await api(request, env, url);
       else res = json({ ok: true, service: 'outreach-hub' });
     } catch (e) {
@@ -742,6 +769,21 @@ async function serveAudio(env, url) {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new Response(bytes, { headers: { 'content-type': r.mime, 'cache-control': 'public, max-age=3600' } });
+}
+
+/** Shows a picture or video a buyer texted us. The file stays at SignalWire; the link only works with its long random token. */
+async function serveMedia(env, url) {
+  const k = url.pathname.slice('/mm/'.length).replace(/\W/g, '');
+  const row = k.length === 24 ? await first(env, 'SELECT media FROM messages WHERE media LIKE ?', `%"k":"${k}"%`) : null;
+  let item = null;
+  try { item = JSON.parse(row?.media || '[]').find((x) => x.k === k); } catch { item = null; }
+  let src;
+  try { src = new URL(item?.u); } catch { src = null; }
+  if (!src || src.protocol !== 'https:') return new Response('Not found', { status: 404 });
+  const headers = src.hostname === swHost(env) ? { Authorization: 'Basic ' + btoa(`${env.SIGNALWIRE_PROJECT_ID}:${env.SIGNALWIRE_API_TOKEN}`) } : {};
+  const r = await fetch(src.href, { headers });
+  if (!r.ok) return new Response('Not available', { status: 502 });
+  return new Response(r.body, { headers: { 'content-type': r.headers.get('content-type') || item.t || 'application/octet-stream', 'cache-control': 'private, max-age=86400' } });
 }
 
 /** Plays a caller's message. The recording stays at SignalWire; we fetch it with your API token and hand it to the player (with Range support so iPhone Safari will play it). */
@@ -814,8 +856,10 @@ async function webhook(request, env, url, ctx) {
     }
     const body = params.Body || (Number(params.NumMedia) ? '[media message]' : '');
     const toNum = normPhone(params.To) || '';
+    const inMedia = mediaFromParams(params);
+    const mediaLines = inMedia ? '\n' + JSON.parse(inMedia).map((x) => `📎 ${origin}/mm/${x.k}`).join('\n') : '';
     const stmts = [
-      prep(env, "INSERT INTO messages(contact_id, direction, body, status, provider_sid, created_at) VALUES(?, 'in', ?, 'received', ?, ?)", c.id, body, params.MessageSid || null, now),
+      prep(env, "INSERT INTO messages(contact_id, direction, body, status, provider_sid, created_at, media) VALUES(?, 'in', ?, 'received', ?, ?, ?)", c.id, body, params.MessageSid || null, now, inMedia),
       prep(env, "UPDATE contacts SET last_message_at = ?, unread = unread + 1, updated_at = ?, sender = CASE WHEN ? != '' THEN ? ELSE sender END WHERE id = ?", now, now, toNum, toNum, c.id),
     ];
     // Anyone who writes back drops out of follow-up sequences that are set to stop on reply.
@@ -832,9 +876,9 @@ async function webhook(request, env, url, ctx) {
     await env.DB.batch(stmts);
     if (s.tg_texts) {
       const stop = asksToStop(body);
-      await notify(env, ctx, `${stop ? '🚫' : isReaction(body) ? '👍' : '💬'} ${whoIs(c, phone)}${!stop && isReaction(body) ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}\n${body.slice(0, 600)}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
+      await notify(env, ctx, `${stop ? '🚫' : isReaction(body) ? '👍' : '💬'} ${whoIs(c, phone)}${!stop && isReaction(body) ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}\n${body.slice(0, 600)}${mediaLines}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
     }
-    if (!asksToStop(body) && !OPT_IN.test(body) && !isReaction(body)) await handleDealReply(env, ctx, c, body, s).catch(() => {});   // a reaction quotes our own text: it is not an answer
+    if (!asksToStop(body) && !OPT_IN.test(body) && !isReaction(body)) { await captureBuyBox(env, ctx, c, body, s).catch(() => {}); await handleDealReply(env, ctx, c, body, s).catch(() => {}); }   // a reaction quotes our own text: it is not an answer
     return cxml(reply);
   }
 
@@ -1033,6 +1077,47 @@ function mergeContact(text, c) {
 const lc = (v) => String(v || '').trim().toLowerCase();
 const placeKey = (v) => lc(v).replace(/\s+(county|parish|borough)$/, '').replace(/[^a-z0-9]+/g, ' ').trim();
 /** Rough kind of property: land, single family, multi-family, condo/townhouse, mobile. '' when unknown. */
+/** What kinds of property a buyer's buy box (free text like "multifamily (2-4 units); up to $250,000") asks for, as the kinds propKind uses. */
+function buyBoxKinds(text) {
+  const t = lc(text), out = [];
+  if (!t) return out;
+  if (/multi|duplex|triplex|fourplex|quad|apartment|\bplex\b|2.?4 unit|1.?4 unit/.test(t)) out.push('multi');
+  if (/\bland\b|\blots?\b|acre|vacant/.test(t)) out.push('land');
+  if (/\bsfh\b|\bsfr\b|single[\s-]?family|\bhouses?\b/.test(t)) out.push('sfh');
+  if (/condo|town ?home|townhouse/.test(t)) out.push('condo');
+  if (/mobile|manufactured/.test(t)) out.push('mobile');
+  return out;
+}
+/** Reads a buyer's short reply for what they want ("multifamily please", "send me land under 50k"). Returns {kinds, label} or null. Not for replies that say no to a kind of property, are long, or are reactions. */
+function parseBuyBox(body) {
+  const t = String(body || '').trim();
+  if (!t || t.length > 220 || isReaction(t) || asksToStop(t)) return null;
+  if (/\b(no|not|don'?t|do not|never)\b[^.!?]{0,25}\b(multi|land|lot|single|condo|town|mobile|duplex|apartment)/i.test(t)) return null;
+  const kinds = buyBoxKinds(t);
+  if (!kinds.length) return null;
+  const names = { multi: 'multifamily', land: 'land', sfh: 'single family', condo: 'condo/townhouse', mobile: 'mobile home' };
+  const units = /duplex/i.test(t) ? '2 units' : /triplex/i.test(t) ? '3 units' : /four.?plex|quad/i.test(t) ? '4 units' : 'likely 2-4 units';
+  const cap = t.match(/\b(?:under|below|up to|max(?:imum)?|less than)\s*\$?\s*(\d[\d,.]*)\s*(k|m)?\b/i);
+  const capN = cap ? Math.round(Number(cap[1].replace(/,/g, '')) * (/m/i.test(cap[2] || '') ? 1e6 : /k/i.test(cap[2] || '') ? 1e3 : 1)) : 0;
+  const parts = kinds.map((k) => (k === 'multi' ? `${names.multi} (${units})` : names[k]));
+  return { kinds, label: parts.join(' + ') + (capN >= 1000 ? `, up to $${capN.toLocaleString('en-US')}` : '') };
+}
+/** A buyer told us what they want: remember it on them (buy box, tag, a note with the value of what they own), move them to Responsive Buyer if they are not further along, and tell you. */
+async function captureBuyBox(env, ctx, c, body, s) {
+  const bb = parseBuyBox(body);
+  if (!bb) return;
+  const cur = await getContact(env, c.id);
+  const have = String(cur.buy_box || '');
+  if (lc(have).includes(lc(bb.label))) return;
+  const box = have ? `${have}; ${bb.label}` : bb.label;
+  const owns = cur.buy_address ? ` They own ${cur.buy_address}${cur.buy_type ? ' (' + cur.buy_type + ')' : ''}${cur.buy_value > 0 ? `, worth about ${money(cur.buy_value)} (AVM)` : ''}${cur.buy_price > 0 ? `, bought for ${money(cur.buy_price)}${cur.buy_date ? ' on ' + cur.buy_date : ''}` : ''}.` : '';
+  const note = `${new Date().toISOString().slice(0, 10)}: asked for ${bb.label} ("${String(body).trim().slice(0, 80)}").${owns}`;
+  const tagNames = { multi: 'multifamily', sfh: 'sfh', condo: 'condo', land: 'land', mobile: 'mobile' };
+  const tags = tagStr([...tagArr(cur.tags), ...bb.kinds.map((k) => 'wants-' + tagNames[k])]);
+  const goResponsive = !LISTS.includes(cur.status) || cur.status === 'non_responsive_buyer';
+  await run(env, `UPDATE contacts SET buy_box = ?, tags = ?, notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END${goResponsive ? ", status = 'responsive_buyer'" : ''}, updated_at = ? WHERE id = ?`, box, tags, note, note, Date.now(), cur.id);
+  await Promise.resolve(notify(env, ctx, `📦 ${whoIs(cur, cur.phone)} told us their buy box: ${bb.label}.${owns}${goResponsive ? ' Moved to Responsive Buyer.' : ''}`)).catch(() => {});
+}
 function propKind(v) {
   const t = lc(v);
   if (!t) return '';
@@ -1053,6 +1138,9 @@ function scoreBuyer(c, deal, now = Date.now()) {
   if (deal.county && c.buy_county && placeKey(deal.county) === placeKey(c.buy_county)) { score += 30; why.push(`bought in ${c.buy_county}`); }
   if (deal.city && c.buy_city && placeKey(deal.city) === placeKey(c.buy_city)) { score += 15; why.push(`bought in ${c.buy_city}`); }
   const dk = propKind(deal.asset_type), bk = propKind(c.buy_type);
+  // what they told us they want beats what they last bought: a buyer who asked for multifamily is not a match for a townhouse
+  const asked = buyBoxKinds(c.buy_box);
+  if (asked.length && dk) { if (asked.includes(dk)) { score += 25; why.push('asked for this kind of property'); } else return { score: 0, why: ['asked for a different kind of property'] }; }
   if (dk && bk) { if (dk === bk) { score += 15; why.push('same kind of property'); } else { score -= 10; why.push('different kind of property'); } }
   const dp = Number(deal.price) || 0, bp = Number(c.buy_price) || 0;
   if (dp > 0 && bp > 0) {
@@ -1625,21 +1713,22 @@ const ROUTES = [
       const pick = (k) => String(c[k] ?? '').trim() || cur?.[k] || '';
       const price = Number(String(c.buy_price ?? '').replace(/[$,\s]/g, '')) || 0;
       const when = isoDate(c.buy_date);
+      const val = Number(String(c.buy_value ?? '').replace(/[$,\s]/g, '')) || 0;
       final.set(c.phone, {
         phone: c.phone, first_name: pick('first_name'), last_name: pick('last_name'), email: pick('email'), company: pick('company'),
         alt_phones: altList(c.alt_phones, c.phone, cur?.alt_phones).join(','),
         tags: tagStr([...tagArr(cur?.tags), ...(Array.isArray(c.tags) ? c.tags : String(c.tags || '').split(/[,;|]/)), ...extra]),
         buy_address: pick('buy_address'), buy_city: pick('buy_city'), buy_state: pick('buy_state').toUpperCase().slice(0, 2), buy_county: pick('buy_county'), buy_type: pick('buy_type'),
-        buy_price: price > 0 ? price : cur?.buy_price || 0, buy_date: when || cur?.buy_date || '',
+        buy_price: price > 0 ? price : cur?.buy_price || 0, buy_value: val > 0 ? val : cur?.buy_value || 0, buy_date: when || cur?.buy_date || '',
         phone_score: Number.isFinite(Number(c.phone_score)) && c.phone_score !== null && c.phone_score !== '' ? Math.max(0, Math.min(100, Math.round(Number(c.phone_score)))) : cur?.phone_score ?? null,
       });
     }
     const now = Date.now();
-    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, buy_address, buy_city, buy_state, buy_county, buy_type, buy_price, buy_date, phone_score, created_at, updated_at)
-      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
+    const stmts = [...final.values()].map((c) => prep(env, `INSERT INTO contacts(phone, first_name, last_name, email, company, alt_phones, tags, buy_address, buy_city, buy_state, buy_county, buy_type, buy_price, buy_value, buy_date, phone_score, created_at, updated_at)
+      VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(phone) DO UPDATE SET first_name = excluded.first_name, last_name = excluded.last_name,
       email = excluded.email, company = excluded.company, alt_phones = excluded.alt_phones, tags = excluded.tags, buy_address = excluded.buy_address, buy_city = excluded.buy_city,
-      buy_state = excluded.buy_state, buy_county = excluded.buy_county, buy_type = excluded.buy_type, buy_price = excluded.buy_price, buy_date = excluded.buy_date, phone_score = excluded.phone_score, updated_at = excluded.updated_at`,
-      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, c.buy_address, c.buy_city, c.buy_state, c.buy_county, c.buy_type, c.buy_price, c.buy_date, c.phone_score, now, now));
+      buy_state = excluded.buy_state, buy_county = excluded.buy_county, buy_type = excluded.buy_type, buy_price = excluded.buy_price, buy_value = excluded.buy_value, buy_date = excluded.buy_date, phone_score = excluded.phone_score, updated_at = excluded.updated_at`,
+      c.phone, c.first_name, c.last_name, c.email, c.company, c.alt_phones, c.tags, c.buy_address, c.buy_city, c.buy_state, c.buy_county, c.buy_type, c.buy_price, c.buy_value, c.buy_date, c.phone_score, now, now));
     if (stmts.length) await env.DB.batch(stmts);
     // Optionally put everyone in this batch on a deal's buyer list in the same step.
     let onDeal = 0;
@@ -1694,7 +1783,7 @@ const ROUTES = [
   ['PUT', /^\/contacts\/(\d+)$/, async ({ env, args, body }) => {
     const c = await getContact(env, args[0]);
     const sets = [], b = [];
-    for (const k of ['first_name', 'last_name', 'email', 'company', 'notes', 'status']) if (k in body) { sets.push(`${k} = ?`); b.push(String(body[k] ?? '')); }
+    for (const k of ['first_name', 'last_name', 'email', 'company', 'notes', 'status', 'buy_box']) if (k in body) { sets.push(`${k} = ?`); b.push(String(body[k] ?? '')); }
     if ('tags' in body) { sets.push('tags = ?'); b.push(tagStr(body.tags)); }
     for (const k of ['sms_opt_out', 'dnc']) if (k in body) { sets.push(`${k} = ?`); b.push(body[k] ? 1 : 0); }
     let primary = c.phone;
@@ -1724,13 +1813,15 @@ const ROUTES = [
   }],
 
   /* inbox */
-  ['GET', /^\/conversations$/, async ({ env }) => (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at,
+  ['GET', /^\/conversations$/, async ({ env, query }) => (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at,
+      (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' AND ? != '' AND lower(body) LIKE ? ORDER BY id DESC LIMIT 1) AS hit,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_body,
       (SELECT direction FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_dir
-      FROM contacts c WHERE c.last_message_at IS NOT NULL ORDER BY c.last_message_at DESC LIMIT 200`))],
+      FROM contacts c WHERE c.last_message_at IS NOT NULL AND (? = '' OR lower(c.first_name || ' ' || c.last_name || ' ' || c.phone || ' ' || c.company) LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.status != 'cancelled' AND lower(m.body) LIKE ?))
+      ORDER BY c.last_message_at DESC LIMIT 200`, ...(() => { const q = String(query.q || '').trim().toLowerCase().slice(0, 80), like = `%${q.replace(/[%_]/g, '')}%`; return [q, like, q, like, like]; })()))],
   ['GET', /^\/contacts\/(\d+)\/messages$/, async ({ env, args }) => ({
     contact: { ...contactOut(await getContact(env, args[0])), deal_ids: await dealsOf(env, Number(args[0])) },
-    messages: await all(env, "SELECT * FROM messages WHERE contact_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 200", Number(args[0])).then((r) => r.reverse()),
+    messages: await Promise.all((await all(env, "SELECT * FROM messages WHERE contact_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 200", Number(args[0]))).reverse().map((m) => backfillMedia(env, m))),
   })],
   /* deals */
   ['GET', /^\/deals$/, async ({ env }) => all(env, `SELECT d.*, (SELECT count(*) FROM deal_buyers b WHERE b.deal_id = d.id) AS buyers,
@@ -1967,6 +2058,117 @@ const ROUTES = [
     return { ok: true };
   }],
   ['POST', /^\/replies\/(\d+)\/skip$/, async ({ env, args }) => { await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", Number(args[0])); return { ok: true }; }],
+  /* snippets: quick saved messages (like GoHighLevel snippets) dropped into a text with one click */
+  ['GET', /^\/snippets$/, async ({ env }) => {
+    const s = await getSettings(env);
+    if (!s.snippets_seeded && !(await first(env, 'SELECT id FROM snippets LIMIT 1'))) {
+      const seeds = [
+        ['Deal follow-up (full details)', s.deal_followup_template || ''],
+        ['Still interested?', 'Hi {{first_name}}, following up on the {{type}} in {{city}}, {{state}}. Still interested? Reply "More Info" and I will send you everything.'],
+        ['What is your buy box?', 'Thanks {{first_name}}! What type of property, price range and areas are you looking for? I will send you deals that match.'],
+        ['Walkthrough', 'Hi {{first_name}}, would you like to schedule a walkthrough of the {{type}} in {{city}}? Let me know a day and time that works.'],
+      ];
+      for (const [name, text] of seeds) if (text) await run(env, 'INSERT INTO snippets(name, body, created_at) VALUES(?, ?, ?)', name, text, Date.now());
+      await saveSettings(env, { snippets_seeded: true });
+    }
+    return all(env, 'SELECT * FROM snippets ORDER BY name COLLATE NOCASE');
+  }],
+  ['POST', /^\/snippets$/, async ({ env, body }) => {
+    const name = String(body.name || '').trim().slice(0, 80), text = String(body.body || '').trim();
+    if (!name || !text) throw new ApiError(400, 'A snippet needs a name and a message.');
+    const r = await run(env, 'INSERT INTO snippets(name, body, created_at) VALUES(?, ?, ?)', name, text, Date.now());
+    return first(env, 'SELECT * FROM snippets WHERE id = ?', r.meta.last_row_id);
+  }],
+  ['PUT', /^\/snippets\/(\d+)$/, async ({ env, args, body }) => {
+    need(await first(env, 'SELECT id FROM snippets WHERE id = ?', Number(args[0])), 'Snippet not found');
+    const name = String(body.name || '').trim().slice(0, 80), text = String(body.body || '').trim();
+    if (!name || !text) throw new ApiError(400, 'A snippet needs a name and a message.');
+    await run(env, 'UPDATE snippets SET name = ?, body = ? WHERE id = ?', name, text, Number(args[0]));
+    return first(env, 'SELECT * FROM snippets WHERE id = ?', Number(args[0]));
+  }],
+  ['DELETE', /^\/snippets\/(\d+)$/, async ({ env, args }) => { await run(env, 'DELETE FROM snippets WHERE id = ?', Number(args[0])); return { ok: true }; }],
+  // A snippet filled in for one buyer: their name, and (when it talks about a deal) the deal's words, the zip, the full address, the deadline. Nothing is sent: it goes into the text box for you to read and send.
+  ['POST', /^\/snippets\/render$/, async ({ env, body }) => {
+    const s = await getSettings(env);
+    const c = await getContact(env, body.contact_id);
+    let text = String(body.body || '').trim();
+    if (!text && body.id) text = String(need(await first(env, 'SELECT body FROM snippets WHERE id = ?', Number(body.id)), 'Snippet not found').body || '');
+    if (!text) throw new ApiError(400, 'Nothing to fill in.');
+    const mine = await all(env, "SELECT d.id, d.name FROM deals d JOIN deal_buyers b ON b.deal_id = d.id WHERE b.contact_id = ? AND d.status = 'active' ORDER BY b.added_at DESC", c.id);
+    const dealId = Number(body.deal_id) || mine[0]?.id || 0;
+    const deal = dealId ? await first(env, 'SELECT * FROM deals WHERE id = ?', dealId) : null;
+    if (!deal && DEAL_WORDS.test(text)) throw new ApiError(400, 'This snippet talks about a deal. Pick the deal first.');
+    const out = deal ? renderFollowup(text, deal, c, s) : fillTokens(text, contactTokens(c));
+    return { text: out, deal: deal ? { id: deal.id, name: deal.name } : null, deals: mine, warnings: deal ? dealWarnings(text, deal, s) : [] };
+  }],
+  /* what a campaign is using right now, and changing it while it runs */
+  ['GET', /^\/campaigns\/(\d+)\/settings$/, async ({ env, args }) => {
+    const id = Number(args[0]);
+    const ca = need(await first(env, 'SELECT * FROM campaigns WHERE id = ?', id), 'Campaign not found');
+    const s = await getSettings(env);
+    const deal = ca.deal_id ? await first(env, 'SELECT * FROM deals WHERE id = ?', ca.deal_id) : null;
+    const counts = await first(env, `SELECT COALESCE(SUM(step = 0 AND status IN ('queued', 'sending')), 0) AS queued, COALESCE(SUM(step = 0 AND status IN ('sent', 'delivered')), 0) AS sent,
+      COALESCE(SUM(step = 0 AND status IN ('failed', 'undelivered')), 0) AS failed FROM messages WHERE campaign_id = ?`, id);
+    const followups = await all(env, 'SELECT step, MIN(body) AS body, MIN(delay_ms) AS delay_ms FROM messages WHERE campaign_id = ? AND step > 0 GROUP BY step ORDER BY step', id);
+    return {
+      campaign: { id, name: ca.name, status: ca.status, body: ca.body, reply_mode: ca.reply_mode, reply_body: ca.reply_body, drip_seconds: ca.drip_seconds, from_number: ca.from_number, stop_on_reply: !!ca.stop_on_reply, deal_id: ca.deal_id, total: ca.total, audience: ca.audience, created_at: ca.created_at },
+      deal: deal ? { id: deal.id, name: deal.name, address: dealFullAddress(deal), zip: dealZip(deal), offer_deadline: deal.offer_deadline || '', price: deal.price, arv: deal.arv, rehab: deal.rehab, link: deal.link } : null,
+      counts, followups,
+      global: { deal_hours: !!s.deal_hours, deal_window_start: s.deal_window_start, deal_window_end: s.deal_window_end, timezone: s.timezone, sms_per_minute: s.sms_per_minute, append_footer: !!s.append_footer, sms_footer: s.sms_footer, deadline_cta: s.deadline_cta !== false, default_from_number: s.from_number, default_drip_seconds: s.drip_seconds },
+    };
+  }],
+  ['PUT', /^\/campaigns\/(\d+)$/, async ({ env, args, body, origin }) => {
+    const id = Number(args[0]);
+    const ca = need(await first(env, 'SELECT * FROM campaigns WHERE id = ?', id), 'Campaign not found');
+    if (!['running', 'paused'].includes(ca.status)) throw new ApiError(400, 'Only a running or paused campaign can be changed.');
+    const s = await getSettings(env);
+    const deal = ca.deal_id ? await first(env, 'SELECT * FROM deals WHERE id = ?', ca.deal_id) : null;
+    const sets = [], b = [];
+    let requeued = 0;
+    if ('name' in body) { const n = String(body.name || '').trim().slice(0, 120); if (n) { sets.push('name = ?'); b.push(n); } }
+    if ('stop_on_reply' in body) { sets.push('stop_on_reply = ?'); b.push(body.stop_on_reply ? 1 : 0); }
+    if ('reply_mode' in body || 'reply_body' in body) {
+      const mode = ['auto', 'manual'].includes(body.reply_mode ?? ca.reply_mode) ? (body.reply_mode ?? ca.reply_mode) : 'off';
+      const rb = mode === 'off' ? '' : String(body.reply_body ?? ca.reply_body ?? '').trim();
+      if (mode !== 'off' && !deal) throw new ApiError(400, 'Replies need a deal on the campaign.');
+      if (mode !== 'off' && !rb) throw new ApiError(400, 'Write the follow-up message that goes to buyers who answer.');
+      sets.push('reply_mode = ?', 'reply_body = ?'); b.push(mode, rb);
+    }
+    if ('from_number' in body) {
+      const v = String(body.from_number || '').trim();
+      let fromNum = '';
+      if (v === 'rotate') {
+        if (!(await first(env, "SELECT 1 AS x FROM number_rules WHERE mode = 'rotate'"))) throw new ApiError(400, 'No numbers are in the auto-rotate pool yet. Set that on each number in Settings.');
+        fromNum = 'rotate';
+      } else if (v === 'deal') fromNum = 'deal';
+      else if (v) {
+        const want = [...new Set(v.split(',').map(normPhone).filter(Boolean))];
+        const have = await listNumbers(env, s, origin);
+        for (const w of want) { const n = have.find((x) => x.phone_number === w); if (!n) throw new ApiError(400, `${prettyPhone(w)} is not on your SignalWire project.`); if (!n.sms) throw new ApiError(400, `${prettyPhone(w)} cannot send texts.`); }
+        fromNum = want.join(',');
+      }
+      sets.push('from_number = ?'); b.push(fromNum);
+    }
+    if ('drip_seconds' in body) {
+      const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400));
+      sets.push('drip_seconds = ?'); b.push(drip);
+      await run(env, `UPDATE messages SET send_at = ? + (SELECT count(*) FROM messages m2 WHERE m2.campaign_id = messages.campaign_id AND m2.step = 0 AND m2.status = 'queued' AND m2.id < messages.id) * ?
+        WHERE campaign_id = ? AND status = 'queued' AND step = 0`, Date.now(), drip * 1000, id);
+    }
+    if ('body' in body) {
+      let text = String(body.body || '').trim();
+      if (!text) throw new ApiError(400, 'The first text cannot be empty.');
+      if (deal) text = fillDeal(text, deal, s);
+      text = addFooter(text, s, s.append_footer);
+      sets.push('body = ?'); b.push(text);
+      const r = await run(env, `UPDATE messages SET body = (SELECT replace(replace(replace(replace(?, '{{first_name}}', COALESCE(NULLIF(c.first_name, ''), 'there')), '{{last_name}}', c.last_name),
+          '{{company}}', c.company), '{{name}}', COALESCE(NULLIF(trim(c.first_name || ' ' || c.last_name), ''), 'there')) FROM contacts c WHERE c.id = messages.contact_id)
+        WHERE campaign_id = ? AND step = 0 AND status = 'queued'`, text, id);
+      requeued = r.meta.changes || 0;
+    }
+    if (sets.length) await run(env, `UPDATE campaigns SET ${sets.join(', ')} WHERE id = ?`, ...b, id);
+    return { ok: true, queued_texts_updated: requeued };
+  }],
   ['POST', /^\/campaigns\/(\d+)\/(pause|resume|cancel)$/, async ({ env, args }) => {
     const id = Number(args[0]);
     if (args[1] === 'cancel') {
@@ -2109,7 +2311,7 @@ const ROUTES = [
   /* dialer */
   ['GET', /^\/dialer\/queue$/, async ({ env, query }) => {
     const s = await getSettings(env);
-    const w = ['dnc = 0', "status NOT IN ('not_interested', 'wrong_number', 'dnc', 'interested', 'non_responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')", 'call_attempts < ?', '(last_called_at IS NULL OR last_called_at < ?)'];
+    const w = ['dnc = 0', "status NOT IN ('not_interested', 'wrong_number', 'dnc', 'interested', 'non_responsive_buyer', 'responsive_buyer', 'buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')", 'call_attempts < ?', '(last_called_at IS NULL OR last_called_at < ?)'];
     const maxAttempts = Number(query.max_attempts) || s.max_attempts || 3;
     const minHours = query.min_hours != null && query.min_hours !== '' ? Number(query.min_hours) : s.min_hours;
     const b = [maxAttempts, Date.now() - minHours * 3600000];
