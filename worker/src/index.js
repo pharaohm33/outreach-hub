@@ -98,6 +98,7 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_contacts_status ON contacts(status)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_status ON inbound_calls(status, heard)`,
   `CREATE INDEX IF NOT EXISTS idx_deal_buyers_contact ON deal_buyers(contact_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_contact_dir ON messages(contact_id, direction)`,
 ];
 
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
@@ -1913,14 +1914,22 @@ const ROUTES = [
   }],
 
   /* inbox */
-  ['GET', /^\/conversations$/, async ({ env, query }) => (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at, c.tags,
+  // The Inbox. scope=replied (the Inbox's default) lists only people who answered you, are unread, or sit on a list, so hundreds of texts you sent today do not push the real conversations out of view; any search looks at everyone.
+  ['GET', /^\/conversations$/, async ({ env, query }) => {
+    const q = String(query.q || '').trim().toLowerCase().slice(0, 80), like = `%${q.replace(/[%_]/g, '')}%`;
+    const replied = String(query.scope || '') === 'replied' && !q;
+    const limit = Math.max(1, Math.min(parseInt(query.limit, 10) || 200, 1000));
+    const rows = await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at, c.tags,
       (SELECT group_concat(deal_id) FROM deal_buyers WHERE contact_id = c.id) AS deals_in,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' AND ? != '' AND lower(body) LIKE ? ORDER BY id DESC LIMIT 1) AS hit,
       (SELECT ca.deal_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.contact_id = c.id AND m.direction = 'out' AND ca.deal_id IS NOT NULL ORDER BY m.id DESC LIMIT 1) AS deal_id,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_body,
       (SELECT direction FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_dir
-      FROM contacts c WHERE c.last_message_at IS NOT NULL AND (? = '' OR lower(c.first_name || ' ' || c.last_name || ' ' || c.phone || ' ' || c.company) LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.status != 'cancelled' AND lower(m.body) LIKE ?))
-      ORDER BY c.last_message_at DESC LIMIT 200`, ...(() => { const q = String(query.q || '').trim().toLowerCase().slice(0, 80), like = `%${q.replace(/[%_]/g, '')}%`; return [q, like, q, like, like]; })())).map(({ tags, deals_in, ...c }) => ({ ...c, tags: tagArr(tags), deal_ids: String(deals_in || '').split(',').filter(Boolean).map(Number) }))],
+      FROM contacts c WHERE c.last_message_at IS NOT NULL${replied ? ` AND (c.unread > 0 OR c.status IN (${LISTS.map(() => '?').join(',')}) OR EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = c.id AND r.direction = 'in'))` : ''}
+      AND (? = '' OR lower(c.first_name || ' ' || c.last_name || ' ' || c.phone || ' ' || c.company) LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.status != 'cancelled' AND lower(m.body) LIKE ?))
+      ORDER BY c.last_message_at DESC LIMIT ${limit}`, q, like, ...(replied ? LISTS : []), q, like, like);
+    return rows.map(({ tags, deals_in, ...c }) => ({ ...c, tags: tagArr(tags), deal_ids: String(deals_in || '').split(',').filter(Boolean).map(Number) }));
+  }],
   ['GET', /^\/contacts\/(\d+)\/messages$/, async ({ env, args }) => ({
     contact: { ...contactOut(await getContact(env, args[0])), deal_ids: await dealsOf(env, Number(args[0])),
       deal_id: (await first(env, "SELECT ca.deal_id AS d FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.contact_id = ? AND m.direction = 'out' AND ca.deal_id IS NOT NULL ORDER BY m.id DESC LIMIT 1", Number(args[0])))?.d ?? null },

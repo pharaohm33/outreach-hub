@@ -5,7 +5,7 @@ let st, root, ctx, timer, composeDraft = '';
 
 async function loadConvs() {
   if (!st.deals || Date.now() - (st.dealsAt || 0) > 60000) { st.deals = await get('/deals').catch(() => st.deals || []); st.dealsAt = Date.now(); }
-  st.convs = await get('/conversations');
+  st.convs = await get(`/conversations?scope=${st.scope}&limit=${st.limit}`);
   syncFilters();
   renderList();
   syncBadge();
@@ -34,8 +34,8 @@ function renderList() {
       <div class="meta"><div class="top"><span class="name">${esc(fullName(c))}</span><span class="muted small">${timeAgo(c.last_message_at)}</span></div>
       <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) || c.deal_id ? `<div class="list-tag">${LISTS.includes(c.status) ? statusBadge(c.status) : ''} ${c.deal_id ? dealTag(c.deal_id) : ''}</div>` : ''}</div>
       ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}
-      <button class="readbtn" data-act="toggle-read" data-id="${c.id}" title="${c.unread ? 'Mark as read' : 'Mark as unread'}" aria-label="${c.unread ? 'Mark as read' : 'Mark as unread'}">${c.unread ? '\u2713' : '\u25CF'}</button></div>`).join('')
-    : `<div class="empty">${st.read === 'unread' && !q && !st.list && !st.tag && !st.dealF ? 'Nothing unread. You are all caught up.' : q || st.list || st.read || st.tag || st.dealF ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
+      <button class="readbtn" data-act="toggle-read" data-id="${c.id}" title="${c.unread ? 'Mark as read' : 'Mark as unread'}" aria-label="${c.unread ? 'Mark as read' : 'Mark as unread'}">${c.unread ? '\u2713' : '\u25CF'}</button></div>`).join('') + (st.convs.length >= st.limit && !q ? '<div style="padding:10px;text-align:center"><button class="btn sm" data-act="more">Show more</button></div>' : '')
+    : `<div class="empty">${st.scope === 'replied' && !q && !st.list && !st.tag && !st.dealF && !st.read ? 'No replies yet. Switch to Everything texted to see the texts you sent.' : st.read === 'unread' && !q && !st.list && !st.tag && !st.dealF ? 'Nothing unread. You are all caught up.' : q || st.list || st.read || st.tag || st.dealF ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
 }
 
 async function openThread(id, { keepScroll = false } = {}) {
@@ -327,13 +327,14 @@ function newConversation() {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { convs: [], active: null, thread: null, filter: '', list: '', read: '', tag: '', dealF: '' };
+    st = { convs: [], active: null, thread: null, filter: '', list: '', read: '', tag: '', dealF: '', scope: 'replied', limit: 300 };
     composeDraft = '';
     root.innerHTML = `
       <div class="page-head"><div><h1>Inbox</h1><div class="sub">Two-way texting with your contacts</div></div><button class="btn primary" data-act="new">New message</button></div>
       <div class="card flush"><div class="split">
         <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search names, numbers and messages" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
           <div class="filters">
+          <select id="scope-filter" aria-label="Which conversations"><option value="replied">Replied, unread or on a list</option><option value="all">Everything texted</option></select>
           <select id="read-filter" aria-label="Show read or unread"><option value="">Read and unread</option><option value="unread">Unread only</option><option value="read">Read only</option></select>
           <select id="tag-filter" aria-label="Show one tag"><option value="">Any tag</option></select>
           <select id="deal-filter" aria-label="Show one deal"><option value="">Any deal</option></select>
@@ -353,12 +354,14 @@ export default {
       else if (b.dataset.act === 'read-all') markAllRead(b);
       else if (b.dataset.act === 'unread') markUnread();
       else if (b.dataset.act === 'snippets') openSnippets();
+      else if (b.dataset.act === 'more') { st.limit += 300; loadConvs().catch((x) => toast(x.message, 'error')); }
       else if (b.dataset.act === 'optin') putBack();
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
     };
     root.onchange = async (e) => {
       if (e.target.id === 'list-filter') { st.list = e.target.value; renderList(); }
+      else if (e.target.id === 'scope-filter') { st.scope = e.target.value; await loadConvs().catch((x) => toast(x.message, 'error')); }
       else if (e.target.id === 'read-filter') { st.read = e.target.value; renderList(); }
       else if (e.target.id === 'tag-filter') { st.tag = e.target.value; renderList(); }
       else if (e.target.id === 'deal-filter') { st.dealF = e.target.value; renderList(); }

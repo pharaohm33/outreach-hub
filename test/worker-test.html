@@ -404,6 +404,11 @@ try {
   { const full = (await call('GET', '/stats')).data, p = (await call('GET', '/pulse')).data;
     { const rows = (await call('GET', '/conversations')).data; const withTags = rows.filter((q) => Array.isArray(q.tags) && q.tags.length);
       t('each conversation carries its tags and the deals it is on (for the Inbox filters)', rows.length > 0 && rows.every((q) => Array.isArray(q.tags) && Array.isArray(q.deal_ids)) && withTags.length > 0, rows[0]); }
+    { const all = (await call('GET', '/conversations?scope=all')).data, rep = (await call('GET', '/conversations?scope=replied')).data;
+      const drip = all.find((q) => q.phone === '+14155557001'), ann = rep.find((q) => q.phone === '+14155550101');
+      t('Inbox scope: people you only texted (no reply, nothing unread, no list) are left out of Replied, but still in Everything', !!drip && !rep.some((q) => q.phone === '+14155557001') && !!ann && rep.length < all.length, { all: all.length, rep: rep.length });
+      t('Inbox scope: a search always looks at everyone you texted', (await call('GET', '/conversations?scope=replied&q=D1')).data.some((q) => q.phone === '+14155557001'));
+      t('Inbox limit: you can ask for fewer or more rows', (await call('GET', '/conversations?scope=all&limit=2')).data.length === 2 && (await call('GET', '/conversations?scope=all&limit=5000')).data.length === all.length); }
     t('the cheap check agrees with the full stats on unread and new voicemails', p.unread === full.unread && p.new_voicemails === full.new_voicemails && p.msg_max > 0, { p, unread: full.unread });
     const before = p.msg_max; const ids = (await call('GET', '/conversations')).data; await call('POST', '/contacts/import', { contacts: [{ first_name: 'Pulse', phone: '4155559999' }] });
     t('nothing new means the same pulse', (await call('GET', '/pulse')).data.msg_max === before); }
