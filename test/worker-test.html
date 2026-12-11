@@ -364,6 +364,15 @@ try {
   await call('POST', `/campaigns/${drip2}/resume`);
   times = be.sdb.exec(`SELECT send_at FROM messages WHERE campaign_id = ${drip2} ORDER BY id`)[0].values.map((v) => v[0]);
   t('resume re-spaces the drip from now', times[0] > Date.now() - 5000 && times[1] - times[0] === 30000 && times[2] - times[1] === 30000, times);
+  // texts that waited a long time (closed hours) must not go out in a burst when hours open: they are spaced by the drip again
+  r = await call('POST', '/campaigns', { name: 'Drip3', body: 'Late {{first_name}}', tag: 'dripgroup', drip_seconds: 45, append_footer: false });
+  const drip3 = r.data.id;
+  be.sdb.run(`UPDATE messages SET send_at = ${Date.now() - 6 * 3600000} WHERE campaign_id = ${drip3}`);
+  const before3 = sw('/Messages').length;
+  r = await call('POST', '/sms/process');
+  times = be.sdb.exec(`SELECT send_at FROM messages WHERE campaign_id = ${drip3} ORDER BY id`)[0].values.map((v) => v[0]);
+  t('after a long wait only one of that campaign\'s texts goes out, not a burst', be.sdb.exec(`SELECT count(*) FROM messages WHERE campaign_id = ${drip3} AND status IN ('sent','sending','delivered')`)[0].values[0][0] === 1 && r.data.sent <= 2, r.data);
+  t('the rest are spaced by the drip again from now', times[1] - times[0] === 45000 && times[2] - times[1] === 45000 && times[1] > Date.now() + 30000, times);
   await call('POST', `/campaigns/${drip2}/cancel`);
 
   // follow-up sequences

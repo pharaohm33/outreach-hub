@@ -584,6 +584,17 @@ async function somethingToSend(env) {
   return live.some((x) => !closed.includes(String(x.state || '').trim().toUpperCase()));
 }
 
+/** Texts that waited out closed texting hours (or a pause) are all overdue the moment hours open again. Spread them out again by their campaign's drip, so the morning does not start with a burst of 20 a minute. */
+async function respaceLate(env, now, closed) {
+  const hold = closed.length ? ` AND NOT EXISTS (SELECT 1 FROM deals dd WHERE dd.id = ca.deal_id AND UPPER(TRIM(dd.state)) IN (${closed.map(() => '?').join(',')}))` : '';
+  const late = await all(env, `SELECT DISTINCT m.campaign_id AS id, ca.drip_seconds AS drip FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
+    WHERE m.status = 'queued' AND m.step = 0 AND m.send_at < ? AND ca.status = 'running' AND ca.drip_seconds > 0${hold}`, now - 120000, ...closed);
+  for (const l of late) {
+    await run(env, `UPDATE messages SET send_at = ? + (SELECT count(*) FROM messages m2 WHERE m2.campaign_id = messages.campaign_id AND m2.step = 0 AND m2.status = 'queued' AND m2.id < messages.id) * ?
+      WHERE campaign_id = ? AND status = 'queued' AND step = 0`, now, l.drip * 1000, l.id);
+  }
+}
+
 async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } = {}) {
   const s = await getSettings(env);
   if (!s.from_number && !s.messaging_service_sid) return { sent: 0, failed: 0, skipped: 'no_sender' };
@@ -602,6 +613,7 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
   ]);
   // A deal's texts only go out inside the deal's own hours (its state's local time); outside them they stay queued and go out the next morning.
   const closed = closedStates(s);
+  await respaceLate(env, now, closed);
   const holdDeal = closed.length ? ` AND NOT EXISTS (SELECT 1 FROM deals dd WHERE dd.id = ca.deal_id AND UPPER(TRIM(dd.state)) IN (${closed.map(() => '?').join(',')}))` : '';
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
