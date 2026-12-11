@@ -4,6 +4,7 @@ import { $, esc, fmtPhone, fullName, initials, timeAgo, fmtDateTime, modal, toas
 let st, root, ctx, timer, composeDraft = '';
 
 async function loadConvs() {
+  if (!st.deals || Date.now() - (st.dealsAt || 0) > 60000) { st.deals = await get('/deals').catch(() => st.deals || []); st.dealsAt = Date.now(); }
   st.convs = await get('/conversations');
   renderList();
   syncBadge();
@@ -19,7 +20,7 @@ function renderList() {
     <div class="conv ${c.id === st.active ? 'active' : ''} ${c.unread ? 'unread' : ''}" data-id="${c.id}">
       <span class="avatar">${esc(initials(c))}</span>
       <div class="meta"><div class="top"><span class="name">${esc(fullName(c))}</span><span class="muted small">${timeAgo(c.last_message_at)}</span></div>
-      <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) ? `<div class="list-tag">${statusBadge(c.status)}</div>` : ''}</div>
+      <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) || c.deal_id ? `<div class="list-tag">${LISTS.includes(c.status) ? statusBadge(c.status) : ''} ${c.deal_id ? dealTag(c.deal_id) : ''}</div>` : ''}</div>
       ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}</div>`).join('')
     : `<div class="empty">${q || st.list ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
 }
@@ -56,6 +57,17 @@ async function markAllRead(btn) {
   } catch (e) { toast(e.message, 'error'); btn.disabled = false; }
 }
 /** Closes the conversation (otherwise opening it would mark it read again) and puts it back as unread. */
+/** A short label for the deal a buyer was texted about, like "PA-3 (Condo) Townhouse Asking $95k": the deal's code, its property type and its asking price. */
+const shortMoney = (n) => (n >= 1e6 ? '$' + +(n / 1e6).toFixed(2) + 'M' : n >= 1000 ? '$' + Math.round(n / 1000) + 'k' : n > 0 ? '$' + n : '');
+function dealLabel(d) {
+  if (!d) return '';
+  const code = String(d.name || '').split(' \u00b7 ')[0];
+  // a dead deal shrinks to its code, "(Dead)" and the day it died: "PA-3 (Dead) Dec 10"
+  if (d.status && d.status !== 'active') return `${code.replace(/\s*\([^)]*\)\s*$/, '')} (Dead)${d.closed_at > 0 ? ' ' + new Date(d.closed_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : ''}`;
+  return [code, d.asset_type, d.price > 0 ? 'Asking ' + shortMoney(Number(d.price)) : ''].filter(Boolean).join(' ');
+}
+const dealTag = (id) => { const l = dealLabel((st.deals || []).find((d) => d.id === id)); return l ? `<span class="badge deal-tag" title="The deal they were texted about">${esc(l)}</span>` : ''; };
+
 /** Pictures and videos a buyer texted: shown small, tap to open full size. The file is served by your Worker through a long private link. */
 function mediaHtml(raw) {
   let items = [];
@@ -183,7 +195,7 @@ function renderThread(keepScroll) {
     <div class="thread-head">
       <button class="btn sm back" data-act="back" style="display:none">&larr;</button>
       <span class="avatar">${esc(initials(c))}</span>
-      <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div></div>
+      <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div>${c.deal_id ? `<div style="margin-top:3px">${dealTag(c.deal_id)}</div>` : ''}</div>
       <span class="spacer"></span>
       ${c.sms_opt_out ? '<span class="badge red">Opted out</span><button class="btn sm" data-act="optin" title="Wrongly marked? Put them back on texts">Put back on texts</button>' : ''}
       <button class="btn sm" data-act="unread" title="Mark this conversation unread again">Mark unread</button>

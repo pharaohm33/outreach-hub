@@ -114,7 +114,8 @@ const COLUMNS = [
   // what a text about a deal can say, and what matching a buyer to a deal looks at. The address is typed by you, never synced (the site keeps addresses private).
   ['deals', 'city', "TEXT NOT NULL DEFAULT ''"], ['deals', 'state', "TEXT NOT NULL DEFAULT ''"], ['deals', 'county', "TEXT NOT NULL DEFAULT ''"],
   ['deals', 'arv', 'REAL NOT NULL DEFAULT 0'], ['deals', 'rehab', 'REAL NOT NULL DEFAULT 0'], ['deals', 'photos', 'INTEGER NOT NULL DEFAULT 0'], // after-repair value, rehab estimate, how many photos the site has
-  ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"], ['deals', 'offer_deadline', "TEXT NOT NULL DEFAULT ''"], // offer deadline as yyyy-mm-dd, from the deal page
+  ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"], ['deals', 'offer_deadline', "TEXT NOT NULL DEFAULT ''"], ['deals', 'closed_at', 'INTEGER NOT NULL DEFAULT 0'], // when the deal went dead (closed or off the market); 0 while it is live
+   // offer deadline as yyyy-mm-dd, from the deal page
   
   // the last property a buyer bought (from a skip-traced list): where, what and for how much
   ['contacts', 'buy_address', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_city', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_state', "TEXT NOT NULL DEFAULT ''"],
@@ -663,7 +664,7 @@ async function syncSmbDeals(env, list) {
     }
     if (want !== row.smb_status) {
       sets.push('smb_status = ?'); b.push(want);
-      if (row.status !== want) { sets.push('status = ?'); b.push(want); out[live ? 'reopened' : 'closed']++; }
+      if (row.status !== want) { sets.push('status = ?', 'closed_at = ?'); b.push(want, live ? 0 : Date.now()); out[live ? 'reopened' : 'closed']++; }
     }
     if (nums !== null && nums !== row.smb_numbers) { sets.push('smb_numbers = ?'); b.push(nums); out.numbers++; }
     if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, row.id);
@@ -1815,12 +1816,14 @@ const ROUTES = [
   /* inbox */
   ['GET', /^\/conversations$/, async ({ env, query }) => (await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' AND ? != '' AND lower(body) LIKE ? ORDER BY id DESC LIMIT 1) AS hit,
+      (SELECT ca.deal_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.contact_id = c.id AND m.direction = 'out' AND ca.deal_id IS NOT NULL ORDER BY m.id DESC LIMIT 1) AS deal_id,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_body,
       (SELECT direction FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_dir
       FROM contacts c WHERE c.last_message_at IS NOT NULL AND (? = '' OR lower(c.first_name || ' ' || c.last_name || ' ' || c.phone || ' ' || c.company) LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.status != 'cancelled' AND lower(m.body) LIKE ?))
       ORDER BY c.last_message_at DESC LIMIT 200`, ...(() => { const q = String(query.q || '').trim().toLowerCase().slice(0, 80), like = `%${q.replace(/[%_]/g, '')}%`; return [q, like, q, like, like]; })()))],
   ['GET', /^\/contacts\/(\d+)\/messages$/, async ({ env, args }) => ({
-    contact: { ...contactOut(await getContact(env, args[0])), deal_ids: await dealsOf(env, Number(args[0])) },
+    contact: { ...contactOut(await getContact(env, args[0])), deal_ids: await dealsOf(env, Number(args[0])),
+      deal_id: (await first(env, "SELECT ca.deal_id AS d FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.contact_id = ? AND m.direction = 'out' AND ca.deal_id IS NOT NULL ORDER BY m.id DESC LIMIT 1", Number(args[0])))?.d ?? null },
     messages: await Promise.all((await all(env, "SELECT * FROM messages WHERE contact_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 200", Number(args[0]))).reverse().map((m) => backfillMedia(env, m))),
   })],
   /* deals */
@@ -1865,7 +1868,12 @@ const ROUTES = [
     const sets = [], b = [];
     if ('name' in body) { const n = String(body.name).trim().slice(0, 120); if (!n) throw new ApiError(400, 'The deal needs a name'); sets.push('name = ?'); b.push(n); }
     if ('notes' in body) { sets.push('notes = ?'); b.push(String(body.notes)); }
-    if ('status' in body) { if (!['active', 'closed'].includes(body.status)) throw new ApiError(400, 'Status must be active or closed'); sets.push('status = ?'); b.push(body.status); }
+    if ('status' in body) {
+      if (!['active', 'closed'].includes(body.status)) throw new ApiError(400, 'Status must be active or closed');
+      sets.push('status = ?'); b.push(body.status);
+      const was = await first(env, 'SELECT status FROM deals WHERE id = ?', Number(args[0]));
+      if (was && was.status !== body.status) { sets.push('closed_at = ?'); b.push(body.status === 'closed' ? Date.now() : 0); }   // remember when it went dead
+    }
     for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
     for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
     if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }

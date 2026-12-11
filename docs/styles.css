@@ -274,3 +274,4 @@ pre { padding: 10px 12px; overflow-x: auto; }
   .incoming-bar { left: 12px; right: 12px; transform: none; top: calc(env(safe-area-inset-top) + 8px); }
   .login-wrap { align-items: start; padding-top: calc(env(safe-area-inset-top) + 40px); }
 }
+.badge.deal-tag { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); font-weight: 500; max-width: 100%; white-space: normal; }
