@@ -242,6 +242,15 @@ function closedStates(s, now = new Date()) {
   return Object.keys(STATE_TZ).filter((st) => { const w = dealWindow(s, { state: st }, now); return w.known && !w.open; });
 }
 
+/** The time where a deal is, for showing next to it: { local_now: '9:19pm', tz_name: 'Eastern', open, window_text, opens } or null when the deal has no state we can place. Present even when you turned the texting-hours rule off (then `rule` is false). */
+function dealTime(s, deal, now = new Date()) {
+  const tz = dealTz(deal);
+  if (!tz) return null;
+  const m = minutesIn(tz, now), w = dealWindow({ ...s, deal_hours: true }, deal, now);
+  const rule = !(s.deal_hours === false || s.deal_hours === 0);
+  return { local_now: clock(m), tz_name: TZ_NAME[tz], rule, open: !rule || w.open, window_text: w.window_text, opens: w.open ? 'now' : w.opens };
+}
+
 /** What the campaign form says about timing: how many texts can go out today inside the deal's hours and when the rest go. */
 function dealSchedule(s, deal, total, dripBody, now = new Date()) {
   const w = dealWindow(s, deal, now);
@@ -1832,7 +1841,7 @@ const ROUTES = [
       (SELECT count(DISTINCT m.contact_id) FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = d.id AND m.direction = 'out' AND m.status IN ('sent', 'delivered')) AS texted,
       (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND EXISTS (SELECT 1 FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = d.id AND m.contact_id = r.contact_id AND m.direction = 'out' AND m.sent_at IS NOT NULL AND r.created_at >= m.sent_at)) AS replied,
       (SELECT count(*) FROM deal_replies r JOIN campaigns ca ON ca.id = r.campaign_id WHERE ca.deal_id = d.id AND r.status = 'draft') AS waiting
-      FROM deals d ORDER BY (d.status = 'active') DESC, d.id DESC`)],
+      FROM deals d ORDER BY (d.status = 'active') DESC, d.id DESC`).then(async (rows) => { const s = await getSettings(env); return rows.map((d) => ({ ...d, time: dealTime(s, d) })); })],
   ['POST', /^\/deals$/, async ({ env, body }) => {
     const name = String(body.name || '').trim().slice(0, 120);
     if (!name) throw new ApiError(400, 'Give the deal a name, like the property address');
@@ -1959,7 +1968,7 @@ const ROUTES = [
       (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step > 0 AND status IN ('queued', 'sending')) AS followups_waiting,
       (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step > 0 AND status IN ('sent', 'delivered')) AS followups_sent,
       (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND r.contact_id IN (SELECT contact_id FROM messages WHERE campaign_id = ca.id AND sent_at IS NOT NULL) AND r.created_at >= ca.created_at) AS replies
-      FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`)],
+      FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`).then(async (rows) => { const s = await getSettings(env); const deals = new Map((await all(env, 'SELECT id, state FROM deals')).map((d) => [d.id, d])); return rows.map((c) => ({ ...c, deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null })); })],
   ['POST', /^\/campaigns$/, async ({ env, body, origin }) => {
     const name = String(body.name || '').trim() || 'Campaign';
     let text = String(body.body || '').trim();
@@ -2120,6 +2129,7 @@ const ROUTES = [
     const followups = await all(env, 'SELECT step, MIN(body) AS body, MIN(delay_ms) AS delay_ms FROM messages WHERE campaign_id = ? AND step > 0 GROUP BY step ORDER BY step', id);
     return {
       campaign: { id, name: ca.name, status: ca.status, body: ca.body, reply_mode: ca.reply_mode, reply_body: ca.reply_body, drip_seconds: ca.drip_seconds, from_number: ca.from_number, stop_on_reply: !!ca.stop_on_reply, deal_id: ca.deal_id, total: ca.total, audience: ca.audience, created_at: ca.created_at },
+      deal_time: deal ? dealTime(s, deal) : null,
       deal: deal ? { id: deal.id, name: deal.name, address: dealFullAddress(deal), zip: dealZip(deal), offer_deadline: deal.offer_deadline || '', price: deal.price, arv: deal.arv, rehab: deal.rehab, link: deal.link } : null,
       counts, followups,
       global: { deal_hours: !!s.deal_hours, deal_window_start: s.deal_window_start, deal_window_end: s.deal_window_end, timezone: s.timezone, sms_per_minute: s.sms_per_minute, append_footer: !!s.append_footer, sms_footer: s.sms_footer, deadline_cta: s.deadline_cta !== false, default_from_number: s.from_number, default_drip_seconds: s.drip_seconds },

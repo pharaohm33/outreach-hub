@@ -291,6 +291,10 @@ try {
     t('closing it again keeps the same date', again.data.closed_at === dead.data.closed_at, again.data);
     const live = await call('PUT', `/deals/${dnew.data.id}`, { status: 'active' });
     t('reopening it clears the dead date', live.data.status === 'active' && live.data.closed_at === 0, live.data);
+    const withTime = (await call('GET', '/deals')).data.find((q) => q.id === dnew.data.id);
+    t('a deal shows the time where it is (so you do not guess the time zone)', !!withTime.time && /^\d{1,2}:\d{2}(am|pm)$/.test(withTime.time.local_now) && withTime.time.tz_name === 'Eastern' && typeof withTime.time.open === 'boolean', withTime.time);
+    const noState = await call('POST', '/deals', { name: 'No state deal' });
+    t('a deal with no state has no local time', (await call('GET', '/deals')).data.find((q) => q.id === noState.data.id).time === null);
     const r = await call('POST', '/snippets/render', { id: made.data.id, contact_id: who.id, deal_id: d.id });
     t('a snippet is filled in with their name and the deal (zip included)', /^Hi Boxy, about the .* in Duck, NC 27949\./.test(r.data.text), r.data);
     const fu = (await call('GET', '/snippets')).data.find((x) => /Deal follow-up/.test(x.name));

@@ -66,6 +66,12 @@ function dealLabel(d) {
   if (d.status && d.status !== 'active') return `${code.replace(/\s*\([^)]*\)\s*$/, '')} (Dead)${d.closed_at > 0 ? ' ' + new Date(d.closed_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) : ''}`;
   return [code, d.asset_type, d.price > 0 ? 'Asking ' + shortMoney(Number(d.price)) : ''].filter(Boolean).join(' ');
 }
+/** "9:19pm Eastern where the deal is (6:19pm for you)" and whether texts can go out now, so you never have to work out the time zone. */
+function dealClock(t) {
+  if (!t) return '';
+  const mine = new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(' ', '').toLowerCase();
+  return `${t.local_now} ${t.tz_name} there (${mine} for you)${t.rule ? (t.open ? ' \u00b7 inside texting hours' : ` \u00b7 outside texting hours, opens ${t.opens}`) : ''}`;
+}
 const dealTag = (id) => { const l = dealLabel((st.deals || []).find((d) => d.id === id)); return l ? `<span class="badge deal-tag" title="The deal they were texted about">${esc(l)}</span>` : ''; };
 
 /** Pictures and videos a buyer texted: shown small, tap to open full size. The file is served by your Worker through a long private link. */
@@ -195,7 +201,7 @@ function renderThread(keepScroll) {
     <div class="thread-head">
       <button class="btn sm back" data-act="back" style="display:none">&larr;</button>
       <span class="avatar">${esc(initials(c))}</span>
-      <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div>${c.deal_id ? `<div style="margin-top:3px">${dealTag(c.deal_id)}</div>` : ''}</div>
+      <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div>${c.deal_id ? `<div style="margin-top:3px">${dealTag(c.deal_id)} <span class="muted small" title="Time where the deal is">\u{1F552} ${esc(dealClock((st.deals || []).find((d) => d.id === c.deal_id)?.time))}</span></div>` : ''}</div>
       <span class="spacer"></span>
       ${c.sms_opt_out ? '<span class="badge red">Opted out</span><button class="btn sm" data-act="optin" title="Wrongly marked? Put them back on texts">Put back on texts</button>' : ''}
       <button class="btn sm" data-act="unread" title="Mark this conversation unread again">Mark unread</button>
