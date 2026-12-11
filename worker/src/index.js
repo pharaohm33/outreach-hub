@@ -140,7 +140,7 @@ const DEFAULTS = {
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
   deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}.\n\nWe have a {{type}} deal in {{city}}, {{state}}. {{fit}}\n\n{{numbers}}\n\n{{disclaimer}}\n\nWant more details?',
-  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\n{{extras}}\n\nFull details:\n{{link}}\n\nLet us know if you are interested.',
+  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{extras}}\nFull details: {{link}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   sms_rate_est: 0.0085, deepseek_in_per_m: 0.28, deepseek_out_per_m: 0.42, // dollars: a text's estimated cost when SignalWire has not priced it yet; DeepSeek's price per million input / output tokens (change them if the prices change)
   snippets_seeded: false,
@@ -1331,13 +1331,14 @@ const dealZip = (deal) => (String(deal?.address || '').trim().match(/\b(\d{5})(?
 function dealTokens(deal, s, kind = 'first') {
   const place = [deal.city, deal.state].filter(Boolean).join(', ');
   return {
+    full_address: dealFullAddress(deal) || place || deal.name,
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', zip: dealZip(deal), county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
     type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
   };
 }
-const DEAL_WORDS = /\{\{(address|city|state|zip|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
+const DEAL_WORDS = /\{\{(address|full_address|city|state|zip|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
 /** The urgency line for a deal that has an offer deadline in the future (the deal page's 'Offer Deadline'): 'Offers are due December 18 (8 days left).' The first text adds the call to action to reply "More Info". '' when there is no deadline, it has passed, or deadline_cta is off. */
 function deadlineLine(deal, s, kind) {
@@ -1361,11 +1362,11 @@ function fillDeal(text, deal, s, kind = 'first') {
   const zip = dealZip(deal);
   if (!zip) text = String(text).replace(/[ \t]*\{\{zip\}\}/g, '');                // no zip on the deal: the word and the space before it disappear
   if (zip && !/\{\{zip\}\}/.test(text) && !text.includes(zip)) text = String(text).replace(/\{\{city\}\},\s*\{\{state\}\}/, '$& {{zip}}');
-  // RULE: the follow-up always gives the deal's full street address when the source has one, even in a template without {{extras}} or {{address}}. Before 'Full details:' (or the closing line).
+  // RULE: the follow-up always gives the deal's full street address when the source has one, even in a template without {{extras}}, {{address}} or {{full_address}}. It goes right under the greeting, at the top, with the deal link and the note about pictures.
   const fa = dealFullAddress(deal);
-  if (kind === 'follow' && fa && !/\{\{(extras|address)\}\}/.test(text) && !String(text).includes(deal.address)) {
-    const t = String(text), i = t.search(/Full details:|Let us know if you are interested/i);
-    text = i >= 0 ? t.slice(0, i).trimEnd() + '\n\nAddress: ' + fa + '\n\n' + t.slice(i) : t.trimEnd() + '\n\nAddress: ' + fa;
+  if (kind === 'follow' && fa && !/\{\{(extras|address|full_address)\}\}/.test(text) && !String(text).includes(deal.address)) {
+    const t = String(text), i = t.indexOf('\n\n');
+    text = i >= 0 ? t.slice(0, i) + '\n\nAddress: ' + fa + t.slice(i) : t.trimEnd() + '\n\nAddress: ' + fa;
   }
   let out = fillTokens(text, dealTokens(deal, s, kind));
   if (hasFigures(deal, s) && !out.includes(DISCLAIMER) && [dealNumbers(deal), dealBreakdown(deal, s)].some((f) => f && out.includes(f))) out += '\n\n' + DISCLAIMER;
@@ -1380,6 +1381,7 @@ const addFooter = (text, s, on) => (on && s.sms_footer && !/stop|quit/i.test(tex
 function dealWarnings(text, deal, s) {
   const w = [];
   if (/\{\{zip\}\}/.test(text) && !dealZip(deal)) w.push('This deal has no zip code yet (type it at the end of its address, like "12 Main St, Duck, NC 27949"), so texts leave it out.');
+  if (/\{\{full_address\}\}/.test(text) && !dealFullAddress(deal)) w.push('This deal has no street address yet, so {{full_address}} shows only the city and state. Add it on the deal.');
   if (/\{\{address\}\}/.test(text) && !deal.address) w.push('This deal has no street address yet, so texts show only the city and state. Add it on the deal.');
   if (/\{\{link\}\}/.test(text) && !deal.link) w.push('This deal has no link yet.');
   if (/\{\{price\}\}/.test(text) && !(Number(deal.price) > 0)) w.push('This deal has no price yet.');
