@@ -309,7 +309,7 @@ async function backfillMedia(env, m) {
   if (m.direction !== 'in' || m.media || !m.provider_sid || !/^\[media message\]$/.test(m.body || '')) return m;
   try {
     const d = await sw(env, 'GET', `/Messages/${encodeURIComponent(m.provider_sid)}/Media.json`);
-    const out = (d.media_list || d.media || []).slice(0, 10).map((x) => ({ k: randTok(), u: `https://${swHost(env)}${String(x.uri || '').replace(/\.json$/, '')}`, t: String(x.content_type || '') })).filter((x) => /\/Media\/[\w-]+$/.test(x.u));
+    const out = (d.media_list || d.media || []).slice(0, 10).map((x) => ({ k: randTok(), u: `https://${swHost(env)}${String(x.uri || '').replace(/\.json$/, '')}`, t: String(x.content_type || '') })).filter((x) => /\/Media\/[\w-]+$/.test(x.u) && !/^(text\/|application\/smil)/i.test(x.t));
     if (out.length) { const j = JSON.stringify(out); await run(env, 'UPDATE messages SET media = ? WHERE id = ?', j, m.id); return { ...m, media: j }; }
   } catch { /* SignalWire could not be asked: try again next time the thread is opened */ }
   return m;

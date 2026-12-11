@@ -60,7 +60,7 @@ async function markAllRead(btn) {
 function mediaHtml(raw) {
   let items = [];
   try { items = JSON.parse(raw) || []; } catch { items = []; }
-  return items.map((x) => {
+  return items.filter((x) => !/^(text\/|application\/smil)/i.test(x.t || '')).map((x) => {      // an MMS also carries a tiny text part: not worth a link
     const u = `${workerUrl()}/mm/${encodeURIComponent(x.k)}`;
     return /^image\//i.test(x.t || '') || !x.t ? `<a href="${u}" target="_blank" rel="noopener"><img src="${u}" alt="Picture they sent" style="max-width:240px;max-height:240px;border-radius:8px;display:block;margin-bottom:4px"></a>`
       : `<a href="${u}" target="_blank" rel="noopener">Open ${esc(String(x.t).split('/')[0] || 'attachment')} they sent</a><br>`;
