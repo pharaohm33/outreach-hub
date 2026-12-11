@@ -145,6 +145,7 @@ const DEFAULTS = {
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   sms_rate_est: 0.0085, deepseek_in_per_m: 0.28, deepseek_out_per_m: 0.42, // dollars: a text's estimated cost when SignalWire has not priced it yet; DeepSeek's price per million input / output tokens (change them if the prices change)
   snippets_seeded: false,
+  deepseek_daily_cap: 100, deepseek_pro_model: 'deepseek-v4-pro', // DeepSeek reads only an unclear reply: at most this many reads a day; the basic model reads words, the stronger one is used only when a reply has no words in it (an emoji)
   deadline_cta: true, // deal texts mention the offer deadline (and ask for a 'More Info' reply in the first text) when the deal has one
   reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
@@ -163,7 +164,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num', deepseek_daily_cap: 'int', deepseek_pro_model: 'str',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -802,7 +803,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow, classifyRule, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ },
+  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1412,18 +1413,23 @@ function classifyRule(text) {
   if (SOFT_NO.test(t)) return 'no';
   return 'unsure';
 }
-/** The cheapest DeepSeek model reads only the reply text (no name, number or address). Any trouble means 'unsure', so the follow-up waits for you. */
-async function classifyWithAI(env, text) {
-  if (!env.DEEPSEEK_API_KEY) return 'unsure';
+/** DeepSeek is used for one thing only: reading an unclear reply to a deal text. The basic model reads words; the stronger model is used only when the reply has no words in it (an emoji, "👍"). A picture, voice note or video cannot be read, so it waits for you. At most `deepseek_daily_cap` reads a day (default 100); past that, or on any trouble, the reply is 'unsure' and waits for you. */
+const HAS_WORDS = /[\p{L}\p{N}]/u;
+async function classifyWithAI(env, text, s = {}) {
+  const t = String(text || '').trim();
+  if (!env.DEEPSEEK_API_KEY || !t || /^\[media message\]$/.test(t)) return 'unsure';
+  const model = HAS_WORDS.test(t) ? 'deepseek-chat' : String(s.deepseek_pro_model || 'deepseek-v4-pro');
   try {
+    const cap = Number(s.deepseek_daily_cap ?? 100);
+    if (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap) return 'unsure';
     const r = await fetch('https://api.deepseek.com/chat/completions', {
       method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(8000),
-      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0, max_tokens: 3, messages: [
+      body: JSON.stringify({ model, temperature: 0, max_tokens: 3, thinking: { type: 'disabled' }, messages: [
         { role: 'system', content: 'A real estate investor was texted a short question asking whether they want details about a property deal. Classify their reply. Answer with exactly one word: YES (they want details or are open to it, including maybe), NO (they decline or ask not to be contacted), or UNSURE (anything else, such as a question or an off-topic message).' },
-        { role: 'user', content: String(text).slice(0, 300) }] }),
+        { role: 'user', content: t.slice(0, 300) }] }),
     });
     const d = await r.json().catch(() => ({}));
-    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0).catch(() => {});
+    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), model, Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0).catch(() => {});
     const a = String(d?.choices?.[0]?.message?.content || '').trim().toUpperCase();
     return a.startsWith('YES') ? 'yes' : a.startsWith('NO') ? 'no' : 'unsure';
   } catch { return 'unsure'; }
@@ -1452,7 +1458,7 @@ async function handleDealReply(env, ctx, c, body, s) {
   if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);    // asking for more info on a deal puts them on the Interested list, whatever the reply setting
   if (ca.reply_mode === 'off' || !ca.reply_body) { acts.push('No follow-up: replies are off for this campaign.'); return out(); }
   if (verdict === 'unsure' && ca.reply_mode === 'auto') {
-    verdict = await classifyWithAI(env, body);
+    verdict = await classifyWithAI(env, body, s);
     if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);
   }
   const ins = await run(env, 'INSERT OR IGNORE INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(?, ?, ?, ?, ?, ?)',

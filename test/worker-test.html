@@ -9,7 +9,7 @@ import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
 import { stateOfNumber, AREA_STATE } from '../docs/js/areacodes.js';
 import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
-const { normPhone, inWindow, classifyRule, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ } = worker.__test;
+const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ } = worker.__test;
 
 const out = document.getElementById('out');
 let pass = 0, fail = 0;
@@ -1156,6 +1156,18 @@ try {
   const dsCall = be.dsLog.at(-1);
   t('auto with DeepSeek: an unclear answer is read by the cheapest model and a YES sends the follow-up', be.dsLog.length === 1 && dsCall.model === 'deepseek-chat' && (await outs(au.A3)).length === 2, { ds: be.dsLog.length, outs: (await outs(au.A3)).length });
   t('DeepSeek only ever sees the reply text (no name, number or address)', !JSON.stringify(dsCall).includes(au.A3.phone) && !JSON.stringify(dsCall).includes('A3') && !/Dune/.test(JSON.stringify(dsCall)) && dsCall.auth === 'Bearer ds-test-key' && dsCall.max_tokens <= 5, dsCall);
+  { // DeepSeek stays cheap: words use the basic model, only a wordless reply (an emoji) uses the stronger one, media is never sent, and a daily cap stops runaway use
+    const set = { deepseek_daily_cap: 100, deepseek_pro_model: 'deepseek-v4-pro' }, n0 = be.dsLog.length;
+    be.dsAnswer.text = 'YES';
+    await classifyWithAI(be.env, 'sounds good, tell me more', set);
+    await classifyWithAI(be.env, '👍', set);
+    const wordsCall = be.dsLog[n0], emojiCall = be.dsLog[n0 + 1];
+    t('DeepSeek: a reply with words uses the basic model with thinking off', wordsCall?.model === 'deepseek-chat' && wordsCall.thinking?.type === 'disabled', wordsCall);
+    t('DeepSeek: only a reply with no words in it (an emoji) uses the stronger model', emojiCall?.model === 'deepseek-v4-pro' && emojiCall.thinking?.type === 'disabled', emojiCall);
+    const n1 = be.dsLog.length;
+    t('DeepSeek: a picture or voice note, or an empty reply, is never sent anywhere', (await classifyWithAI(be.env, '[media message]', set)) === 'unsure' && (await classifyWithAI(be.env, '   ', set)) === 'unsure' && be.dsLog.length === n1);
+    t('DeepSeek: the daily cap stops reads (unsure, nothing sent) and can be changed', (await classifyWithAI(be.env, 'what about the roof', { ...set, deepseek_daily_cap: 0 })) === 'unsure' && be.dsLog.length === n1 && (await classifyWithAI(be.env, 'what about the roof', { ...set, deepseek_daily_cap: 1000 })) === 'yes' && be.dsLog.length === n1 + 1);
+    t('DeepSeek settings can be saved (daily cap, stronger model name)', (await call('PUT', '/settings', { deepseek_daily_cap: 150 })).data.deepseek_daily_cap === 150 && (await call('PUT', '/settings', { deepseek_daily_cap: 100 })).data.deepseek_daily_cap === 100); }
   const autoN = Object.keys(au).length;
   r = await call('GET', `/deals/${autoDeal.id}`);
   const byStage = (k) => r.data.buyers.filter((b) => b.stage === k).map((b) => b.first_name).sort().join(',');
