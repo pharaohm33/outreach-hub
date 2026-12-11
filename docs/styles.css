@@ -112,7 +112,7 @@ tbody tr.click:hover { background: var(--panel-2); }
 .avatar { width: 34px; height: 34px; border-radius: 50%; background: var(--brand-soft); color: var(--brand); display: grid; place-items: center; font-weight: 700; font-size: 12px; flex: none; }
 
 /* inbox */
-.split { display: grid; grid-template-columns: 320px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100vh - 150px); height: calc(100dvh - 150px); min-height: 460px; }
+.split { display: grid; grid-template-columns: 320px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: calc(100vh - 205px); height: calc(100dvh - 205px); min-height: 420px; }   /* leaves room for the title above and the page padding below, so the Send box is never pushed off the screen */
 .conv-list { border-right: 1px solid var(--line); overflow-y: auto; min-height: 0; }
 .conv { display: flex; gap: 10px; padding: 12px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
 .conv:hover, .conv.active { background: var(--panel-2); }
