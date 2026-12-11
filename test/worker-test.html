@@ -1360,6 +1360,23 @@ try {
       t('failed report: a person who replied after failing shows as replied, not hidden', f.summary.replied === f.people.filter((x) => x.replied).length, f.summary); }
     t('score report: unscored contacts are grouped on their own', band('No score') !== undefined, r.data.bands.map((b) => b.band));
   }
+  // "wrong number" replies: the number is bad, the buyer is NOT put on do-not-text
+  {
+    await call('POST', '/contacts/import', { tags: ['wn'], contacts: ['W1', 'W2', 'W3', 'W4', 'W5', 'W6', 'W7'].map((n, i) => ({ first_name: n, phone: `41555598${String(i).padStart(2, '0')}` })) });
+    const wn = (await call('GET', '/contacts?tag=wn&limit=50')).data.contacts, idOf = (n) => wn.find((c) => c.first_name === n).id;
+    await call('PUT', `/contacts/${idOf('W6')}/list`, { list: 'buyer_interested' });
+    const say = async (n, body, i) => { const c = wn.find((x) => x.first_name === n); return be.webhook('/hook/sms', { From: c.phone, To: '+14155550100', Body: body, MessageSid: `SMwn${n}${i || ''}` }); };
+    const st = (n) => rows(`SELECT status, dnc, sms_opt_out, notes FROM contacts WHERE id = ${idOf(n)}`)[0];
+    const r1 = await say('W1', 'wrong number'); await say('W2', 'this is not his number, please remove this number'); const r3 = await say('W3', 'STOP'); await say('W4', 'never heard of him'); await say('W5', 'please stop texting me'); await say('W6', 'wrong number'); await say('W7', 'Yes, send me the details');
+    t('wrong number: marked Bad number, not do-not-text, not opted out, reason in notes', st('W1')[0] === 'bad_number' && st('W1')[1] === 0 && st('W1')[2] === 0 && /Wrong number/.test(st('W1')[3]), st('W1'));
+    t('wrong number: no "you are unsubscribed" auto reply goes back', !/unsubscribed|removed/i.test(r1.text) && r1.status === 200, r1);
+    t('wrong number plus "remove this number" is still just a bad number, not do-not-text', st('W2')[0] === 'bad_number' && st('W2')[1] === 0 && st('W2')[2] === 0, st('W2'));
+    t('a real STOP still puts them on do-not-text and gets the unsubscribed reply', st('W3')[0] === 'dnc' && st('W3')[1] === 1 && st('W3')[2] === 1 && /unsubscribed/i.test(r3.text), st('W3'));
+    t('"never heard of him" is a wrong number too', st('W4')[0] === 'bad_number' && st('W4')[1] === 0, st('W4'));
+    t('a plain "please stop texting me" still puts them on do-not-text', st('W5')[0] === 'dnc' && st('W5')[1] === 1, st('W5'));
+    t('a buyer already on your Interested list who says "wrong number" is left alone for you to read', st('W6')[0] === 'buyer_interested' && st('W6')[1] === 0 && st('W6')[2] === 0, st('W6'));
+    t('an ordinary reply changes nothing', st('W7')[0] !== 'bad_number' && st('W7')[1] === 0, st('W7'));
+  }
   // inbox: mark one conversation unread again, and mark everything read in one go
   {
     await call('POST', '/contacts/import', { tags: ['ur'], contacts: [{ first_name: 'U1', phone: '4155559701' }, { first_name: 'U2', phone: '4155559702' }] });
