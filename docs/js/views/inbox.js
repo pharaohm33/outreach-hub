@@ -346,10 +346,18 @@ export default {
     await loadConvs();
     const want = Number(params.get('c'));
     if (want) await openThread(want);
+    // Every 10 seconds ask a tiny question ("anything new?"); reload the lists only when something changed, and at least once a minute (to catch delivery updates).
+    let seen = '', quiet = 0;
     timer = setInterval(async () => {
       if (document.hidden) return;
-      try { await loadConvs(); if (st.active) await openThread(st.active, { keepScroll: true }); } catch { /* retry next tick */ }
-    }, 8000);
+      try {
+        const p = await get('/pulse'), sig = `${p.unread}:${p.msg_max}`;
+        if (sig === seen && ++quiet < 6) return;
+        seen = sig; quiet = 0;
+        await loadConvs();
+        if (st.active) await openThread(st.active, { keepScroll: true });
+      } catch { /* retry next tick */ }
+    }, 10000);
   },
   unmount() { clearInterval(timer); root.onclick = root.onchange = root.oninput = root.onkeydown = null; },
 };

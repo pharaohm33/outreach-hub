@@ -136,7 +136,7 @@ async function route() {
 async function pollUnread() {
   if (document.hidden || $('#app').hidden) return;
   try {
-    const st = await get('/stats');
+    const st = await get('/pulse');
     if (st.unread !== ctx.unread || st.new_voicemails !== ctx.newVoicemails) { ctx.unread = st.unread; ctx.newVoicemails = st.new_voicemails || 0; renderNav(current?.name); }
   } catch { /* ignore transient errors */ }
 }
@@ -171,7 +171,7 @@ $('#login-form').addEventListener('submit', async (e) => {
 });
 window.addEventListener('auth-failed', () => showLogin('Your password was rejected. Sign in again.'));
 window.addEventListener('hashchange', route);
-setInterval(pollUnread, 20000);
+setInterval(pollUnread, 60000);   // a cheap check once a minute (the Inbox checks more often while it is open)
 
 if (config.get().url) enter(); else showLogin();
 

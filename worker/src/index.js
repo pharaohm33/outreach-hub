@@ -90,6 +90,13 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started_at)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_created ON inbound_calls(created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_token ON inbound_calls(token)`,
+  // keep the busy screens from reading whole tables: counts and "since yesterday" lookups use these
+  `CREATE INDEX IF NOT EXISTS idx_messages_campaign ON messages(campaign_id, step, status, send_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_dir_created ON messages(direction, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_dir_sent ON messages(direction, sent_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_contacts_unread ON contacts(unread) WHERE unread > 0`,
+  `CREATE INDEX IF NOT EXISTS idx_contacts_status ON contacts(status)`,
+  `CREATE INDEX IF NOT EXISTS idx_inbound_status ON inbound_calls(status, heard)`,
 ];
 
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
@@ -542,7 +549,22 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * `drip_seconds` apart, other campaigns make them all due immediately (then capped by sms_per_minute per run).
  * `horizon` lets the once-a-minute cron also pick up messages due within the next few seconds and wait for them.
  */
-async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
+/** Could the every-minute job do anything right now? Only if a campaign is running outside its deal's closed hours, a text is stuck mid-send, or a one-off text is waiting. */
+async function somethingToSend(env) {
+  const r = await first(env, `SELECT
+    (SELECT count(*) FROM (SELECT 1 FROM messages WHERE status = 'sending' LIMIT 1)) AS sending,
+    (SELECT count(*) FROM (SELECT 1 FROM messages WHERE campaign_id IS NULL AND status = 'queued' LIMIT 1)) AS adhoc,
+    (SELECT count(*) FROM campaigns WHERE status = 'running') AS running`);
+  if (r.sending || r.adhoc) return true;
+  if (!r.running) return false;
+  const s = await getSettings(env);
+  if (!inWindow(s)) return false;
+  const closed = closedStates(s);
+  const live = await all(env, "SELECT d.state AS state FROM campaigns ca LEFT JOIN deals d ON d.id = ca.deal_id WHERE ca.status = 'running'");
+  return live.some((x) => !closed.includes(String(x.state || '').trim().toUpperCase()));
+}
+
+async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } = {}) {
   const s = await getSettings(env);
   if (!s.from_number && !s.messaging_service_sid) return { sent: 0, failed: 0, skipped: 'no_sender' };
   if (!inWindow(s)) return { sent: 0, failed: 0, skipped: 'outside_hours' };
@@ -550,10 +572,13 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
   const now = Date.now();
   await env.DB.batch([
     prep(env, "UPDATE messages SET status = 'queued' WHERE status = 'sending' AND sent_at < ?", now - 300000), // recover crashed claims
-    prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1 OR dnc = 1 OR status = 'bad_number')"),
-    // A follow-up is pointless if the text before it failed or was cancelled.
-    prep(env, `UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND step > 0 AND EXISTS (SELECT 1 FROM messages p
-      WHERE p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
+    // Tidy-up of texts that can never go out (the claim below already skips them): it scans every queued text, so the every-minute job only does it every 10 minutes.
+    ...(cleanup ? [
+      prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1 OR dnc = 1 OR status = 'bad_number')"),
+      // A follow-up is pointless if the text before it failed or was cancelled.
+      prep(env, `UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND step > 0 AND EXISTS (SELECT 1 FROM messages p
+        WHERE p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
+    ] : []),
   ]);
   // A deal's texts only go out inside the deal's own hours (its state's local time); outside them they stay queued and go out the next morning.
   const closed = closedStates(s);
@@ -561,7 +586,8 @@ async function processQueue(env, origin, { limit, horizon = 0 } = {}) {
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
       LEFT JOIN campaigns ca ON ca.id = m.campaign_id
-      WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND (ca.id IS NULL OR ca.status = 'running')${holdDeal}
+      WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number' AND (ca.id IS NULL OR ca.status = 'running')${holdDeal}
+        AND NOT (m.step > 0 AND EXISTS (SELECT 1 FROM messages p WHERE p.campaign_id = m.campaign_id AND p.contact_id = m.contact_id AND p.step < m.step AND p.status IN ('failed', 'undelivered', 'cancelled')))
       ORDER BY m.send_at, m.id LIMIT ?)
       RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, n).all()).results;
   let sent = 0, failed = 0;
@@ -709,13 +735,19 @@ async function applyDisposition(env, call, disposition, notes) {
 
 /* ---------- HTTP entry ---------- */
 let schemaReady;
+const schemaStamp = () => { let h = 5381; for (const ch of JSON.stringify([SCHEMA, COLUMNS, INDEXES])) h = ((h * 33) ^ ch.charCodeAt(0)) >>> 0; return String(h); };
 async function setupSchema(env) {
+  // The tables, columns and indexes only need checking when this file changed them; otherwise one tiny read says "already done".
+  await run(env, 'CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)');
+  const stamp = schemaStamp();
+  if ((await first(env, "SELECT value FROM meta WHERE key = 'schema'"))?.value === stamp) return;
   await env.DB.batch(SCHEMA.map((q) => env.DB.prepare(q)));
   for (const [table, col, def] of COLUMNS) {
     const have = (await all(env, `PRAGMA table_info(${table})`)).map((c) => c.name);
     if (!have.includes(col)) await run(env, `ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
   }
   await env.DB.batch(INDEXES.map((q) => env.DB.prepare(q)));
+  await run(env, "INSERT INTO meta(key, value) VALUES('schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", stamp);
 }
 function ensureSchema(env) {
   schemaReady ||= setupSchema(env).catch((e) => { schemaReady = null; throw e; });
@@ -765,8 +797,9 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       await ensureSchema(env);
+      if (!(await somethingToSend(env))) return;   // idle minutes cost three tiny reads instead of a queue scan
       const s = await getSettings(env);
-      if (s.public_url) await processQueue(env, s.public_url, { horizon: 30000 });
+      if (s.public_url) await processQueue(env, s.public_url, { horizon: 30000, cleanup: new Date().getUTCMinutes() % 10 === 0 });
     })());
   },
 };
@@ -1960,15 +1993,23 @@ const ROUTES = [
   }],
 
   /* campaigns */
-  ['GET', /^\/campaigns$/, async ({ env }) => all(env, `SELECT ca.*,
-      (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step = 0 AND status IN ('queued', 'sending')) AS queued,
-      (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step = 0 AND status IN ('sent', 'delivered')) AS sent,
-      (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step = 0 AND status = 'delivered') AS delivered,
-      (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step = 0 AND status IN ('failed', 'undelivered')) AS failed,
-      (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step > 0 AND status IN ('queued', 'sending')) AS followups_waiting,
-      (SELECT count(*) FROM messages WHERE campaign_id = ca.id AND step > 0 AND status IN ('sent', 'delivered')) AS followups_sent,
-      (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND r.contact_id IN (SELECT contact_id FROM messages WHERE campaign_id = ca.id AND sent_at IS NOT NULL) AND r.created_at >= ca.created_at) AS replies
-      FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`).then(async (rows) => { const s = await getSettings(env); const deals = new Map((await all(env, 'SELECT id, state FROM deals')).map((d) => [d.id, d])); return rows.map((c) => ({ ...c, deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null })); })],
+  ['GET', /^\/campaigns$/, async ({ env }) => {
+    const rows = await all(env, `SELECT ca.*,
+      (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND r.created_at >= ca.created_at AND r.contact_id IN (SELECT contact_id FROM messages WHERE campaign_id = ca.id AND sent_at IS NOT NULL)) AS replies
+      FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`);
+    const ids = rows.map((c) => c.id);
+    // one pass over each campaign's texts (instead of six separate counts)
+    const tally = ids.length ? await all(env, `SELECT campaign_id AS id, step > 0 AS fu, status, count(*) AS n FROM messages WHERE campaign_id IN (${ids.map(() => '?').join(',')}) GROUP BY campaign_id, fu, status`, ...ids) : [];
+    const count = (id, fu, ...sts) => tally.filter((t) => t.id === id && !!t.fu === fu && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
+    const s = await getSettings(env);
+    const deals = new Map((await all(env, 'SELECT id, state FROM deals')).map((d) => [d.id, d]));
+    return rows.map((c) => ({
+      ...c,
+      queued: count(c.id, false, 'queued', 'sending'), sent: count(c.id, false, 'sent', 'delivered'), delivered: count(c.id, false, 'delivered'), failed: count(c.id, false, 'failed', 'undelivered'),
+      followups_waiting: count(c.id, true, 'queued', 'sending'), followups_sent: count(c.id, true, 'sent', 'delivered'),
+      deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null,
+    }));
+  }],
   ['POST', /^\/campaigns$/, async ({ env, body, origin }) => {
     const name = String(body.name || '').trim() || 'Campaign';
     let text = String(body.body || '').trim();
@@ -2416,6 +2457,11 @@ const ROUTES = [
     }
     return { bands: order.map((k) => out[k]).filter((b) => b.texted) };
   }],
+  // What the screens poll: three tiny reads. They reload the heavy lists only when this changes.
+  ['GET', /^\/pulse$/, async ({ env }) => first(env, `SELECT
+      (SELECT count(*) FROM contacts WHERE unread > 0) AS unread,
+      (SELECT count(*) FROM inbound_calls WHERE status = 'voicemail' AND heard = 0) AS new_voicemails,
+      (SELECT max(id) FROM messages) AS msg_max`)],
   ['GET', /^\/stats$/, async ({ env }) => {
     const since = Date.now() - 86400000;
     return first(env, `SELECT

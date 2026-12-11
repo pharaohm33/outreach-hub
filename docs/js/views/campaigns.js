@@ -224,7 +224,7 @@ async function loadList() {
   await loadReplies();
   const running = list.some((c) => c.status === 'running');
   clearTimeout(timer);
-  timer = setTimeout(() => loadList().catch(() => {}), running ? 5000 : 20000);
+  timer = setTimeout(() => { if (document.hidden) { timer = setTimeout(() => loadList().catch(() => {}), 30000); return; } loadList().catch(() => {}); }, running ? 10000 : 60000);
 }
 
 async function launch() {

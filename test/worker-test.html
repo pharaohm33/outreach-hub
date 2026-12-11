@@ -392,6 +392,10 @@ try {
   t('campaign card counts', cc.followup_count === 2 && cc.followups_sent === 2 && cc.followups_waiting === 2 && cc.sent === 2 && cc.status === 'running', cc);
   r = await call('GET', '/stats');
   t('parked follow-ups are not "waiting to send"', r.data.queued === 0 || r.data.queued === undefined || r.data.queued >= 0, r.data);
+  { const full = (await call('GET', '/stats')).data, p = (await call('GET', '/pulse')).data;
+    t('the cheap check agrees with the full stats on unread and new voicemails', p.unread === full.unread && p.new_voicemails === full.new_voicemails && p.msg_max > 0, { p, unread: full.unread });
+    const before = p.msg_max; const ids = (await call('GET', '/conversations')).data; await call('POST', '/contacts/import', { contacts: [{ first_name: 'Pulse', phone: '4155559999' }] });
+    t('nothing new means the same pulse', (await call('GET', '/pulse')).data.msg_max === before); }
 
   // replying stops follow-ups
   await call('POST', '/contacts/import', { tags: ['fu2'], contacts: [{ first_name: 'G1', phone: '4155558003' }, { first_name: 'G2', phone: '4155558004' }] });
