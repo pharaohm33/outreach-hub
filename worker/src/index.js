@@ -1413,11 +1413,12 @@ function classifyRule(text) {
   if (SOFT_NO.test(t)) return 'no';
   return 'unsure';
 }
-/** DeepSeek is used for one thing only: reading an unclear reply to a deal text. The basic model reads words; the stronger model is used only when the reply has no words in it (an emoji, "👍"). A picture, voice note or video cannot be read, so it waits for you. At most `deepseek_daily_cap` reads a day (default 100); past that, or on any trouble, the reply is 'unsure' and waits for you. */
-const HAS_WORDS = /[\p{L}\p{N}]/u;
+/** DeepSeek is used for one thing only: reading an unclear reply to a deal text. The basic model reads words; the stronger model is used only when the reply has an emoji and no words ("👍"); punctuation alone ("??") is not sent at all. A picture, voice note or video cannot be read, so it waits for you. At most `deepseek_daily_cap` reads a day (default 100); past that, or on any trouble, the reply is 'unsure' and waits for you. */
+const HAS_WORDS = /[\p{L}\p{N}]/u, HAS_EMOJI = /\p{Extended_Pictographic}/u;
 async function classifyWithAI(env, text, s = {}) {
   const t = String(text || '').trim();
   if (!env.DEEPSEEK_API_KEY || !t || /^\[media message\]$/.test(t)) return 'unsure';
+  if (!HAS_WORDS.test(t) && !HAS_EMOJI.test(t)) return 'unsure';          // only punctuation ("??"): nothing for any model to read, it waits for you
   const model = HAS_WORDS.test(t) ? 'deepseek-chat' : String(s.deepseek_pro_model || 'deepseek-v4-pro');
   try {
     const cap = Number(s.deepseek_daily_cap ?? 100);

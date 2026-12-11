@@ -1164,7 +1164,10 @@ try {
     const wordsCall = be.dsLog[n0], emojiCall = be.dsLog[n0 + 1];
     t('DeepSeek: a reply with words uses the basic model with thinking off', wordsCall?.model === 'deepseek-chat' && wordsCall.thinking?.type === 'disabled', wordsCall);
     t('DeepSeek: only a reply with no words in it (an emoji) uses the stronger model', emojiCall?.model === 'deepseek-v4-pro' && emojiCall.thinking?.type === 'disabled', emojiCall);
+    await classifyWithAI(be.env, '👍 sounds good', set);
+    t('DeepSeek: an emoji with words still uses the basic model', be.dsLog.at(-1)?.model === 'deepseek-chat', be.dsLog.at(-1));
     const n1 = be.dsLog.length;
+    t('DeepSeek: punctuation alone ("??") is not sent to any model', (await classifyWithAI(be.env, '??', set)) === 'unsure' && (await classifyWithAI(be.env, '...', set)) === 'unsure' && be.dsLog.length === n1);
     t('DeepSeek: a picture or voice note, or an empty reply, is never sent anywhere', (await classifyWithAI(be.env, '[media message]', set)) === 'unsure' && (await classifyWithAI(be.env, '   ', set)) === 'unsure' && be.dsLog.length === n1);
     t('DeepSeek: the daily cap stops reads (unsure, nothing sent) and can be changed', (await classifyWithAI(be.env, 'what about the roof', { ...set, deepseek_daily_cap: 0 })) === 'unsure' && be.dsLog.length === n1 && (await classifyWithAI(be.env, 'what about the roof', { ...set, deepseek_daily_cap: 1000 })) === 'yes' && be.dsLog.length === n1 + 1);
     t('DeepSeek settings can be saved (daily cap, stronger model name)', (await call('PUT', '/settings', { deepseek_daily_cap: 150 })).data.deepseek_daily_cap === 150 && (await call('PUT', '/settings', { deepseek_daily_cap: 100 })).data.deepseek_daily_cap === 100); }
