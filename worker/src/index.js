@@ -379,11 +379,30 @@ const whoIs = (c, phone) => { const name = [c?.first_name, c?.last_name].filter(
 /** Tap-to-file buttons under an alert. "L|<contact id>|<list>" is what Telegram sends back when one is pressed. */
 const LIST_SHORT = { dnc: 'DNC', non_responsive_buyer: 'Non-Responsive', responsive_buyer: 'Responsive', buyer_interested: 'Interested', negotiation: 'Negotiation', offer_accepted: 'Offer Accepted', under_contract: 'Under Contract', closed: 'Closed' };
 const activeDeals = (env) => all(env, "SELECT id, name FROM deals WHERE status = 'active' ORDER BY id DESC LIMIT 8");
+const shortMoney = (n) => (n >= 1e6 ? '$' + +(n / 1e6).toFixed(2) + 'M' : n >= 1000 ? '$' + Math.round(n / 1000) + 'k' : n > 0 ? '$' + n : '');
+/** The deal the way the Inbox tag shows it: "PA-3 (Condo) Townhouse Asking $95k", or "PA-3 (Dead) Dec 10" once it is dead. */
+function dealShort(d) {
+  const code = String(d?.name || '').split(' \u00b7 ')[0];
+  if (d?.status && d.status !== 'active') return `${code.replace(/\s*\([^)]*\)\s*$/, '')} (Dead)${d.closed_at > 0 ? ' ' + new Date(d.closed_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/New_York' }) : ''}`;
+  return [code, d?.asset_type, d?.price > 0 ? 'Asking ' + shortMoney(Number(d.price)) : ''].filter(Boolean).join(' ');
+}
+/** A tap-to-open button that takes you straight to this person's conversation in the hub (needs the app address saved in Settings). */
+const openRow = (s, contactId) => (s.app_url ? [{ text: '\u{1F517} Open in Outreach Hub', url: `${s.app_url.replace(/#.*$/, '')}#/inbox?c=${contactId}` }] : null);
+/** The deal a buyer was last texted about. */
+const lastDealOf = (env, contactId) => first(env, "SELECT d.* FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id JOIN deals d ON d.id = ca.deal_id WHERE m.contact_id = ? AND m.direction = 'out' ORDER BY m.id DESC LIMIT 1", contactId);
+/** Several Telegram messages in order (one after the other, so the alert always lands before the draft under it). */
+async function notifySeq(env, ctx, items) {
+  if (!telegramReady(env) || !items.length) return;
+  const p = (async () => { for (const [text, markup] of items) await sendTelegram(env, text, markup); })();
+  if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+}
 async function alertKeyboard(env, contactId, current) {
   const btn = (k) => ({ text: (k === current ? '✅ ' : '') + (k === 'dnc' ? '🚫 ' : '') + LIST_SHORT[k], callback_data: `L|${contactId}|${k}` });
   const rows = [['buyer_interested', 'negotiation'], ['offer_accepted', 'under_contract'], ['closed', 'non_responsive_buyer'], ['responsive_buyer', 'dnc']].map((r) => r.map(btn));
   if (LISTS.includes(current)) rows.push([{ text: '↩️ Take off list', callback_data: `L|${contactId}|-` }]);
   if ((await activeDeals(env)).length) rows.push([{ text: '📁 Add to a deal', callback_data: `DM|${contactId}` }]);
+  const open = openRow(await getSettings(env), contactId);
+  if (open) rows.unshift(open);
   return { inline_keyboard: rows };
 }
 /** The deal picker: one button per open deal, ticked when this buyer is already on it. */
@@ -917,12 +936,30 @@ async function webhook(request, env, url, ctx) {
     } else if (OPT_IN.test(body)) {
       stmts.push(prep(env, 'UPDATE contacts SET sms_opt_out = 0 WHERE id = ?', c.id));
     }
-    await env.DB.batch(stmts);
-    if (s.tg_texts) {
-      const stop = asksToStop(body);
-      await notify(env, ctx, `${stop ? '🚫' : isReaction(body) ? '👍' : '💬'} ${whoIs(c, phone)}${!stop && isReaction(body) ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}\n${body.slice(0, 600)}${mediaLines}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${appLink(s, 'inbox?c=' + c.id)}`, telegramReady(env) ? await alertKeyboard(env, c.id, c.status) : undefined);
+    const res = await env.DB.batch(stmts);
+    // Everything done automatically for this reply, so the alert can say it and you can fix anything that is wrong.
+    const acts = [], stop = asksToStop(body), react = isReaction(body);
+    if (stop) acts.push('Marked do-not-text: no more automatic texts to them, and their waiting texts were cancelled.');
+    else if (OPT_IN.test(body)) acts.push('Put them back on texts (they replied START).');
+    else if (react) acts.push('Counted as a reaction: not an opt-out and not an answer.');
+    const cancelled = Number(res[2]?.meta?.changes || 0);
+    if (cancelled) acts.push(`Cancelled ${cancelled} waiting follow-up text${cancelled === 1 ? '' : 's'} because they replied.`);
+    let deal = null, prompt = null;
+    if (!stop && !OPT_IN.test(body) && !react) {   // a reaction quotes our own text: it is not an answer
+      const bb = await captureBuyBox(env, ctx, c, body, s).catch(() => ''); if (bb) acts.push(bb);
+      const dr = await handleDealReply(env, ctx, c, body, s).catch(() => null);
+      if (dr) { acts.push(...dr.acts); deal = dr.deal; prompt = dr.prompt; }
     }
-    if (!asksToStop(body) && !OPT_IN.test(body) && !isReaction(body)) { await captureBuyBox(env, ctx, c, body, s).catch(() => {}); await handleDealReply(env, ctx, c, body, s).catch(() => {}); }   // a reaction quotes our own text: it is not an answer
+    deal ||= await lastDealOf(env, c.id).catch(() => null);
+    if (!acts.length) acts.push('Nothing automatic. It is unread in your Inbox for you to answer.');
+    const items = [];
+    if (s.tg_texts) {
+      const head = `${stop ? '🚫' : react ? '👍' : '💬'} ${whoIs(c, phone)}${!stop && react ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}`;
+      const text = `${head}\n${body.slice(0, 600)}${mediaLines}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${deal ? `\n📁 About: ${dealShort(deal)}` : ''}\n\nWhat was done:\n${acts.map((x) => '• ' + x).join('\n')}`;
+      items.push([text, telegramReady(env) ? await alertKeyboard(env, c.id, (await getContact(env, c.id))?.status ?? c.status) : undefined]);
+    }
+    if (prompt) items.push([prompt.text, prompt.markup]);
+    await notifySeq(env, ctx, items);
     return cxml(reply);
   }
 
@@ -1149,10 +1186,10 @@ function parseBuyBox(body) {
 /** A buyer told us what they want: remember it on them (buy box, tag, a note with the value of what they own), move them to Responsive Buyer if they are not further along, and tell you. */
 async function captureBuyBox(env, ctx, c, body, s) {
   const bb = parseBuyBox(body);
-  if (!bb) return;
+  if (!bb) return '';
   const cur = await getContact(env, c.id);
   const have = String(cur.buy_box || '');
-  if (lc(have).includes(lc(bb.label))) return;
+  if (lc(have).includes(lc(bb.label))) return '';
   const box = have ? `${have}; ${bb.label}` : bb.label;
   const owns = cur.buy_address ? ` They own ${cur.buy_address}${cur.buy_type ? ' (' + cur.buy_type + ')' : ''}${cur.buy_value > 0 ? `, worth about ${money(cur.buy_value)} (AVM)` : ''}${cur.buy_price > 0 ? `, bought for ${money(cur.buy_price)}${cur.buy_date ? ' on ' + cur.buy_date : ''}` : ''}.` : '';
   const note = `${new Date().toISOString().slice(0, 10)}: asked for ${bb.label} ("${String(body).trim().slice(0, 80)}").${owns}`;
@@ -1160,7 +1197,7 @@ async function captureBuyBox(env, ctx, c, body, s) {
   const tags = tagStr([...tagArr(cur.tags), ...bb.kinds.map((k) => 'wants-' + tagNames[k])]);
   const goResponsive = !LISTS.includes(cur.status) || cur.status === 'non_responsive_buyer';
   await run(env, `UPDATE contacts SET buy_box = ?, tags = ?, notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END${goResponsive ? ", status = 'responsive_buyer'" : ''}, updated_at = ? WHERE id = ?`, box, tags, note, note, Date.now(), cur.id);
-  await Promise.resolve(notify(env, ctx, `📦 ${whoIs(cur, cur.phone)} told us their buy box: ${bb.label}.${owns}${goResponsive ? ' Moved to Responsive Buyer.' : ''}`)).catch(() => {});
+  return `Saved their buy box (${bb.label}) on their contact, with a tag and a note.${owns}${goResponsive ? ' Moved to Responsive Buyer.' : ''}`;
 }
 function propKind(v) {
   const t = lc(v);
@@ -1382,42 +1419,47 @@ const renderFollowup = (template, deal, c, s) => addFooter(fillTokens(fillDeal(t
 /** A buyer who wants more on a deal moves to the Interested list. Never moves anyone backwards (negotiation, offer accepted, under contract, closed stay as they are) or off the do-not-text list. */
 const PAST_INTERESTED = ['buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed', 'dnc'];
 async function markInterested(env, c) {
-  if (c.dnc || c.sms_opt_out || PAST_INTERESTED.includes(c.status)) return;
+  if (c.dnc || c.sms_opt_out || PAST_INTERESTED.includes(c.status)) return false;
   await setList(env, c.id, 'buyer_interested');
+  return true;
 }
 /** A buyer answered a deal text. Decide what to do (nothing, send the follow-up, or put a draft in front of you). Never throws into the webhook. */
 async function handleDealReply(env, ctx, c, body, s) {
-  const now = Date.now();
+  const now = Date.now(), acts = [];
   const ca = await first(env, `SELECT ca.id, ca.deal_id, ca.reply_mode, ca.reply_body FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
     WHERE m.contact_id = ? AND m.direction = 'out' AND m.step = 0 AND m.status IN ('sent', 'delivered') AND ca.deal_id IS NOT NULL AND m.sent_at > ?
     ORDER BY m.id DESC LIMIT 1`, c.id, now - 14 * 86400000);
-  if (!ca) return;
+  if (!ca) return null;
+  const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', ca.deal_id);
+  const out = (extra = {}) => ({ acts, deal, ...extra });
+  const moved = 'Moved to Buyer Interested (they asked for details).';
   let verdict = classifyRule(body);
-  if (verdict === 'yes') await markInterested(env, c).catch(() => {});    // asking for more info on a deal puts them on the Interested list, whatever the reply setting
-  if (ca.reply_mode === 'off' || !ca.reply_body) return;
+  if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);    // asking for more info on a deal puts them on the Interested list, whatever the reply setting
+  if (ca.reply_mode === 'off' || !ca.reply_body) { acts.push('No follow-up: replies are off for this campaign.'); return out(); }
   if (verdict === 'unsure' && ca.reply_mode === 'auto') {
     verdict = await classifyWithAI(env, body);
-    if (verdict === 'yes') await markInterested(env, c).catch(() => {});
+    if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);
   }
   const ins = await run(env, 'INSERT OR IGNORE INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(?, ?, ?, ?, ?, ?)',
     c.id, ca.id, String(body).slice(0, 500), verdict, verdict === 'no' ? 'declined' : 'draft', now);
-  if (!ins.meta.changes || verdict === 'no') return; // already handled for this deal, or they said no
+  if (!ins.meta.changes) { acts.push('Already handled their first reply to this deal, so no new follow-up.'); return out(); }
+  if (verdict === 'no') { acts.push('They said no to this deal: no follow-up drafted.'); return out(); }
   const id = ins.meta.last_row_id;
-  const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', ca.deal_id);
-  if (!deal) return;
+  if (!deal) return out();
   const draft = renderFollowup(ca.reply_body, deal, c, s);
   await run(env, 'UPDATE deal_replies SET draft = ? WHERE id = ?', draft, id);
   if (ca.reply_mode === 'auto' && verdict === 'yes') {
     await sendReplyDraft(env, id);
-    await notify(env, ctx, `✅ ${whoIs(c, c.phone)} wants details on ${deal.name}. The follow-up is sending now.`);
-    return;
+    acts.push('The follow-up is sending now (it goes out inside your sending hours) and they are on the deal.');
+    return out();
   }
-  const why = verdict === 'yes' ? 'Sounds interested' : 'Not sure what they mean';
-  // Two messages: what they said, then the follow-up on its own, exactly as the buyer would get it, with the buttons under it.
-  await notify(env, null, `✋ ${whoIs(c, c.phone)} replied about ${deal.name}:\n"${String(body).slice(0, 300)}"\n(${why}.)\n\nIs the next message what you want to send them? Tap a button under it. To answer in your own words instead, reply from the hub:${appLink(s, `inbox?c=${c.id}`)}`);
+  acts.push(`Drafted a follow-up (${verdict === 'yes' ? 'sounds interested' : 'not sure what they mean'}). Nothing goes to them until you tap Yes under the draft in the next message, or you answer in the hub.`);
+  // The follow-up on its own, exactly as the buyer would get it, with the buttons under it.
   const rows = [[{ text: '✅ Yes, send this', callback_data: `RA|${id}` }, { text: '❌ Skip', callback_data: `RS|${id}` }]];
   if (verdict !== 'yes') rows.push([{ text: '⭐ Interested', callback_data: `RI|${id}` }, { text: '🚫 Not interested', callback_data: `RN|${id}` }]);
-  await notify(env, null, draft, { inline_keyboard: rows });
+  const open = openRow(s, c.id);
+  if (open) rows.push(open);
+  return out({ prompt: { text: draft, markup: { inline_keyboard: rows } } });
 }
 /** Queue the follow-up (the minute cron sends it, inside your sending hours) and put the buyer on the deal. `text` lets you edit the draft first. */
 async function sendReplyDraft(env, replyId, text) {

@@ -667,10 +667,18 @@ try {
   t('test alert also connects the tap buttons', r.data.buttons === true && /\/hook\/telegram\?k=/.test(sh?.url) && sh.allowed_updates[0] === 'callback_query', { r: r.data, sh });
   let n0 = be.tgLog.length;
   hook = await be.webhook('/hook/sms', { From: '+14155550101', Body: 'Yes, interested. What are the terms?', MessageSid: 'SMtg1' });
-  t('incoming text alerts you with sender and message', hook.status === 200 && be.tgLog.length === n0 + 1 && /^💬 .*\(415\) 555-0101\)?\nYes, interested/.test(be.tgLog.at(-1).text) && /#\/inbox\?c=\d+$/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  t('incoming text alerts you with sender and message', hook.status === 200 && be.tgLog.length === n0 + 1 && /^💬 .*\(415\) 555-0101\)?\nYes, interested/.test(be.tgLog.at(-1).text) && (be.tgLog.at(-1).reply_markup?.inline_keyboard.flat() || []).some((b) => /^https:\/\/me\.github\.io\/outreach-hub\/#\/inbox\?c=\d+$/.test(b.url || '')), be.tgLog.at(-1));
+  t('the alert says what was done (even when nothing automatic happened) and has an Open in Outreach Hub button', /What was done:\n• Nothing automatic/.test(be.tgLog.at(-1).text) && be.tgLog.at(-1).reply_markup.inline_keyboard[0][0].text.includes('Open in Outreach Hub'), be.tgLog.at(-1));
   n0 = be.tgLog.length;
   hook = await be.webhook('/hook/sms', { From: '+14155559988', Body: 'STOP', MessageSid: 'SMtg2' });
   t('a STOP reply is flagged', be.tgLog.length === n0 + 1 && /^🚫 \(415\) 555-9988 replied STOP/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  t('a STOP alert says what was done', /What was done:\n• Marked do-not-text/.test(be.tgLog.at(-1).text), be.tgLog.at(-1).text);
+  n0 = be.tgLog.length;
+  hook = await be.webhook('/hook/sms', { From: '+14155559955', Body: 'Multi family please', MessageSid: 'SMtg3' });
+  t('a buy box reply shows their words and that the buy box was saved and they moved to Responsive Buyer, in one alert', be.tgLog.length === n0 + 1 && /^💬 .*\nMulti family please/.test(be.tgLog.at(-1).text) && /Saved their buy box \(multifamily/.test(be.tgLog.at(-1).text) && /Moved to Responsive Buyer/.test(be.tgLog.at(-1).text), be.tgLog.at(-1).text);
+  n0 = be.tgLog.length;
+  hook = await be.webhook('/hook/sms', { From: '+14155559955', Body: 'Reacted ❤️ to “Offers are due. Reply QUIT to opt out.”', MessageSid: 'SMtg4' });
+  t('a reaction alert says it was only a reaction', /^👍 /.test(be.tgLog.at(-1).text) && /What was done:\n• Counted as a reaction/.test(be.tgLog.at(-1).text), be.tgLog.at(-1).text);
   // tap-to-list buttons
   const tgContact = (await call('GET', '/contacts?q=4155550101')).data.contacts[0];
   hook = await be.webhook('/hook/sms', { From: '+14155550101', Body: 'Send me the address', MessageSid: 'SMtgb1' });
@@ -1052,10 +1060,10 @@ try {
   await be.webhook('/hook/sms', { From: greta.phone, Body: 'Yes, send me the details', MessageSid: 'SMdr1' });
   let tg = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage'));
   const draftMsg = tg.find((x) => (x.reply_markup?.inline_keyboard.flat() || []).some((b) => /^RA\|/.test(b.callback_data)));
-  const askMsg = tg.find((x) => /Is the next message what you want to send/.test(x.text));
+  const askMsg = tg.find((x) => /^💬 /.test(x.text));
   const draftBtns = draftMsg?.reply_markup?.inline_keyboard.flat() || [];
   t('manual: a yes puts the drafted follow-up in Telegram with Send and Skip buttons', draftMsg && /Asking: \$225,000/.test(draftMsg.text) && draftBtns.some((b) => /^RA\|\d+$/.test(b.callback_data)) && draftBtns.some((b) => /^RS\|\d+$/.test(b.callback_data)), tg);
-  t('manual: Telegram first says what they replied and asks if the next message is what you want to send', askMsg && /Greta/.test(askMsg.text) && /Yes, send me the details/.test(askMsg.text) && tg.indexOf(askMsg) < tg.indexOf(draftMsg), tg.map((x) => x.text));
+  t('manual: Telegram first shows what they replied, the deal and what was done (moved to Interested, draft waiting), with an Open in Outreach Hub button, then the draft', askMsg && /Greta/.test(askMsg.text) && /Yes, send me the details/.test(askMsg.text) && /About: /.test(askMsg.text) && /Moved to Buyer Interested/.test(askMsg.text) && /Drafted a follow-up/.test(askMsg.text) && askMsg.reply_markup.inline_keyboard.flat().some((b) => /Open in Outreach Hub/.test(b.text) && /#\/inbox\?c=\d+$/.test(b.url)) && tg.indexOf(askMsg) < tg.indexOf(draftMsg), tg.map((x) => x.text));
   t('manual: the next Telegram message is the follow-up exactly as the buyer would get it (same line breaks, nothing added)', draftMsg.text === (await call('GET', '/replies')).data[0].draft && /\n\n/.test(draftMsg.text) && !/Follow-up ready/.test(draftMsg.text), draftMsg.text);
   t('manual: a clear yes has no Interested / Not interested buttons (they are already moved to Interested)', !draftBtns.some((b) => /^R[IN]\|/.test(b.callback_data)), draftBtns);
   t('manual: nothing was sent to the buyer yet', (await call('GET', `/contacts/${greta.id}/messages`)).data.messages.filter((m) => m.direction === 'out').length === 1);
@@ -1077,7 +1085,7 @@ try {
   const ivyTg = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage'));
   const ivyDraft = ivyTg.find((x) => (x.reply_markup?.inline_keyboard.flat() || []).some((b) => /^RA\|/.test(b.callback_data)));
   const ivyBtns = ivyDraft?.reply_markup.inline_keyboard.flat() || [];
-  t('manual: an unclear reply also gets Interested and Not interested buttons under the follow-up', ivyBtns.some((b) => /^RI\|/.test(b.callback_data)) && ivyBtns.some((b) => /^RN\|/.test(b.callback_data)) && ivyTg.some((x) => /Not sure what they mean/.test(x.text)), ivyTg.map((x) => x.text));
+  t('manual: an unclear reply also gets Interested and Not interested buttons under the follow-up', ivyBtns.some((b) => /^RI\|/.test(b.callback_data)) && ivyBtns.some((b) => /^RN\|/.test(b.callback_data)) && ivyTg.some((x) => /not sure what they mean/i.test(x.text)), ivyTg.map((x) => x.text));
   const ivyNow = async () => (await call('GET', '/contacts?tag=kh-deal&limit=50')).data.contacts.find((x) => x.id === ivy.id).status;
   t('manual: an unclear reply does not move them yet', await ivyNow() !== 'buyer_interested', await ivyNow());
   await tap2(ivyBtns.find((b) => /^RI\|/.test(b.callback_data)).callback_data);
