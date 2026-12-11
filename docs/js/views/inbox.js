@@ -6,8 +6,19 @@ let st, root, ctx, timer, composeDraft = '';
 async function loadConvs() {
   if (!st.deals || Date.now() - (st.dealsAt || 0) > 60000) { st.deals = await get('/deals').catch(() => st.deals || []); st.dealsAt = Date.now(); }
   st.convs = await get('/conversations');
+  syncFilters();
   renderList();
   syncBadge();
+}
+
+/** The tag and deal pickers only list what is actually in your conversations, and keep your choice when the list reloads. */
+function syncFilters() {
+  const tags = [...new Set(st.convs.flatMap((c) => c.tags || []))].sort((a, b) => a.localeCompare(b));
+  const dealIds = new Set(st.convs.flatMap((c) => [c.deal_id, ...(c.deal_ids || [])].filter(Boolean)));
+  const deals = (st.deals || []).filter((d) => dealIds.has(d.id));
+  const fill = (id, first, items, cur) => { const el = $('#' + id, root); if (!el) return; el.innerHTML = `<option value="">${first}</option>` + items.map(([v, l]) => `<option value="${esc(String(v))}" ${String(v) === String(cur) ? 'selected' : ''}>${esc(l)}</option>`).join(''); };
+  fill('tag-filter', 'Any tag', tags.map((t) => [t, t]), st.tag);
+  fill('deal-filter', 'Any deal', deals.map((d) => [d.id, dealLabel(d) || d.name]), st.dealF);
 }
 
 function renderList() {
@@ -15,14 +26,16 @@ function renderList() {
   if (!el) return;
   const q = st.filter.toLowerCase();
   const hits = st.hits || new Map();
-  const list = st.convs.filter((c) => (!q || (fullName(c) + c.phone).toLowerCase().includes(q) || hits.has(c.id)) && (!st.list || (st.list === 'none' ? !LISTS.includes(c.status) : c.status === st.list)));
+  const list = st.convs.filter((c) => (!q || (fullName(c) + c.phone).toLowerCase().includes(q) || hits.has(c.id)) && (!st.list || (st.list === 'none' ? !LISTS.includes(c.status) : c.status === st.list)) && (!st.read || (st.read === 'unread' ? c.unread > 0 : !c.unread))
+    && (!st.tag || (c.tags || []).includes(st.tag)) && (!st.dealF || c.deal_id === Number(st.dealF) || (c.deal_ids || []).includes(Number(st.dealF))));
   el.innerHTML = list.length ? list.map((c) => `
     <div class="conv ${c.id === st.active ? 'active' : ''} ${c.unread ? 'unread' : ''}" data-id="${c.id}">
       <span class="avatar">${esc(initials(c))}</span>
       <div class="meta"><div class="top"><span class="name">${esc(fullName(c))}</span><span class="muted small">${timeAgo(c.last_message_at)}</span></div>
       <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) || c.deal_id ? `<div class="list-tag">${LISTS.includes(c.status) ? statusBadge(c.status) : ''} ${c.deal_id ? dealTag(c.deal_id) : ''}</div>` : ''}</div>
-      ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}</div>`).join('')
-    : `<div class="empty">${q || st.list ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
+      ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}
+      <button class="readbtn" data-act="toggle-read" data-id="${c.id}" title="${c.unread ? 'Mark as read' : 'Mark as unread'}" aria-label="${c.unread ? 'Mark as read' : 'Mark as unread'}">${c.unread ? '\u2713' : '\u25CF'}</button></div>`).join('')
+    : `<div class="empty">${st.read === 'unread' && !q && !st.list && !st.tag && !st.dealF ? 'Nothing unread. You are all caught up.' : q || st.list || st.read || st.tag || st.dealF ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
 }
 
 async function openThread(id, { keepScroll = false } = {}) {
@@ -170,6 +183,24 @@ async function putBack() {
     toast('Back on texts', 'success');
   } catch (e) { toast(e.message, 'error'); }
 }
+/** The little button on a row: unread -> read, read -> unread. */
+async function toggleRead(id) {
+  const c = st.convs.find((x) => x.id === id);
+  if (!c) return;
+  try {
+    if (c.unread) {
+      await post(`/contacts/${id}/read`);
+      c.unread = 0;
+      if (st.thread && st.active === id) st.thread.contact.unread = 0;
+    } else if (st.active === id) {
+      return markUnread();   // an open conversation is closed first, or opening it again would mark it read
+    } else {
+      await post(`/contacts/${id}/unread`);
+      c.unread = 1;
+    }
+    renderList(); syncBadge();
+  } catch (e) { toast(e.message, 'error'); }
+}
 async function markUnread() {
   const id = st.active;
   if (!id) return;
@@ -296,16 +327,22 @@ function newConversation() {
 export default {
   async mount(r, c, params) {
     root = r; ctx = c;
-    st = { convs: [], active: null, thread: null, filter: '', list: '' };
+    st = { convs: [], active: null, thread: null, filter: '', list: '', read: '', tag: '', dealF: '' };
     composeDraft = '';
     root.innerHTML = `
       <div class="page-head"><div><h1>Inbox</h1><div class="sub">Two-way texting with your contacts</div></div><button class="btn primary" data-act="new">New message</button></div>
       <div class="card flush"><div class="split">
         <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search names, numbers and messages" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
-          <select id="list-filter" style="margin-top:8px" aria-label="Show a list"><option value="">All conversations</option><option value="none">No list</option>${LISTS.map((k) => `<option value="${k}">${STATUS_LABELS[k]}</option>`).join('')}</select></div><div id="convs"></div></div>
+          <div class="filters">
+          <select id="read-filter" aria-label="Show read or unread"><option value="">Read and unread</option><option value="unread">Unread only</option><option value="read">Read only</option></select>
+          <select id="tag-filter" aria-label="Show one tag"><option value="">Any tag</option></select>
+          <select id="deal-filter" aria-label="Show one deal"><option value="">Any deal</option></select>
+          <select id="list-filter" aria-label="Show a list"><option value="">All conversations</option><option value="none">No list</option>${LISTS.map((k) => `<option value="${k}">${STATUS_LABELS[k]}</option>`).join('')}</select></div></div><div id="convs"></div></div>
         <div class="thread" id="thread"></div>
       </div></div>`;
     root.onclick = (e) => {
+      const rb = e.target.closest('[data-act="toggle-read"]');
+      if (rb) return toggleRead(Number(rb.dataset.id));
       const conv = e.target.closest('.conv[data-id]');
       if (conv && conv.closest('#convs')) return openThread(Number(conv.dataset.id)).catch((x) => toast(x.message, 'error'));
       const b = e.target.closest('[data-act]');
@@ -322,6 +359,9 @@ export default {
     };
     root.onchange = async (e) => {
       if (e.target.id === 'list-filter') { st.list = e.target.value; renderList(); }
+      else if (e.target.id === 'read-filter') { st.read = e.target.value; renderList(); }
+      else if (e.target.id === 'tag-filter') { st.tag = e.target.value; renderList(); }
+      else if (e.target.id === 'deal-filter') { st.dealF = e.target.value; renderList(); }
       else if (e.target.id === 'list-pick' && st.thread) {
         const id = st.active, pick = e.target;
         pick.disabled = true;

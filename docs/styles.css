@@ -275,3 +275,8 @@ pre { padding: 10px 12px; overflow-x: auto; }
   .login-wrap { align-items: start; padding-top: calc(env(safe-area-inset-top) + 40px); }
 }
 .badge.deal-tag { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); font-weight: 500; max-width: 100%; white-space: normal; }
+.conv .readbtn { align-self: center; flex: none; width: 26px; height: 26px; padding: 0; border: 1px solid var(--line); border-radius: 50%; background: var(--panel); color: var(--muted); font-size: 12px; line-height: 1; cursor: pointer; }
+.conv .readbtn:hover { color: var(--text); background: var(--panel-2); }
+.conv:not(.unread) .readbtn { font-size: 9px; }
+.conv-list .filters { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 8px; }
+.conv-list .filters select { min-width: 0; width: 100%; }
