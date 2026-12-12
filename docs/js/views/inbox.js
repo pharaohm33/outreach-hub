@@ -1,4 +1,5 @@
 import { get, post, put, qs, workerUrl, api } from '../api.js';
+import { openAcquisitions } from '../acquisitions.js';
 import { $, esc, fmtPhone, fullName, initials, timeAgo, fmtDateTime, modal, toast, smsInfo, statusBadge, listOptions, LISTS, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer, composeDraft = '';
@@ -253,6 +254,7 @@ function renderThread(keepScroll) {
     <div class="composer">
       <div style="flex:1"><textarea id="body" rows="1" placeholder="${c.sms_opt_out ? 'This contact opted out of texts' : (window.matchMedia('(max-width: 900px)').matches ? 'Write a message' : 'Write a message (Enter makes a new line; press Send to send)')}" ${c.sms_opt_out ? 'disabled' : ''}></textarea>
         <div class="muted small" id="seg"></div></div>
+      <button class="btn" data-act="acquisitions" title="Your acquisitions text to a listing agent, filled in for this person">Acquisitions</button>
       <button class="btn" data-act="snippets" title="Saved messages you drop in with one click">Snippets</button>
       <button class="btn primary" data-act="send" ${c.sms_opt_out ? 'disabled' : ''}>Send</button>
     </div>`;
@@ -362,6 +364,7 @@ export default {
       else if (b.dataset.act === 'read-all') markAllRead(b);
       else if (b.dataset.act === 'unread') markUnread();
       else if (b.dataset.act === 'snippets') openSnippets();
+      else if (b.dataset.act === 'acquisitions') openAcquisitions(st.thread.contact, (text) => { const ta = $('#body', root); ta.value = text; updateSeg(); ta.focus(); });
       else if (b.dataset.act === 'more') { st.limit += 300; loadConvs().catch((x) => toast(x.message, 'error')); }
       else if (b.dataset.act === 'optin') putBack();
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);

@@ -32,6 +32,7 @@ Columns: **Code** = names that must exist in the source. **Test** = text that mu
 | H22 | An unknown `{{word}}` in the touch-point texts is refused when saving, so a typo can never reach a buyer. | `checkSteps`, `NUDGE_WORDS` | a typo in a {{word}} is refused |
 | H23 | Webhooks need the secret key, and Telegram buttons only work from your own chat. | `telegramTap`, `safeEqual` | inbound webhook needs the secret key; a tap from any other chat is ignored |
 | H24 | Touch-point follow-up texts are counted on the campaign card as their own "Follow-ups sent" block, once per deal on its newest campaign. They are never added to the campaign's own sent, queued, failed or total numbers, and never reopen a finished campaign. | `nudge_deal_id`, `touch` | counted under Follow-ups |
+| H25 | The Inbox has an Acquisitions button: your text to a listing agent, word for word, with the realtor's first name and five blanks (buyer entity, generalized buy box, address, deal structure, buyer credentials). It only fills the text box; sending still needs your Send. It never mentions the double escrow or 0 down from the end buyer, and a blank stays visible in brackets. | `acquisitionsText`, `openAcquisitions` | acquisitions text: reads exactly as written |
 
 ## Working agreements (not code, but always followed)
 

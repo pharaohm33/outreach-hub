@@ -8,6 +8,7 @@ import { createBackend, WORKER_ORIGIN, PASSWORD } from './fake-backend.js';
 import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
 import { stateOfNumber, AREA_STATE } from '../docs/js/areacodes.js';
+import { acquisitionsText } from '../docs/js/acquisitions.js';
 import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
 const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge } = worker.__test;
 
@@ -1674,10 +1675,18 @@ try {
   out.textContent += 'EXCEPTION ' + (e.stack || e) + '\n';
 }
 out.textContent += `\n${pass} passed, ${fail} failed\n`;
+// the Acquisitions text
+{
+  const f = { entity: 'Tall Oak Capital', buybox: 'multifamily of 10+ units up to $20M', address: '12 Main St, Tucson, AZ', structure: '- 20% down\n- seller carries a 2nd lien', credentials: 'we have closed 15 deals' };
+  const x = acquisitionsText(f, 'Pat');
+  t('acquisitions text: reads exactly as written, with the realtor, entity, buy box, address, structure and credentials in place', x === `Hi Pat, this is Emmanuel Montano from Suede Buffalo as an acquisitions team member with Tall Oak Capital, who is actively purchasing multifamily of 10+ units up to $20M.\n\nI was searching on market and found 12 Main St, Tucson, AZ and would like to ask you if the seller is open to this overall deal structure:\n\n- 20% down\n- seller carries a 2nd lien\n\nIf you'd please ask them, I can get you an offer on this. Also, we have closed 15 deals so you know we're a serious buyer.\n\nIf the seller will consider an offer like this, we'll get one to you by email. Please let me know either way. Thanks`, x);
+  t('acquisitions text: a blank stays visible as (label) and a missing name shows (Realtor First Name)', /^Hi \(Realtor First Name\),/.test(acquisitionsText({}, '')) && /found \(Property address\) and/.test(acquisitionsText({}, 'Pat')), acquisitionsText({}, ''));
+  t('acquisitions text: never mentions the double escrow or 0 down from the end buyer', !/double escrow|0 down|zero down/i.test(x + acquisitionsText({}, '')), 'internal');
+}
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
-  const files = ['../worker/src/index.js', '../docs/js/nudges.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js'];
+  const files = ['../worker/src/index.js', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js'];
   const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
   const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
   t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);
