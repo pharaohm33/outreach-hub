@@ -24,7 +24,9 @@ function scoreCard(r) {
     <div class="table-wrap"><table><thead><tr><th>Score</th><th>Texted</th><th>Delivered</th><th>Not delivered</th><th>No report yet</th><th>Replied</th><th>Said stop</th></tr></thead><tbody>${r.bands.map((b) => `<tr><td>${esc(b.band)}</td><td>${b.texted}</td><td>${b.delivered} <span class="muted small">${pct(b.delivered, b.texted)}</span></td><td>${b.not_delivered} <span class="muted small">${pct(b.not_delivered, b.texted)}</span></td><td>${b.no_report}</td><td>${b.replied} <span class="muted small">${pct(b.replied, b.texted)}</span></td><td>${b.stopped}</td></tr>`).join('')}</tbody></table></div>`;
 }
 /** Texts that did not go through: why, the person's activity score, whether they replied or opted out, and how each of your numbers is doing. */
-function failedCard(r, campId = '') {
+const FAILED_PAGE = 25;
+function failedCard(r, ui = { open: true, camp: '', page: 0 }) {
+  const campId = ui.camp;
   const head = '<h2 style="margin:0 0 6px">Failed texts</h2>';
   if (!r) return head + '<p class="muted">Loading&hellip;</p>';
   if (r.error) return head + `<p class="muted">${esc(r.error)}</p>`;
@@ -36,9 +38,14 @@ function failedCard(r, campId = '') {
   const nums = f.by_number.map((n) => `<tr><td>${esc(fmtPhone(n.number))}</td><td>${n.texted}</td><td>${n.failed}</td><td>${rate(n.failed, n.texted)}</td></tr>`).join('');
   const people = campId ? f.people.filter((x) => String(x.campaign_id) === String(campId)) : f.people;
   const camps = f.by_campaign.map((c) => `<tr><td>${esc(c.name)}</td><td>${c.texted}</td><td>${c.failed} <span class="muted small">${rate(c.failed, c.texted)}</span></td><td>${c.permanent}</td><td>${c.temporary}</td><td>${c.avg_score == null ? '<span class="muted">none</span>' : c.avg_score.toFixed(0) + ` <span class="muted small">(${c.scored})</span>`}</td><td>${c.replied}</td><td>${c.stopped}</td></tr>`).join('');
-  const rowsHtml = people.map((x) => `<tr><td>${fmtDateTime(x.at)}</td><td>${esc(x.name)}</td><td>${esc(fmtPhone(x.phone))}</td><td>${x.score == null ? '<span class="muted">none</span>' : x.score}</td>
+  const pages = Math.max(1, Math.ceil(people.length / FAILED_PAGE)), page = Math.min(ui.page, pages - 1), shown = people.slice(page * FAILED_PAGE, (page + 1) * FAILED_PAGE);
+  const rowsHtml = shown.map((x) => `<tr><td>${fmtDateTime(x.at)}</td><td>${esc(x.name)}</td><td>${esc(fmtPhone(x.phone))}</td><td>${x.score == null ? '<span class="muted">none</span>' : x.score}</td>
     <td>${kind(x.kind)} <span class="muted small">${esc(x.why)}${x.texts > 1 ? ` (${x.texts} texts)` : ''}</span></td><td>${esc(x.campaign)}</td><td>${esc(fmtPhone(x.from_number))}</td><td>${x.replied ? 'Yes' : '<span class="muted">No</span>'}</td><td>${x.stopped ? 'Yes' : '<span class="muted">No</span>'}</td></tr>`).join('');
-  return `${head}
+  const toggle = `<button class="btn sm" id="failed-toggle" aria-expanded="${ui.open}">${ui.open ? 'Minimize' : 'Show details'}</button>`;
+  const summary = `<p style="margin:0 0 8px"><b>${m.people}</b>`;
+  if (!ui.open) return `<div class="row" style="justify-content:space-between;gap:8px">${head}${toggle}</div>
+    <p class="muted" style="margin:0"><b>${m.people}</b> ${m.people === 1 ? 'person' : 'people'} failed (${m.permanent} dead numbers, ${m.temporary} temporary, ${m.replied} replied, ${m.stopped} opted out). Minimized.</p>`;
+  return `<div class="row" style="justify-content:space-between;gap:8px">${head}${toggle}</div>
     <p style="margin:0 0 8px"><b>${m.people}</b> ${m.people === 1 ? 'person' : 'people'} had a text that did not go through (${m.texts} failed ${m.texts === 1 ? 'text' : 'texts'}):
       <b>${m.permanent}</b> dead or non-mobile numbers, <b>${m.temporary}</b> temporary. <b>${m.replied}</b> replied anyway, <b>${m.stopped}</b> opted out.</p>
     <p class="muted small" style="margin:0 0 8px">Average activity score: failed ${avg(m.avg_score_failed, m.scored_failed)} vs delivered ${avg(m.avg_score_delivered, m.scored_delivered)}. A group of fewer than 50 texts is only a rough guide.</p>
@@ -47,6 +54,8 @@ function failedCard(r, campId = '') {
     <div class="row" style="justify-content:space-between;margin:8px 0 6px;gap:8px"><h3 style="margin:0">Every failed person${campId ? ' in this campaign' : ''} <span class="muted small">(${people.length})</span></h3>
       <span class="row" style="gap:6px"><select id="failed-camp" aria-label="Show one campaign"><option value="">All campaigns</option>${f.by_campaign.filter((c) => c.failed).map((c) => `<option value="${c.id}"${String(c.id) === String(campId) ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select><button class="btn sm" id="failed-csv">Download all as CSV</button></span></div>
     <div class="table-wrap"><table><thead><tr><th>When</th><th>Name</th><th>Number</th><th>Activity score</th><th>Why</th><th>Campaign</th><th>Sent from</th><th>Replied</th><th>Opted out</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>
+    ${people.length > FAILED_PAGE ? `<div class="row" style="justify-content:space-between;margin-top:8px;gap:8px"><span class="muted small">Showing ${page * FAILED_PAGE + 1}&ndash;${Math.min(people.length, (page + 1) * FAILED_PAGE)} of ${people.length}</span>
+      <span class="row" style="gap:6px"><button class="btn sm" id="failed-prev"${page === 0 ? ' disabled' : ''}>Previous ${FAILED_PAGE}</button><span class="muted small">Page ${page + 1} of ${pages}</span><button class="btn sm" id="failed-next"${page >= pages - 1 ? ' disabled' : ''}>Next ${FAILED_PAGE}</button></span></div>` : ''}
 `;
 }
 function usageCard(u) {
@@ -133,10 +142,17 @@ export default {
     const uc = root.querySelector('#usage-card');
     const sc = root.querySelector('#score-card');
     const fc = root.querySelector('#failed-card');
-    const showFailed = (r, campId = '') => {
-      fc.innerHTML = failedCard(r, campId);
+    let fui = { open: true, camp: '', page: 0 };
+    try { fui.open = localStorage.getItem('failedOpen') !== '0'; } catch { /* private mode: stays open */ }
+    const showFailed = (r) => {
+      fc.innerHTML = failedCard(r, fui);
+      const on = (id, fn) => { const el = fc.querySelector(id); if (el) el.onclick = fn; };
+      const go = (patch) => { fui = { ...fui, ...patch }; showFailed(r); };
+      on('#failed-toggle', () => { try { localStorage.setItem('failedOpen', fui.open ? '0' : '1'); } catch { /* ignore */ } go({ open: !fui.open }); });
+      on('#failed-prev', () => go({ page: fui.page - 1 }));
+      on('#failed-next', () => go({ page: fui.page + 1 }));
       const sel = fc.querySelector('#failed-camp');
-      if (sel) sel.onchange = () => showFailed(r, sel.value);
+      if (sel) sel.onchange = () => go({ camp: sel.value, page: 0 });
       const csv = fc.querySelector('#failed-csv');
       if (csv) csv.onclick = () => {
         const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`, head = ['When', 'Name', 'Number', 'Activity score', 'Kind', 'Error code', 'Why', 'Campaign', 'Sent from', 'Failed texts', 'Replied', 'Opted out', 'Status'];
