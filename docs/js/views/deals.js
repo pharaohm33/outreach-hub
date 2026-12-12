@@ -1,5 +1,6 @@
 import { get, post, put, del, qs } from '../api.js';
 import { SORTS, savedSort, saveSort, sortDeals, dealBrief, filterDeals, placeSelectHtml } from '../dealsort.js';
+import { mountNudges } from '../nudges.js';
 import { $, esc, fmtPhone, fullName, initials, timeAgo, modal, confirmDialog, toast, statusBadge, listOptions, LISTS, STATUS_LABELS } from '../util.js';
 
 let root, ctx, st;
@@ -53,36 +54,7 @@ function renderList() {
 async function openDeal(id) {
   const r = await get(`/deals/${id}`);
   st.deal = r.deal; st.buyers = r.buyers; st.funnel = r.funnel || {}; st.stage = '';
-  st.nudges = await get(`/deals/${id}/nudges`).catch(() => null);
   renderDeal();
-}
-
-/** When a schedule text is due, in plain words. */
-function dueIn(ms) {
-  const d = ms - Date.now();
-  if (d <= 0) return 'due now (goes out inside texting hours)';
-  const h = Math.round(d / 3600000);
-  return h < 1 ? 'in under an hour' : h < 48 ? `in about ${h} hour${h === 1 ? '' : 's'}` : `in about ${Math.round(h / 24)} days`;
-}
-const MODE_TEXT = { off: 'Off', manual: 'Ask me first (a draft goes to Telegram and shows here)', auto: 'Send automatically' };
-/** The follow-up schedule for interested buyers: who is on it, what each text says, and the controls. */
-function nudgesCard() {
-  const g = st.nudges;
-  if (!g) return '';
-  const names = g.would_start.map((x) => esc(x.name)).join(', ');
-  const status = (r) => r.status === 'draft' ? '<span class="badge red">Needs your OK</span>' : r.status === 'active' ? `<span class="badge">Text ${r.step} of ${g.total}</span> <span class="muted small">${esc(dueIn(r.due_at))}</span>`
-    : r.status === 'done' ? '<span class="badge green">All sent</span>' : `<span class="badge">Stopped</span> <span class="muted small">${esc(r.note)}</span>`;
-  const rows = g.rows.map((r) => `<tr><td><strong>${esc(fullName(r))}</strong><div class="muted small">${esc(fmtPhone(r.phone))}</div></td>
-      <td>${status(r)}${r.status === 'draft' ? `<div class="small" style="white-space:pre-wrap;margin-top:4px">${esc(r.draft)}</div>` : ''}</td>
-      <td style="white-space:nowrap">${r.status === 'draft' ? `<button class="btn sm primary" data-act="nudge-send" data-id="${r.contact_id}">Send</button> ` : ''}${['draft', 'active'].includes(r.status) ? `<button class="btn sm" data-act="nudge-skip" data-id="${r.contact_id}">Skip this text</button> <button class="btn sm" data-act="nudge-stop" data-id="${r.contact_id}">Stop</button>` : ''}</td></tr>`).join('');
-  return `<div class="card" style="margin-bottom:12px"><h2 style="margin:0 0 4px">Follow-up schedule</h2>
-    <div class="muted small" style="margin-bottom:8px">For buyers on the Interested list who got the details and then went quiet: asks if they are interested and want a walkthrough${g.deadline_sentence ? ', and says &ldquo;' + esc(g.deadline_sentence.replace(/\.$/, '')) + '&rdquo;' : ''}. It ends the moment they reply, move off the list or opt out, and nothing goes out after the offer deadline. Texts only go out inside the deal's texting hours${g.time ? ' (' + esc(g.time.window_text) + ', ' + esc(g.time.tz_name) + ')' : ''}.</div>
-    <label class="inline small" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">Mode <select id="nudge-mode" style="width:auto">${Object.entries(MODE_TEXT).map(([k, v]) => `<option value="${k}"${k === g.mode ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select></label>
-    ${g.mode === 'off' ? `<div class="small" style="margin-bottom:8px">${g.would_start.length ? `Turning it on starts the schedule for <b>${g.would_start.length}</b> buyer${g.would_start.length === 1 ? '' : 's'} now: ${names}.` : 'No interested buyers are waiting on a reply right now. Buyers join the schedule when you send them the deal details.'} Nothing is sent until you turn it on.</div>` : ''}
-    <details style="margin-bottom:8px"><summary class="small" style="cursor:pointer">The ${g.total} texts <span class="muted">(sample name &ldquo;Alex&rdquo;)</span></summary>
-      ${g.steps.map((x, i) => `<div class="small" style="margin-top:6px"><b>Text ${i + 1}</b> <span class="muted">${i === 0 ? 'first, ' : ''}${x.hours} hour${x.hours === 1 ? '' : 's'} after ${i === 0 ? 'the text they last got' : 'the one before'}${i === g.total - 1 && g.deadline ? ' (moved to the day before the deadline)' : ''}</span><div style="white-space:pre-wrap">${esc(g.previews[i])}</div></div>`).join('')}
-      <div style="margin-top:8px"><button class="btn sm" data-act="nudge-edit">Edit the texts</button> <span class="muted small">Applies to every deal.</span></div></details>
-    ${g.rows.length ? `<div class="table-wrap"><table class="table"><thead><tr><th>Buyer</th><th>Where they are</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>` : ''}</div>`;
 }
 
 /** Where each buyer stands on one deal, in the order a buyer moves through it. */
@@ -105,13 +77,14 @@ function renderDeal() {
       <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px"><span class="muted small">Track:</span>${Object.keys(STAGES).filter((k) => st.funnel[k]).map((k) => `<button class="btn sm ${st.stage === k ? 'primary' : ''}" data-act="stage" data-stage="${k}">${STAGES[k]} ${st.funnel[k]}</button>`).join('')}${st.stage ? '<button class="btn sm" data-act="stage" data-stage="">Show all</button>' : ''}</div>
       <div class="row" style="margin-top:12px"><button class="btn primary sm" data-act="matches">Find likely buyers</button><button class="btn sm" data-act="details">Property details</button>
         <button class="btn sm" data-act="text-all" ${buyers.length ? '' : 'disabled'}>Text this deal's buyers</button><button class="btn sm" data-act="add-list">Add buyers from a list</button><button class="btn sm" data-act="add-find">Find a buyer to add</button></div></div>
-    ${nudgesCard()}
+    <div id="nudges"></div>
     <div class="card flush">${buyers.length ? `<table class="table"><thead><tr><th>Buyer</th><th>On this deal</th><th>List</th><th></th></tr></thead><tbody>${buyers.map((b) => `
       <tr><td><strong>${esc(fullName(b))}</strong><div class="muted small">${esc(fmtPhone(b.phone))}${b.company ? ' &middot; ' + esc(b.company) : ''}</div></td>
         <td><span class="badge ${b.stage === 'waiting' ? 'red' : ''}">${STAGES[b.stage] || ''}</span>${b.texted_at ? `<div class="muted small">texted ${esc(timeAgo(b.texted_at))}</div>` : ''}</td>
         <td><select class="list-pick" data-act="pick" data-id="${b.id}">${listOptions(b.status)}</select>${b.sms_opt_out ? ' <span class="badge red">No texts</span>' : ''}</td>
         <td style="white-space:nowrap"><button class="btn sm" data-act="text" data-id="${b.id}">Text</button> <button class="btn sm" data-act="remove" data-id="${b.id}">Remove</button></td></tr>`).join('')}</tbody></table>`
       : '<div class="empty">No buyers on this deal yet.</div>'}</div>`;
+  mountNudges($('#nudges', root), d.id);
 }
 
 const money = (n) => (Number(n) > 0 ? '$' + Math.round(Number(n)).toLocaleString('en-US') : '');
@@ -130,6 +103,7 @@ function propertyForm(d) {
     <div class="field-row">${f('p-type', 'Type', d.asset_type, 'placeholder="Single Family"')}${f('p-price', 'Asking price', d.price > 0 ? d.price : '', 'inputmode="numeric" placeholder="185000"')}</div>
     <div class="field-row">${f('p-arv', 'ARV', d.arv > 0 ? d.arv : '', 'inputmode="numeric" placeholder="300000"')}${f('p-rehab', 'Rehab estimate', d.rehab > 0 ? d.rehab : '', 'inputmode="numeric" placeholder="40000"')}${f('p-photos', 'Photos we have', d.photos > 0 ? d.photos : '', 'inputmode="numeric" placeholder="0"')}</div>
     ${f('p-link', 'Link to the deal page', d.link, 'placeholder="https://sendmybuyer.com/deals/..."')}
+    ${f('p-pictures', 'What texts say about pictures <small class="muted">(this deal only; fills {{pictures}})</small>', d.pictures_note, 'placeholder="Pictures: the photos in that link are all we have for now. To see more, request a walkthrough."')}
     <div class="muted small">SendMyBuyer fills city, state, county, type, price, ARV, rehab estimate, photo count and the page link by itself. Type the street address here if the sync has not brought it in.</div>`;
 }
 const WHY_SHORT = (w) => (w || []).join(', ');
@@ -189,7 +163,7 @@ async function onClick(e) {
     } else if (act === 'details') {
       const m = modal({ title: 'Property details', body: propertyForm(st.deal), actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', onClick: async () => {
         const g = (k) => $(`#p-${k}`, m.el).value.trim();
-        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), arv: g('arv'), rehab: g('rehab'), photos: g('photos'), link: g('link') });
+        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), arv: g('arv'), rehab: g('rehab'), photos: g('photos'), link: g('link'), pictures_note: g('pictures') });
         await openDeal(st.deal.id);
       } }] });
     } else if (act === 'matches') await showMatches();
@@ -223,24 +197,6 @@ async function onClick(e) {
         };
       } });
       return m;
-    } else if (act === 'nudge-send' || act === 'nudge-skip' || act === 'nudge-stop') {
-      const row = st.nudges.rows.find((x) => x.contact_id === id);
-      if (act === 'nudge-send') {
-        const m = modal({ title: `Send follow-up to ${fullName(row)}`, body: `<textarea id="nd-text" rows="7" style="width:100%">${esc(row.draft)}</textarea><div class="muted small">Edit it if you like. It goes out within a minute.</div>`,
-          actions: [{ label: 'Cancel' }, { label: 'Send', kind: 'primary', onClick: async () => { await post(`/deals/${st.deal.id}/nudges/${id}`, { action: 'send', text: $('#nd-text', m.el).value }); toast('Queued'); await openDeal(st.deal.id); } }] });
-      } else {
-        await post(`/deals/${st.deal.id}/nudges/${id}`, { action: act === 'nudge-skip' ? 'skip' : 'stop' });
-        toast(act === 'nudge-skip' ? 'Skipped' : 'Follow-ups stopped for them'); await openDeal(st.deal.id);
-      }
-    } else if (act === 'nudge-edit') {
-      const rowsHtml = Array.from({ length: 6 }, (_, i) => { const x = st.nudges.steps[i] || { hours: 24, body: '' }; return `<div style="margin-bottom:8px"><div class="small"><b>Text ${i + 1}</b> &middot; send <input class="nd-h" type="number" min="1" max="720" value="${x.hours}" style="width:70px"> hours after ${i === 0 ? 'the text they last got' : 'the one before'}${i >= st.nudges.steps.length ? ' <span class="muted">(leave empty to skip)</span>' : ''}</div><textarea class="nd-b" rows="3" style="width:100%">${esc(x.body)}</textarea></div>`; }).join('');
-      const m = modal({ title: 'Edit the follow-up texts', body: `<div class="muted small" style="margin-bottom:8px">Words you can use: {{first_name}} {{type}} {{city}} {{state}} {{link}} {{deadline_sentence}} (the written-offer deadline, empty when the deal has none). The opt-out line is added by itself. Empty texts are dropped. Applies to every deal.</div>${rowsHtml}`,
-        actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', onClick: async () => {
-          const hs = [...m.el.querySelectorAll('.nd-h')], bs = [...m.el.querySelectorAll('.nd-b')];
-          const steps = bs.map((b, i) => ({ hours: Number(hs[i].value), body: b.value.trim() })).filter((x) => x.body);
-          await put('/settings', { nudge_steps: JSON.stringify(steps) });
-          toast('Saved'); await openDeal(st.deal.id);
-        } }] });
     } else if (act === 'remove') { await del(`/deals/${st.deal.id}/buyers/${id}`); await openDeal(st.deal.id); }
     else if (act === 'text') ctx.go(`#/inbox?c=${id}`);
   } catch (err) { toast(err.message, 'error'); }
@@ -256,10 +212,6 @@ export default {
       <div class="row" style="margin-bottom:12px;gap:8px;flex-wrap:wrap"><select id="f-state" style="width:auto" aria-label="State"><option value="">Any state</option></select><select id="f-city" style="width:auto" aria-label="City"><option value="">Any city</option></select><select id="f-type" style="width:auto" aria-label="Property type"><option value="">Any type</option></select></div><div id="body"></div>`;
     root.onclick = onClick;
     root.onchange = async (e) => {
-      if (e.target.id === 'nudge-mode') {
-        try { const r = await put(`/deals/${st.deal.id}/nudges`, { mode: e.target.value }); await openDeal(st.deal.id); toast(r.mode === 'off' ? 'Follow-up schedule is off' : `Follow-up schedule is on${r.started ? ': started for ' + r.started + ' buyer' + (r.started === 1 ? '' : 's') : ''}`); } catch (err) { toast(err.message, 'error'); await openDeal(st.deal.id); }
-        return;
-      }
       if (e.target.id === 'smb-auto') {
         try { await put('/settings', { smb_sync_on_open: e.target.checked }); toast(e.target.checked ? 'Deals will sync when you open the hub' : 'Deals will not sync by themselves'); } catch (err) { e.target.checked = !e.target.checked; toast(err.message, 'error'); }
         return;

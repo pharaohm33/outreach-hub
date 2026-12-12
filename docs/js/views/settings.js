@@ -49,6 +49,13 @@ function render() {
         </div>
 
         <div class="card">
+          <h2>New deal defaults</h2>
+          <p class="muted small">How every new deal campaign starts, set up the way the PA deal ran. You can change either one on the campaign or on the deal.</p>
+          <label>When a buyer answers a deal text<select id="reply_mode"><option value="auto" ${s.reply_mode === 'auto' ? 'selected' : ''}>Send the follow-up by itself to a clear yes</option><option value="manual" ${s.reply_mode === 'manual' ? 'selected' : ''}>I approve each follow-up (drafted for me, Telegram and here)</option><option value="off" ${s.reply_mode === 'off' ? 'selected' : ''}>Nothing, I answer in the Inbox</option></select></label>
+          <label>Touch-point follow-ups for interested buyers who go quiet<select id="nudge_default_mode"><option value="manual" ${(s.nudge_default_mode || 'manual') === 'manual' ? 'selected' : ''}>Ask me first (each text is drafted and asks you in Telegram)</option><option value="auto" ${s.nudge_default_mode === 'auto' ? 'selected' : ''}>Send automatically</option><option value="off" ${s.nudge_default_mode === 'off' ? 'selected' : ''}>Off</option></select></label>
+        </div>
+
+        <div class="card">
           <h2>Contact hours</h2>
           <p class="muted small">Off by default: texts and calls go out at any hour. Turn it on to hold campaign texts and block dialer calls outside a window (US rules generally allow 8 AM to 9 PM in the contact's own time zone).</p>
           <label class="inline"><input type="checkbox" id="enforce_hours" ${s.enforce_hours ? 'checked' : ''}> Only text and call during these hours</label>
@@ -162,6 +169,7 @@ export default {
           const body = {};
           for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script', 'tg_texts', 'tg_voicemails', 'tg_missed']) body[id] = val(id);
           const mins = (id) => { const [h, m] = ($('#' + id, root).value || '').split(':').map(Number); return Number.isFinite(h) ? h * 60 + (m || 0) : undefined; };
+          body.reply_mode = $('#reply_mode', root).value; body.nudge_default_mode = $('#nudge_default_mode', root).value;
           body.deal_hours = $('#deal_hours', root).checked; body.deal_window_start = mins('deal_window_start'); body.deal_window_end = mins('deal_window_end');
           ctx.status.settings = await put('/settings', body);
           toast('Settings saved', 'success');

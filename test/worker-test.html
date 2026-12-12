@@ -13,7 +13,8 @@ const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, 
 
 const out = document.getElementById('out');
 let pass = 0, fail = 0;
-const t = (name, cond, extra) => { cond ? pass++ : fail++; out.textContent += `${cond ? 'PASS' : 'FAIL'}  ${name}${cond ? '' : '  -> ' + JSON.stringify(extra)}\n`; };
+const passed = [];
+const t = (name, cond, extra) => { cond ? (pass++, passed.push(name)) : fail++; out.textContent += `${cond ? 'PASS' : 'FAIL'}  ${name}${cond ? '' : '  -> ' + JSON.stringify(extra)}\n`; };
 const be = await createBackend();
 // Start from the table layout of the previous release so the automatic column upgrade is exercised by every test below.
 be.sdb.run(`CREATE TABLE campaigns (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, body TEXT NOT NULL, audience TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'running', total INTEGER NOT NULL DEFAULT 0, drip_seconds INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`);
@@ -1034,7 +1035,7 @@ try {
   /* ---------- the deal text: greeting, who is sending, opt-out line, first 3 messages ---------- */
   r = await call('GET', '/settings');
   const tpl = r.data.deal_template, fu = r.data.deal_followup_template;
-  t('settings: sender and company default, templates ready, manual approval default', r.data.company_name === 'Suede Buffalo' && /\{\{first_name\}\}/.test(tpl) && /\{\{link\}\}/.test(fu) && r.data.reply_mode === 'manual' && /QUIT/.test(r.data.sms_footer), r.data);
+  t('settings: sender and company default, templates ready, replies auto as the PA deal ran', r.data.company_name === 'Suede Buffalo' && /\{\{first_name\}\}/.test(tpl) && /\{\{link\}\}/.test(fu) && r.data.reply_mode === 'auto' && /QUIT/.test(r.data.sms_footer), r.data);
   r = await call('POST', '/campaigns/preview', { body: tpl, deal: phd.id, append_footer: true, reply_body: fu, limit: 3 });
   const pv = r.data;
   t('preview: shows the first 3 of the deal\'s buyers', r.status === 200 && pv.total === 4 && pv.previews.length === 3, pv);
@@ -1045,7 +1046,7 @@ try {
     t('an old-style follow-up without an address line gets the address right under its greeting', /^Thanks [^\n]+!\n\nAddress: [^\n]+\n\nAsking/.test(pvo), pvo);
     const pvf = (await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', reply_body: 'Thanks!\n\nAddress: {{full_address}}\n\nLet us know if you are interested.', deal: phd.id, append_footer: false, limit: 1 })).data.reply_preview;
     t('{{full_address}} gives the street, city and state once', /Address: [^\n]*\n/.test(pvf) && (pvf.match(/Point Harbor|Harbor/g) || []).length <= 1, pvf); }
-  t('preview: shows what a yes will get (price, ARV, rehab, we-have-address-and-photos, link, interested question, opt-out; the follow-up gives the full street address)', /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details: https:\/\/[^\s]+uuid-ph\.html\n\nAsking:/.test(pv.reply_preview) && /Let us know/.test(pv.reply_preview) && /Address: 105 Beachcomber Ct[^\n]*\nWe have photos ready/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
+  t('preview: shows what a yes will get (price, ARV, rehab, address, link, pictures line, interested question, opt-out; the follow-up gives the full street address)', /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details: https:\/\/[^\s]+uuid-ph\.html\nPictures: the photos are in that link\.\n\nAsking:/.test(pv.reply_preview) && /Let us know/.test(pv.reply_preview) && /Address: 105 Beachcomber Ct[^\n]*\nFull details:/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
   t('intro text: has the basic numbers, the due-diligence line, no "looks like what you have been buying", and the quit line last', pv.previews.every((p) => /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\. Please verify everything with your own due diligence\.\n\nWant more details\?/.test(p.text) && !/looks like/.test(p.text)), pv.previews[0]);
   t('follow-up: the profit numbers come with the due-diligence line, once', /Flip profit/.test(pv.reply_preview) ? (pv.reply_preview.match(/due diligence/g) || []).length === 1 : true, pv.reply_preview);
   r = await call('POST', '/campaigns/preview', { body: 'Deal numbers: {{numbers}}', deal: phd.id, append_footer: false, limit: 1 });
@@ -1401,6 +1402,12 @@ try {
     const mkCamp = (deal) => { be.sdb.run(`INSERT INTO campaigns(name, body, created_at, deal_id) VALUES('c', 'b', ${Date.now()}, ${deal.id})`); return rows('SELECT max(id) FROM campaigns')[0][0]; };
     const answered = (cid, camp) => be.sdb.run(`INSERT INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(${cid}, ${camp}, 'address', 'yes', 'sent', ${Date.now()})`);
     const D = (await call('POST', '/deals', { name: 'Sched deal' })).data;
+    const sets = (await call('GET', '/settings')).data;
+    t('new deal campaigns start the way the PA deal ran: replies auto, follow-up asks about a walkthrough and carries {{pictures}}', sets.reply_mode === 'auto' && sets.nudge_default_mode === 'manual' && /\{\{pictures\}\}/.test(sets.deal_followup_template) && /walkthrough/.test(sets.deal_followup_template) && /Address: \{\{full_address\}\}/.test(sets.deal_followup_template), sets);
+    const g0 = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    t('a deal you have not set follows your default: Ask me first on Telegram', g0.mode === 'manual' && g0.is_default === true && g0.default_mode === 'manual', g0);
+    t('a bad default mode is refused', (await call('PUT', '/settings', { nudge_default_mode: 'always' })).status === 400, 'bad');
+    await call('PUT', '/settings', { nudge_default_mode: 'off' });
     await call('PUT', `/deals/${D.id}`, { offer_deadline: dl, city: 'Philadelphia', asset_type: 'Condo', link: 'https://example.com/deal-x' });
     await call('POST', '/contacts/import', { tags: ['nu'], contacts: ['N1', 'N2', 'N3', 'N4', 'N5'].map((n, i) => ({ first_name: n, phone: `41555596${String(i).padStart(2, '0')}` })) });
     const nu = (await call('GET', '/contacts?tag=nu&limit=50')).data.contacts, idOf = (n) => nu.find((c) => c.first_name === n).id;
@@ -1497,6 +1504,30 @@ try {
     const g2 = rows(`SELECT status, due_at FROM deal_nudges WHERE contact_id = ${sid('G2')}`)[0];
     t('a text you sent in the last 2 hours holds the schedule back until 2 hours have passed', r.data.drafted === 0 && g2[0] === 'active' && Math.abs(g2[1] - (recent + 2 * 3600000)) < 2000, { r: r.data, g2 });
     await call('PUT', '/settings', { deal_hours: true, deal_window_start: 420, deal_window_end: 1230 });
+    // your default, a deal's own choice, and pausing
+    await call('PUT', '/settings', { nudge_default_mode: 'manual' });
+    const D3 = (await call('POST', '/deals', { name: 'Default deal' })).data;
+    t('with the default on, a new deal runs Ask me first without anyone touching it', (await call('GET', `/deals/${D3.id}/nudges`)).data.mode === 'manual', 'd3');
+    await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'off' }); await call('PUT', '/settings', { nudge_default_mode: 'auto' });
+    const g3 = (await call('GET', `/deals/${D3.id}/nudges`)).data;
+    t('a deal you set yourself keeps its choice when the default changes', g3.mode === 'off' && g3.is_default === false, g3);
+    t('a deal you did not set follows the new default', (await call('GET', `/deals/${D.id}/nudges`)).data.mode === 'auto', 'follows');
+    await call('PUT', '/settings', { nudge_default_mode: 'manual' });
+    const camp3 = mkCamp(D3); await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'manual' });
+    await call('POST', '/contacts/import', { tags: ['nu4'], contacts: [{ first_name: 'P1', phone: '4127770300' }] });
+    const p1 = (await call('GET', '/contacts?tag=nu4&limit=5')).data.contacts[0];
+    await call('PUT', `/contacts/${p1.id}/list`, { list: 'buyer_interested' }); answered(p1.id, camp3);
+    be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at, sent_at) VALUES(${p1.id}, 'out', 'hi', 'delivered', ${old}, ${old})`);
+    await call('POST', '/nudges/run');
+    await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'off' });
+    t('turning a deal off pauses what is waiting (nothing is lost, nothing sends)', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${p1.id}`)[0][0] === 'paused', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${p1.id}`));
+    r = await call('POST', '/nudges/run');
+    t('a paused schedule drafts nothing', r.data.drafted === 0 && rows(`SELECT count(*) FROM messages WHERE contact_id = ${p1.id} AND status = 'queued'`)[0][0] === 0, r.data);
+    await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'manual' });
+    t('turning it back on wakes it up', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${p1.id}`)[0][0] === 'active', 'wake');
+    // the per-deal pictures line
+    await call('PUT', `/deals/${D3.id}`, { pictures_note: 'Pictures: only the ones in the link.' });
+    t('the pictures line is saved per deal and fills {{pictures}}', (await call('GET', `/deals/${D3.id}`)).data.deal.pictures_note === 'Pictures: only the ones in the link.' && renderNudge('Here. {{pictures}}', { pictures_note: 'Pictures: only the ones in the link.', state: 'PA' }, { first_name: 'Sam' }, {}) === 'Here. Pictures: only the ones in the link.' && renderNudge('Here. {{pictures}}', { state: 'PA' }, { first_name: 'Sam' }, {}) === 'Here.', 'pics');
     // the text editor refuses unknown words and broken input
     r = await call('PUT', '/settings', { nudge_steps: JSON.stringify([{ hours: 4, body: 'Hi {{firstname}}, still interested?' }]) });
     t('a typo in a {{word}} is refused when saving', r.status === 400 && /firstname/.test(r.data?.error || ''), r);
@@ -1518,6 +1549,7 @@ try {
     r = await call('PUT', '/settings', { nudge_steps: JSON.stringify([{ hours: 2, body: 'Hi {{first_name}}, still interested? {{deadline_sentence}}' }]) });
     t('the schedule texts can be edited, and a broken schedule is refused', r.status === 200 && (await call('PUT', '/settings', { nudge_steps: JSON.stringify([{ hours: 0, body: 'x' }]) })).status === 400, r);
     await call('PUT', '/settings', { nudge_steps: '' });
+    await call('PUT', '/settings', { nudge_default_mode: 'manual' });
   }
   // inbox: mark one conversation unread again, and mark everything read in one go
   {
@@ -1629,5 +1661,19 @@ try {
   out.textContent += 'EXCEPTION ' + (e.stack || e) + '\n';
 }
 out.textContent += `\n${pass} passed, ${fail} failed\n`;
+// The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
+try {
+  const book = await (await fetch('../RULEBOOK.md')).text();
+  const files = ['../worker/src/index.js', '../docs/js/nudges.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js'];
+  const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
+  const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
+  t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);
+  t('rulebook: rule numbers are unique', new Set(rows.map((r) => r[0])).size === rows.length, rows.map((r) => r[0]));
+  for (const [id, , code, test] of rows) {
+    const names = code.split(',').map((x) => x.replace(/`/g, '').trim()).filter(Boolean), phrases = test.split(';').map((x) => x.trim()).filter(Boolean);
+    const missing = names.filter((n) => !src.includes(n)), unproven = phrases.filter((p) => !passed.some((n) => n.includes(p)));
+    t(`rulebook ${id}: its code exists and a passing test proves it`, names.length && phrases.length && !missing.length && !unproven.length, { missing, unproven });
+  }
+} catch (e) { t('rulebook: check ran', false, String(e)); }
 document.title = fail ? 'FAILED' : 'ALL PASSED';
 </script>

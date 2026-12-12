@@ -1,6 +1,7 @@
 import { get, post, put, qs } from '../api.js';
 import { SORTS, savedSort, saveSort, sortDeals, dealBrief, filterDeals, placeSelectHtml } from '../dealsort.js';
 import { stateOfNumber } from '../areacodes.js';
+import { mountNudges } from '../nudges.js';
 import { $, esc, fmtPhone, fmtDateTime, mergeFields, smsInfo, confirmDialog, toast, modal, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer;
@@ -205,6 +206,7 @@ async function loadList() {
   const list = await get('/campaigns');
   const el = $('#list', root);
   if (!el) return;
+  const openNudges = new Set([...el.querySelectorAll('details[data-nudge-deal][open]')].map((x) => x.dataset.nudgeDeal)), shownDeals = new Set();
   el.innerHTML = list.length ? list.map((c) => {
     const pct = (n) => (c.total ? (n / c.total) * 100 : 0);
     return `<div class="card" style="margin-bottom:12px">
@@ -219,8 +221,13 @@ async function loadList() {
         ${c.status === 'paused' ? `<button class="btn sm" data-act="resume" data-id="${c.id}">Resume</button>` : ''}
         ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm danger" data-act="cancel" data-id="${c.id}">Cancel</button>` : ''}</div>
       <details style="margin-top:8px"><summary class="small muted">Message</summary><div class="bubble-preview" style="margin-top:6px">${esc(c.body)}</div></details>
+      ${c.deal_id && !shownDeals.has(c.deal_id) && shownDeals.add(c.deal_id) ? `<details data-nudge-deal="${c.deal_id}" ${openNudges.has(String(c.deal_id)) ? 'open' : ''} style="margin-top:8px"><summary class="small muted">Touch-point follow-ups for interested buyers</summary><div class="nudge-slot" style="margin-top:6px"></div></details>` : ''}
     </div>`;
   }).join('') : '<div class="card empty">No campaigns yet.</div>';
+  for (const d of el.querySelectorAll('details[data-nudge-deal]')) {
+    const slot = d.querySelector('.nudge-slot'), mount = () => { if (!slot.dataset.on) { slot.dataset.on = '1'; mountNudges(slot, Number(d.dataset.nudgeDeal)); } };
+    if (d.open) mount(); else d.addEventListener('toggle', () => { if (d.open) mount(); });
+  }
   await loadReplies();
   const running = list.some((c) => c.status === 'running');
   clearTimeout(timer);
@@ -256,6 +263,8 @@ async function launch() {
   try {
     const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip,
       followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, ...senderPayload(), deal: $('#deal', root).value || undefined, skip_texted: skipTexted(), ...replyPayload() });
+    const dealPicked = $('#deal', root).value, nmode = $('#nudge-mode', root);
+    if (dealPicked && nmode.value !== (s.nudge_default_mode || 'manual')) await put(`/deals/${dealPicked}/nudges`, { mode: nmode.value }).catch((e) => toast(e.message, 'error'));   // only when you changed it from your default
     toast(`${r.total} texts queued`, 'success');
     post('/sms/process').catch(() => {});
     $('#body', root).value = '';
@@ -308,6 +317,11 @@ export default {
             <div class="field-row"><label>Flip down payment % <small>(if the listing does not say)</small><input id="pfd" inputmode="decimal" value="${esc(s.flip_down_pct ?? 15)}"></label><label>Flip down % if tight <small>(if the listing does not say)</small><input id="pft" inputmode="decimal" value="${esc(s.flip_down_tight_pct ?? 10)}"></label><label>Buy and hold down payment % <small>(if the listing does not say)</small><input id="phd" inputmode="decimal" value="${esc(s.hold_down_pct ?? 25)}"></label></div>
             <div class="muted small">Smaller profits are left out of the text, so the buyer makes their own offer.</div>
             <div class="row" style="margin-top:8px"><button type="button" class="btn sm" data-act="save-tpl">Save these texts and profit rule as my defaults</button></div>
+          </div>
+          <div class="card" style="padding:12px;margin:4px 0 14px;background:var(--panel-2)">
+            <strong>Touch-point follow-ups</strong> <span class="muted small">for interested buyers who go quiet</span>
+            <label style="margin-top:6px">Mode for the deal picked above<select id="nudge-mode"><option value="manual" ${s.nudge_default_mode === 'manual' || !s.nudge_default_mode ? 'selected' : ''}>Ask me first (each text is drafted and asks you in Telegram)</option><option value="auto" ${s.nudge_default_mode === 'auto' ? 'selected' : ''}>Send automatically</option><option value="off" ${s.nudge_default_mode === 'off' ? 'selected' : ''}>Off</option></select></label>
+            <div class="muted small">Four short texts after the details go out: are you interested, would you like a walkthrough, and the written-offer deadline. It stops when they reply. See and edit them under the campaign once it is running. Your default is in Settings.</div>
           </div>
           <div style="margin:4px 0 14px">
             <div class="row" style="justify-content:space-between;margin-bottom:8px"><strong>Follow-up texts</strong>

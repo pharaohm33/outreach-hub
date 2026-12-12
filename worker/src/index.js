@@ -127,7 +127,8 @@ const COLUMNS = [
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
   ['contacts', 'alt_phones', "TEXT NOT NULL DEFAULT ''"],
-  ['deals', 'nudge_mode', "TEXT NOT NULL DEFAULT 'off'"],   // follow-up schedule for interested buyers: off, manual (you approve each text) or auto
+  ['deals', 'nudge_mode', "TEXT NOT NULL DEFAULT 'off'"], ['deals', 'nudge_set', 'INTEGER NOT NULL DEFAULT 0'],   // follow-up schedule for interested buyers: off, manual (you approve each text) or auto; it counts only once nudge_set = 1 (you picked it), otherwise the deal follows the nudge_default_mode setting
+  ['deals', 'pictures_note', "TEXT NOT NULL DEFAULT ''"],   // what a text says about pictures for this deal ({{pictures}}); empty = nothing
   ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
   ['contacts', 'buy_box', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_value', 'REAL NOT NULL DEFAULT 0'], // what they told us they want ("multifamily (2-4 units)"), and what the property they own is worth (AVM)
@@ -153,6 +154,9 @@ const COLUMNS = [
   ['contacts', 'buy_date', "TEXT NOT NULL DEFAULT ''"], // yyyy-mm-dd
 ];
 
+/** The follow-up text the hub shipped with before the PA deal's wording became the template. A saved copy that is still exactly this is replaced by the new default. */
+const OLD_FOLLOWUP_TEMPLATE = 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{extras}}\nFull details: {{link}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested.';
+
 const DEFAULTS = {
   from_number: '', messaging_service_sid: '', agent_phone: '',
   // No time restriction until you turn it on in Settings.
@@ -162,14 +166,15 @@ const DEFAULTS = {
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
   deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}.\n\nWe have a {{type}} deal in {{city}}, {{state}}. {{fit}}\n\n{{numbers}}\n\n{{disclaimer}}\n\nWant more details?',
-  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{extras}}\nFull details: {{link}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested.',
+  deal_followup_template: 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\nAddress: {{full_address}}\nFull details: {{link}}\n{{pictures}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested or want to request a walkthrough.',
   profit_min: 30000, profit_min_pct: 1, coc_min: 8, flip_down_pct: 15, flip_down_tight_pct: 10, hold_down_pct: 25, // typical down payments: a flipper puts 10-15% down, a buy-and-hold investor about 25%. The minimums: show flip profit only if at least profit_min dollars and more than profit_min_pct percent of the price; buy and hold only above coc_min percent cash-on-cash
   sms_rate_est: 0.0085, deepseek_in_per_m: 0.28, deepseek_out_per_m: 0.42, // dollars: a text's estimated cost when SignalWire has not priced it yet; DeepSeek's price per million input / output tokens (change them if the prices change)
   snippets_seeded: false,
   deepseek_daily_cap: 100, deepseek_pro_model: 'deepseek-v4-pro', // DeepSeek reads only an unclear reply: at most this many reads a day; the basic model reads words, the stronger one is used only when a reply has no words in it (an emoji)
   nudge_steps: '', // the follow-up schedule texts as JSON [{hours, body}]; '' = the built-in four (see NUDGE_STEPS)
   deadline_cta: true, // deal texts mention the offer deadline (and ask for a 'More Info' reply in the first text) when the deal has one
-  reply_mode: 'manual', // how new deal campaigns handle replies: manual (you approve each follow-up in Telegram or the hub), auto, off
+  reply_mode: 'auto', // how new deal campaigns handle replies, as the PA deal ran: auto (a clear yes gets the follow-up by itself), manual (you approve each follow-up in Telegram or the hub), off
+  nudge_default_mode: 'manual', // the touch-point follow-up schedule for a deal you have not set yourself: manual (each text is drafted and asks you in Telegram), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
   // incoming calls: ring your phone, then take a message here instead of on your personal voicemail
   inbound_screen: true, inbound_ring_seconds: 20, inbound_greeting_id: '',
@@ -186,7 +191,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', nudge_steps: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num', deepseek_daily_cap: 'int', deepseek_pro_model: 'str',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', nudge_steps: 'str', nudge_default_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num', deepseek_daily_cap: 'int', deepseek_pro_model: 'str',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -843,6 +848,11 @@ async function setupSchema(env) {
     if (!have.includes(col)) await run(env, `ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
   }
   await env.DB.batch(INDEXES.map((q) => env.DB.prepare(q)));
+  // The PA deal's follow-up wording became the template: replace a saved copy of the old default (an edited one is yours and stays).
+  if (!(await first(env, "SELECT 1 FROM meta WHERE key = 'tpl_pa'"))) {
+    await run(env, "DELETE FROM settings WHERE key = 'deal_followup_template' AND value = ?", JSON.stringify(OLD_FOLLOWUP_TEMPLATE));
+    await run(env, "INSERT OR IGNORE INTO meta(key, value) VALUES('tpl_pa', '1')");
+  }
   await run(env, "INSERT INTO meta(key, value) VALUES('schema', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", stamp);
 }
 function ensureSchema(env) {
@@ -1415,10 +1425,10 @@ function dealTokens(deal, s, kind = 'first') {
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', zip: dealZip(deal), county: deal.county || '',
     price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
     type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
-    deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '',
+    deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '', pictures: deal.pictures_note || (Number(deal.photos) > 0 ? 'Pictures: the photos are in that link.' : ''),
   };
 }
-const DEAL_WORDS = /\{\{(address|full_address|city|state|zip|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal)\}\}/;
+const DEAL_WORDS = /\{\{(address|full_address|city|state|zip|county|price|arv|rehab|numbers|extras|disclaimer|fit|type|link|breakdown|deal|pictures)\}\}/;
 /** Fills a deal's words into a text. If the text shows the deal's figures, the due-diligence line is always there too (placed by {{disclaimer}} if the text has it, else added at the end), however the text was edited. */
 /** The urgency line for a deal that has an offer deadline in the future (the deal page's 'Offer Deadline'): 'Offers are due December 18 (8 days left).' The first text adds the call to action to reply "More Info". '' when there is no deadline, it has passed, or deadline_cta is off. */
 /** The deal's offer deadline, if it has one that has not passed: { due: '2026-12-18', n: days left (0 = today), when: 'December 18' }. null otherwise. */
@@ -1595,7 +1605,9 @@ const NUDGE_STEPS = [
   { hours: 72, body: 'Last call, {{first_name}}. {{deadline_sentence}} Let me know if you would like a walkthrough or want to send in an offer. If this one is not for you, just tell me and I will stop checking in.' },
 ];
 const NUDGE_MODES = ['off', 'manual', 'auto'];
-const NUDGE_WORDS = new Set(['first_name', 'last_name', 'company', 'name', 'city', 'state', 'zip', 'county', 'price', 'arv', 'rehab', 'numbers', 'extras', 'type', 'link', 'breakdown', 'disclaimer', 'fit', 'deal', 'sender_name', 'company_name', 'full_address', 'address', 'deadline_sentence']);
+/** The schedule mode a deal runs with: the one you picked for it, else your default (Settings). */
+const dealMode = (deal, s) => (deal?.nudge_set ? deal.nudge_mode : s?.nudge_default_mode) || 'off';
+const NUDGE_WORDS = new Set(['first_name', 'last_name', 'company', 'name', 'city', 'state', 'zip', 'county', 'price', 'arv', 'rehab', 'numbers', 'extras', 'type', 'link', 'breakdown', 'disclaimer', 'fit', 'deal', 'sender_name', 'company_name', 'full_address', 'address', 'pictures', 'deadline_sentence']);
 function checkSteps(list) {
   if (!Array.isArray(list) || !list.length || list.length > 6) throw new ApiError(400, 'The schedule needs 1 to 6 texts.');
   return list.map((x, i) => {
@@ -1642,7 +1654,7 @@ const nudgeCandidates = (env, deal) => all(env, `SELECT * FROM (SELECT c.id, c.f
       AND NOT EXISTS (SELECT 1 FROM deal_nudges n WHERE n.deal_id = ? AND n.contact_id = c.id) ORDER BY c.id) WHERE last_dir = 'out'`, deal.id, deal.id);
 /** Start a buyer's schedule. Does nothing if they already have one (a buyer who replied and left it is not put back). */
 async function enrollNudge(env, deal, s, contactId, from) {
-  if (!deal || deal.nudge_mode === 'off' || !NUDGE_MODES.includes(deal.nudge_mode)) return false;
+  if (!deal || dealMode(deal, s) === 'off' || !NUDGE_MODES.includes(dealMode(deal, s))) return false;
   const plan = planNext(deal, nudgeSteps(s), 1, from);
   if (!plan) return false;
   const r = await run(env, "INSERT OR IGNORE INTO deal_nudges(deal_id, contact_id, step, due_at, status, created_at) VALUES(?, ?, ?, ?, 'active', ?)", deal.id, contactId, plan.step, plan.due, Date.now());
@@ -1679,29 +1691,29 @@ async function sendNudge(env, n, deal, s, c, text) {
 /** Run every minute: the schedule texts that are due. 'auto' deals queue them; 'manual' deals put a draft in front of you (Telegram buttons, or the deal page). At most `limit` per run, inside the deal's texting hours. */
 /** Every few minutes: start the schedule for interested buyers who now qualify (for example you answered them by hand) on deals where it is on. */
 async function sweepNudges(env) {
-  const deals = await all(env, "SELECT * FROM deals WHERE status = 'active' AND nudge_mode != 'off'");
+  const s = await getSettings(env), deals = (await all(env, "SELECT * FROM deals WHERE status = 'active'")).filter((d) => dealMode(d, s) !== 'off');
   if (!deals.length) return 0;
-  const s = await getSettings(env);
   let started = 0;
   for (const d of deals) for (const c of await nudgeCandidates(env, d)) if (await enrollNudge(env, d, s, c.id, c.last_at)) started++;
   return started;
 }
 async function runNudges(env, ctx, limit = 3) {
   const now = Date.now(), out = { queued: 0, drafted: 0, stopped: 0, waiting: 0 };
-  const due = await all(env, `SELECT n.* FROM deal_nudges n JOIN deals d ON d.id = n.deal_id WHERE n.status = 'active' AND n.due_at <= ? AND d.status = 'active' AND d.nudge_mode != 'off' ORDER BY n.due_at, n.id LIMIT 40`, now);
+  const due = await all(env, `SELECT n.* FROM deal_nudges n JOIN deals d ON d.id = n.deal_id WHERE n.status = 'active' AND n.due_at <= ? AND d.status = 'active' ORDER BY n.due_at, n.id LIMIT 40`, now);
   if (!due.length) return out;
   const s = await getSettings(env), items = [], total = nudgeSteps(s).length, deals = new Map();
   for (const n of due) {
     if (out.queued + out.drafted >= limit) { out.waiting++; continue; }
     if (!deals.has(n.deal_id)) deals.set(n.deal_id, await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id));
-    const deal = deals.get(n.deal_id), w = dealWindow(s, deal);
+    const deal = deals.get(n.deal_id), mode = dealMode(deal, s), w = dealWindow(s, deal);
+    if (mode === 'off') continue;
     if (!inWindow(s) || (w.on && w.known && !w.open)) { out.waiting++; continue; }      // outside texting hours: it waits for the next morning
     if (/^\d{4}-\d{2}-\d{2}$/.test(deal.offer_deadline || '') && now > Date.parse(deal.offer_deadline + 'T23:59:00Z')) { await run(env, "UPDATE deal_nudges SET status = 'done', note = 'The offer deadline passed.' WHERE id = ?", n.id); out.stopped++; continue; }
     const chk = await nudgeCheck(env, n);
     if (chk.stop) { await stopNudge(env, n.id, chk.stop); out.stopped++; continue; }
     if (chk.last?.direction === 'out' && now - chk.last.at < 2 * 3600000) { await run(env, 'UPDATE deal_nudges SET due_at = ? WHERE id = ?', chk.last.at + 2 * 3600000, n.id); out.waiting++; continue; }   // you just texted them yourself
     const text = renderNudge(nudgeSteps(s)[n.step - 1].body, deal, chk.c, s);
-    if (deal.nudge_mode === 'auto') { if (await sendNudge(env, n, deal, s, chk.c, text)) out.queued++; continue; }
+    if (mode === 'auto') { if (await sendNudge(env, n, deal, s, chk.c, text)) out.queued++; continue; }
     const r = await run(env, "UPDATE deal_nudges SET status = 'draft', draft = ? WHERE id = ? AND status = 'active'", text, n.id);
     if (!r.meta.changes) continue;
     out.drafted++;
@@ -1957,6 +1969,7 @@ const ROUTES = [
     }
     if (('window_start' in out && out.window_start > 23) || ('window_end' in out && out.window_end > 24)) throw new ApiError(400, 'Hours must be 0-24');
     if (('deal_window_start' in out && !(out.deal_window_start >= 0 && out.deal_window_start < 1440)) || ('deal_window_end' in out && !(out.deal_window_end > 0 && out.deal_window_end <= 1440))) throw new ApiError(400, 'Deal texting hours must be inside one day.');
+    if ('nudge_default_mode' in out && !NUDGE_MODES.includes(out.nudge_default_mode)) throw new ApiError(400, 'Pick off, manual or auto.');
     if ('nudge_steps' in out && out.nudge_steps) {
       let list; try { list = JSON.parse(out.nudge_steps); } catch { throw new ApiError(400, 'The follow-up texts are not valid.'); }
       out.nudge_steps = JSON.stringify(checkSteps(list));
@@ -2220,7 +2233,7 @@ const ROUTES = [
       const was = await first(env, 'SELECT status FROM deals WHERE id = ?', Number(args[0]));
       if (was && was.status !== body.status) { sets.push('closed_at = ?'); b.push(body.status === 'closed' ? Date.now() : 0); }   // remember when it went dead
     }
-    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
+    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300], ['pictures_note', 240]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
     for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
     if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }
     if ('offer_deadline' in body) { const v = String(body.offer_deadline ?? '').trim(); if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new ApiError(400, 'The offer deadline must look like 2026-12-18'); sets.push('offer_deadline = ?'); b.push(v); }
@@ -2232,17 +2245,19 @@ const ROUTES = [
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'), s = await getSettings(env), steps = nudgeSteps(s);
     const rows = await all(env, `SELECT n.id, n.contact_id, n.step, n.due_at, n.status, n.draft, n.note, n.last_sent_at, c.first_name, c.last_name, c.phone FROM deal_nudges n JOIN contacts c ON c.id = n.contact_id
       WHERE n.deal_id = ? ORDER BY CASE n.status WHEN 'draft' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, n.due_at, n.id`, deal.id);
-    const would = deal.nudge_mode === 'off' ? (await nudgeCandidates(env, deal)).map((c) => ({ id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.phone })) : [];
+    const mode = dealMode(deal, s), would = mode === 'off' ? (await nudgeCandidates(env, deal)).map((c) => ({ id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.phone })) : [];
     for (const r of rows) if (r.status === 'draft') { const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id); if (c) r.draft = renderNudge(steps[r.step - 1]?.body || '', deal, c, s); }   // what would go out if you approved it now
-    return { mode: deal.nudge_mode, steps, previews: steps.map((x) => renderNudge(x.body, deal, { first_name: 'Alex' }, s)), deadline: deal.offer_deadline || '', deadline_sentence: deadlineSentence(deal, s),
+    return { mode, is_default: !deal.nudge_set, default_mode: s.nudge_default_mode, steps, previews: steps.map((x) => renderNudge(x.body, deal, { first_name: 'Alex' }, s)), deadline: deal.offer_deadline || '', deadline_sentence: deadlineSentence(deal, s),
       time: dealTime(s, deal), rows, would_start: would, total: steps.length };
   }],
   ['PUT', /^\/deals\/(\d+)\/nudges$/, async ({ env, args, body }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
     if (!NUDGE_MODES.includes(body.mode)) throw new ApiError(400, 'Pick off, manual or auto.');
-    await run(env, 'UPDATE deals SET nudge_mode = ? WHERE id = ?', body.mode, deal.id);
+    await run(env, 'UPDATE deals SET nudge_mode = ?, nudge_set = 1 WHERE id = ?', body.mode, deal.id);
+    // Off pauses what is waiting (nothing is lost); turning it back on wakes it up.
+    await run(env, body.mode === 'off' ? "UPDATE deal_nudges SET status = 'paused', draft = '' WHERE deal_id = ? AND status IN ('active', 'draft')" : "UPDATE deal_nudges SET status = 'active' WHERE deal_id = ? AND status = 'paused'", deal.id);
     let started = 0;
-    if (body.mode !== 'off') { const d2 = { ...deal, nudge_mode: body.mode }, s = await getSettings(env); for (const c of await nudgeCandidates(env, d2)) if (await enrollNudge(env, d2, s, c.id, c.last_at)) started++; }
+    if (body.mode !== 'off') { const d2 = { ...deal, nudge_mode: body.mode, nudge_set: 1 }, s = await getSettings(env); for (const c of await nudgeCandidates(env, d2)) if (await enrollNudge(env, d2, s, c.id, c.last_at)) started++; }
     return { ok: true, mode: body.mode, started };
   }],
   ['POST', /^\/deals\/(\d+)\/nudges\/(\d+)$/, async ({ env, args, body }) => {
