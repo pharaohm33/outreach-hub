@@ -31,6 +31,9 @@ const WRONG_NUMBER = [
   /\bnumber\s+(?:was\s+|has\s+been\s+)?(?:reassigned|changed)\b/i,
 ];
 const isWrongNumber = (body) => !isReaction(body) && !OPT_OUT.test(String(body || '')) && WRONG_NUMBER.some((re) => re.test(String(body || '')));
+/** Strong cursing at us. Only the clearly hostile words, not mild ones ("damn", "hell", "crap") that a happy buyer might use, and not words that are fine in other uses. */
+const PROFANITY = /\b(?:fuck\w*|f+[*@#]+ck\w*|fck\w*|fuk\w*|motherfuck\w*|shit(?:head|ty|bag)?|bullshit|bitch\w*|asshole\w*|a\$\$hole|bastard\w*|cunt\w*|dickhead|douche\w*|piss\s+off|screw\s+(?:you|off)|go\s+to\s+hell|jackass|dumbass|prick|wanker)\b/i;
+const cursesAtUs = (body) => !isReaction(body) && !OPT_OUT.test(String(body || '')) && PROFANITY.test(String(body || ''));
 const OPT_IN = /^\s*(start|unstop|yes)\s*[.!]*\s*$/i;
 const MACHINE = /^(machine|fax)/;
 const NOT_YET = 9000000000000000; // send_at of a follow-up whose earlier text has not gone out yet
@@ -988,10 +991,15 @@ async function webhook(request, env, url, ctx) {
     // Anyone who writes back drops out of follow-up sequences that are set to stop on reply.
     stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status = 'queued' AND step > 0 AND campaign_id IN (SELECT id FROM campaigns WHERE stop_on_reply = 1)", c.id));
     let reply = '';
+    const cursed = cursesAtUs(body) && !isWrongNumber(body) && !c.dnc && !PAST_INTERESTED.includes(c.status);    // a buyer already in the pipeline who swears is left for you to read
     const wrong = isWrongNumber(body) && !c.dnc && !PAST_INTERESTED.includes(c.status);    // a buyer already in the pipeline who says it is the wrong number is a mix-up for you to read, not for us to guess
     if (wrong) {
       // Not their number: the number is bad, the buyer is NOT opted out. No do-not-text flags, no auto reply; the waiting texts to this number are dropped.
       stmts.push(prep(env, "UPDATE contacts SET status = 'bad_number', notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE id = ?", `Wrong number (${new Date(now).toISOString().slice(0, 10)}): they replied that this is not the buyer's number.`, `Wrong number (${new Date(now).toISOString().slice(0, 10)}): they replied that this is not the buyer's number.`, now, c.id));
+      stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status IN ('queued', 'sending')", c.id));
+    } else if (!asksToStop(body) && cursed) {
+      // Cursing at us: onto our do-not-text list (not a carrier opt-out), waiting texts cancelled, no auto reply.
+      stmts.push(prep(env, "UPDATE contacts SET dnc = 1, status = 'dnc', updated_at = ? WHERE id = ?", now, c.id));
       stmts.push(prep(env, "UPDATE messages SET status = 'cancelled' WHERE contact_id = ? AND status IN ('queued', 'sending')", c.id));
     } else if (asksToStop(body)) {
       // Our own do-not-text list (dnc), as well as the carrier-level opt-out: nothing automatic ever texts them again, even if a file or a later re-import lists their number as fine.
@@ -1004,14 +1012,15 @@ async function webhook(request, env, url, ctx) {
     const res = await env.DB.batch(stmts);
     // Everything done automatically for this reply, so the alert can say it and you can fix anything that is wrong.
     const acts = [], stop = !wrong && asksToStop(body), react = isReaction(body);
-    if (wrong) acts.push('Marked Bad number: they say it is not this buyer\'s number. No more texts to this number, and the buyer was NOT put on do-not-text.');
+    if (cursed && !asksToStop(body)) acts.push('Marked do-not-text because they cursed at us: no more automatic texts, and their waiting texts were cancelled. No reply was sent.');
+    else if (wrong) acts.push('Marked Bad number: they say it is not this buyer\'s number. No more texts to this number, and the buyer was NOT put on do-not-text.');
     else if (stop) acts.push('Marked do-not-text: no more automatic texts to them, and their waiting texts were cancelled.');
     else if (OPT_IN.test(body)) acts.push('Put them back on texts (they replied START).');
     else if (react) acts.push('Counted as a reaction: not an opt-out and not an answer.');
     const cancelled = Number(res[2]?.meta?.changes || 0);
     if (cancelled) acts.push(`Cancelled ${cancelled} waiting follow-up text${cancelled === 1 ? '' : 's'} because they replied.`);
     let deal = null, prompt = null;
-    if (!stop && !wrong && !OPT_IN.test(body) && !react) {   // a reaction quotes our own text: it is not an answer
+    if (!stop && !wrong && !cursed && !OPT_IN.test(body) && !react) {   // a reaction quotes our own text: it is not an answer
       const bb = await captureBuyBox(env, ctx, c, body, s).catch(() => ''); if (bb) acts.push(bb);
       const dr = await handleDealReply(env, ctx, c, body, s).catch(() => null);
       if (dr) { acts.push(...dr.acts); deal = dr.deal; prompt = dr.prompt; }
@@ -1020,7 +1029,7 @@ async function webhook(request, env, url, ctx) {
     if (!acts.length) acts.push('Nothing automatic. It is unread in your Inbox for you to answer.');
     const items = [];
     if (s.tg_texts) {
-      const head = `${stop ? '🚫' : wrong ? '❓' : react ? '👍' : '💬'} ${whoIs(c, phone)}${wrong ? ' says it is the wrong number (marked Bad number, not do-not-text)' : ''}${!stop && react ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}`;
+      const head = `${stop ? '🚫' : cursed ? '🤬' : wrong ? '❓' : react ? '👍' : '💬'} ${whoIs(c, phone)}${wrong ? ' says it is the wrong number (marked Bad number, not do-not-text)' : ''}${cursed && !stop ? ' cursed at us (added to do-not-text, no reply sent)' : ''}${!stop && react ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}`;
       const text = `${head}\n${body.slice(0, 600)}${mediaLines}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${deal ? `\n📁 About: ${dealShort(deal)}` : ''}\n\nWhat was done:\n${acts.map((x) => '• ' + x).join('\n')}`;
       items.push([text, telegramReady(env) ? await alertKeyboard(env, c.id, (await getContact(env, c.id))?.status ?? c.status) : undefined]);
     }

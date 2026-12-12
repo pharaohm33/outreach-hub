@@ -1377,6 +1377,22 @@ try {
     t('a buyer already on your Interested list who says "wrong number" is left alone for you to read', st('W6')[0] === 'buyer_interested' && st('W6')[1] === 0 && st('W6')[2] === 0, st('W6'));
     t('an ordinary reply changes nothing', st('W7')[0] !== 'bad_number' && st('W7')[1] === 0, st('W7'));
   }
+  // cursing: strong profanity puts a buyer on do-not-text with no auto reply; mild words, reactions and pipeline buyers do not
+  {
+    await call('POST', '/contacts/import', { tags: ['cu'], contacts: ['C1', 'C2', 'C3', 'C4', 'C5', 'C6', 'C7'].map((n, i) => ({ first_name: n, phone: `41555597${String(i).padStart(2, '0')}` })) });
+    const cu = (await call('GET', '/contacts?tag=cu&limit=50')).data.contacts, idOf = (n) => cu.find((c) => c.first_name === n).id;
+    await call('PUT', `/contacts/${idOf('C6')}/list`, { list: 'buyer_interested' });
+    const say = async (n, body) => { const c = cu.find((x) => x.first_name === n); return be.webhook('/hook/sms', { From: c.phone, To: '+14155550100', Body: body, MessageSid: `SMcu${n}` }); };
+    const st = (n) => rows(`SELECT status, dnc, sms_opt_out FROM contacts WHERE id = ${idOf(n)}`)[0];
+    const r1 = await say('C1', 'fuck off with these texts'); await say('C2', 'damn that is a great price, hell yes'); await say('C3', 'you stupid bitch'); await say('C4', 'wrong number you idiot, f*ck'); await say('C5', 'Reacted 😡 to "Hi C5, this is..."'); await say('C6', 'this is bullshit'); await say('C7', 'what is the address');
+    t('cursing: they go on do-not-text, no unsubscribed reply is sent', st('C1')[0] === 'dnc' && st('C1')[1] === 1 && !/unsubscribed|removed/i.test(r1.text), st('C1'));
+    t('mild words ("damn", "hell yes") do not count as cursing', st('C2')[0] !== 'dnc' && st('C2')[1] === 0, st('C2'));
+    t('"bitch" counts as cursing', st('C3')[0] === 'dnc' && st('C3')[1] === 1, st('C3'));
+    t('cursing plus "wrong number" is a bad number (the wrong number rule wins)', st('C4')[0] === 'bad_number' && st('C4')[1] === 0, st('C4'));
+    t('a reaction is never cursing', st('C5')[0] !== 'dnc' && st('C5')[1] === 0, st('C5'));
+    t('a buyer already on your Interested list who swears is left for you to read', st('C6')[0] === 'buyer_interested' && st('C6')[1] === 0, st('C6'));
+    t('an ordinary reply changes nothing', st('C7')[0] !== 'dnc' && st('C7')[1] === 0, st('C7'));
+  }
   // inbox: mark one conversation unread again, and mark everything read in one go
   {
     await call('POST', '/contacts/import', { tags: ['ur'], contacts: [{ first_name: 'U1', phone: '4155559701' }, { first_name: 'U2', phone: '4155559702' }] });
