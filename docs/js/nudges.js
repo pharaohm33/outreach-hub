@@ -26,7 +26,7 @@ function html(g) {
   const rows = g.rows.map((r) => `<tr><td><strong>${esc(fullName(r))}</strong><div class="muted small">${esc(fmtPhone(r.phone))}</div></td>
       <td>${status(r)}${r.status === 'draft' ? `<div class="small" style="white-space:pre-wrap;margin-top:4px">${esc(r.draft)}</div>` : ''}</td>
       <td style="white-space:nowrap">${r.status === 'draft' ? `<button class="btn sm primary" data-nact="send" data-id="${r.contact_id}">Send</button> ` : ''}${['draft', 'active'].includes(r.status) ? `<button class="btn sm" data-nact="skip" data-id="${r.contact_id}">Skip this text</button> <button class="btn sm" data-nact="stop" data-id="${r.contact_id}">Stop</button>` : ''}</td></tr>`).join('');
-  return `<div class="card" style="margin-bottom:12px"><h2 style="margin:0 0 4px">Touch-point follow-ups</h2>
+  return `<div class="card" style="margin-bottom:12px"><h2 style="margin:0 0 8px">Touch-point follow-ups</h2><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px;padding:10px 12px;border-radius:8px;border:2px solid ${g.mode === 'off' ? '#f59e0b' : '#22c55e'};background:${g.mode === 'off' ? 'rgba(245,158,11,.16)' : 'rgba(34,197,94,.16)'}"><div style="flex:1;min-width:150px"><div style="font-size:15px;font-weight:700">${g.mode === 'off' ? '\u23F8 OFF' : '\u2705 ON'}</div><div class="muted small">${g.mode === 'off' ? 'Nothing goes out. Waiting buyers are paused.' : g.mode === 'auto' ? 'They send by themselves.' : 'Each one asks you in Telegram first.'}</div></div><button class="btn ${g.mode === 'off' ? 'primary' : ''}" data-nact="toggle">${g.mode === 'off' ? 'Turn ON' : 'Turn OFF'}</button></div>
     <div class="muted small" style="margin-bottom:8px">For buyers on the Interested list who got the details and then went quiet: asks if they are interested and want a walkthrough${g.deadline_sentence ? ', and says &ldquo;' + esc(g.deadline_sentence.replace(/\.$/, '')) + '&rdquo;' : ''}. It ends the moment they reply, move off the list or opt out, and nothing goes out after the offer deadline. Texts only go out inside the deal's texting hours${g.time ? ' (' + esc(g.time.window_text) + ', ' + esc(g.time.tz_name) + ')' : ''}.</div>
     <label class="inline small" style="display:flex;gap:8px;align-items:center;margin-bottom:8px">Mode <select data-nmode style="width:auto">${Object.entries(MODE_TEXT).map(([k, v]) => `<option value="${k}"${k === g.mode ? ' selected' : ''}>${esc(v)}</option>`).join('')}</select>${g.is_default ? '<span class="muted small">your default (Settings)</span>' : ''}</label>
     ${g.mode === 'off' ? `<div class="small" style="margin-bottom:8px">${g.would_start.length ? `Turning it on starts the schedule for <b>${g.would_start.length}</b> buyer${g.would_start.length === 1 ? '' : 's'} now: ${names}.` : 'No interested buyers are waiting on a reply right now. Buyers join the schedule when you send them the deal details.'} Nothing is sent until you turn it on.</div>` : ''}
@@ -62,6 +62,11 @@ export async function mountNudges(el, dealId) {
     e.stopPropagation();
     const act = b.dataset.nact, id = Number(b.dataset.id);
     try {
+      if (act === 'toggle') {
+        const on = g.default_mode && g.default_mode !== 'off' ? g.default_mode : 'manual', r = await put(`/deals/${dealId}/nudges`, { mode: g.mode === 'off' ? on : 'off' });
+        await refresh();
+        return toast(r.mode === 'off' ? 'Touch-point follow-ups are off' : `Touch-point follow-ups are on${r.started ? ': started for ' + r.started + ' buyer' + (r.started === 1 ? '' : 's') : ''}`);
+      }
       if (act === 'edit') return editTexts(g, refresh);
       if (act === 'send') {
         const row = g.rows.find((x) => x.contact_id === id);

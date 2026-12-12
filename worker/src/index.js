@@ -2349,7 +2349,7 @@ const ROUTES = [
     const tally = ids.length ? await all(env, `SELECT campaign_id AS id, step > 0 AS fu, status, count(*) AS n FROM messages WHERE campaign_id IN (${ids.map(() => '?').join(',')}) GROUP BY campaign_id, fu, status`, ...ids) : [];
     const count = (id, fu, ...sts) => tally.filter((t) => t.id === id && !!t.fu === fu && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
     const s = await getSettings(env);
-    const deals = new Map((await all(env, 'SELECT id, state FROM deals')).map((d) => [d.id, d]));
+    const deals = new Map((await all(env, 'SELECT id, state, nudge_mode, nudge_set FROM deals')).map((d) => [d.id, d]));
     // Touch-point follow-ups, kept apart from the campaign's own numbers: shown once per deal, on its newest campaign.
     const dealIds = [...new Set(rows.map((c) => c.deal_id).filter(Boolean))];
     const tp = dealIds.length ? await all(env, `SELECT nudge_deal_id AS id, status, count(*) AS n FROM messages WHERE nudge_deal_id IN (${dealIds.map(() => '?').join(',')}) GROUP BY nudge_deal_id, status`, ...dealIds) : [];
@@ -2359,7 +2359,7 @@ const ROUTES = [
     const seen = new Set();
     return rows.map((c) => ({
       ...c,
-      touch: c.deal_id && !seen.has(c.deal_id) && seen.add(c.deal_id) ? { sent: tpn(c.deal_id, 'sent', 'delivered'), delivered: tpn(c.deal_id, 'delivered'), waiting: tpn(c.deal_id, 'queued', 'sending'), failed: tpn(c.deal_id, 'failed', 'undelivered'), on_schedule: tps(c.deal_id, 'active', 'draft'), needs_ok: tps(c.deal_id, 'draft') } : null,
+      touch: c.deal_id && !seen.has(c.deal_id) && seen.add(c.deal_id) ? { mode: dealMode(deals.get(c.deal_id), s), sent: tpn(c.deal_id, 'sent', 'delivered'), delivered: tpn(c.deal_id, 'delivered'), waiting: tpn(c.deal_id, 'queued', 'sending'), failed: tpn(c.deal_id, 'failed', 'undelivered'), on_schedule: tps(c.deal_id, 'active', 'draft'), needs_ok: tps(c.deal_id, 'draft') } : null,
       queued: count(c.id, false, 'queued', 'sending'), sent: count(c.id, false, 'sent', 'delivered'), delivered: count(c.id, false, 'delivered'), failed: count(c.id, false, 'failed', 'undelivered'),
       followups_waiting: count(c.id, true, 'queued', 'sending'), followups_sent: count(c.id, true, 'sent', 'delivered'),
       deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null,
