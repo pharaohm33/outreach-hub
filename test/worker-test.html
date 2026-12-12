@@ -9,7 +9,7 @@ import worker from '../worker/src/index.js';
 import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, looksLikeCompany } from '../docs/js/phones.js';
 import { stateOfNumber, AREA_STATE } from '../docs/js/areacodes.js';
 import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
-const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ } = worker.__test;
+const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge } = worker.__test;
 
 const out = document.getElementById('out');
 let pass = 0, fail = 0;
@@ -1392,6 +1392,132 @@ try {
     t('a reaction is never cursing', st('C5')[0] !== 'dnc' && st('C5')[1] === 0, st('C5'));
     t('a buyer already on your Interested list who swears is left for you to read', st('C6')[0] === 'buyer_interested' && st('C6')[1] === 0, st('C6'));
     t('an ordinary reply changes nothing', st('C7')[0] !== 'dnc' && st('C7')[1] === 0, st('C7'));
+  }
+  // follow-up schedule for interested buyers (nudges)
+  {
+    const day = 86400000, ymd = (ms) => new Date(ms).toISOString().slice(0, 10);
+    const dl = ymd(Date.now() + 6 * day);
+    const nyDay = (off) => ymd(Date.parse(new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' }) + 'T00:00:00Z') + off * day);
+    const mkCamp = (deal) => { be.sdb.run(`INSERT INTO campaigns(name, body, created_at, deal_id) VALUES('c', 'b', ${Date.now()}, ${deal.id})`); return rows('SELECT max(id) FROM campaigns')[0][0]; };
+    const answered = (cid, camp) => be.sdb.run(`INSERT INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(${cid}, ${camp}, 'address', 'yes', 'sent', ${Date.now()})`);
+    const D = (await call('POST', '/deals', { name: 'Sched deal' })).data;
+    await call('PUT', `/deals/${D.id}`, { offer_deadline: dl, city: 'Philadelphia', asset_type: 'Condo', link: 'https://example.com/deal-x' });
+    await call('POST', '/contacts/import', { tags: ['nu'], contacts: ['N1', 'N2', 'N3', 'N4', 'N5'].map((n, i) => ({ first_name: n, phone: `41555596${String(i).padStart(2, '0')}` })) });
+    const nu = (await call('GET', '/contacts?tag=nu&limit=50')).data.contacts, idOf = (n) => nu.find((c) => c.first_name === n).id;
+    for (const n of ['N1', 'N2', 'N3', 'N4']) { await call('PUT', `/contacts/${idOf(n)}/list`, { list: 'buyer_interested' }); await call('POST', `/deals/${D.id}/buyers`, { ids: [idOf(n)] }); }
+    await call('PUT', `/contacts/${idOf('N5')}/list`, { list: 'responsive_buyer' }); await call('POST', `/deals/${D.id}/buyers`, { ids: [idOf('N5')] });
+    const old = Date.now() - 5 * 3600000, campD = mkCamp(D);
+    for (const n of ['N1', 'N2', 'N3', 'N4', 'N5']) answered(idOf(n), campD);
+    for (const n of ['N1', 'N2', 'N3', 'N5']) be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at, sent_at) VALUES(${idOf(n)}, 'out', 'details sent', 'delivered', ${old}, ${old})`);
+    be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at) VALUES(${idOf('N4')}, 'in', 'thanks', 'received', ${old})`);
+    let g = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    t('schedule is off by default and previews who would start (answered this deal, Interested, waiting on us)', g.mode === 'off' && g.would_start.map((x) => x.name).sort().join() === 'N1,N2,N3' && g.rows.length === 0, g);
+    t('every text asks about the offer / walkthrough and carries the deadline sentence', g.previews.length === 4 && g.previews[0].includes('Hi Alex') && /walkthrough/.test(g.previews[0]) && g.previews.every((x) => new RegExp(`The last day to send in a written offer is ${new Date(dl + 'T00:00:00Z').toLocaleDateString('en-US', { month: 'long', day: 'numeric', timeZone: 'UTC' })}`).test(x)) && /Deal|deal/.test(g.previews[1]) && g.previews[1].includes('https://example.com/deal-x'), g.previews);
+    be.sdb.run('DELETE FROM deal_nudges');
+    let r = await call('PUT', `/deals/${D.id}/nudges`, { mode: 'nonsense' });
+    t('bad mode is refused', r.status === 400, r);
+    r = await call('POST', '/nudges/run');
+    t('nothing is sent while the schedule is off', r.data.drafted === 0 && r.data.queued === 0, r.data);
+    r = await call('PUT', `/deals/${D.id}/nudges`, { mode: 'manual' });
+    g = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    t('turning it on starts the three waiting buyers', r.data.started === 3 && g.rows.length === 3 && g.rows.every((x) => x.status === 'active' && x.step === 1 && x.due_at <= Date.now() + 1000), { r: r.data, rows: g.rows });
+    const nT = be.tgLog.length;
+    r = await call('POST', '/nudges/run');
+    g = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    const tgDrafts = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage') && /Follow-up 1 of 4/.test(x.text || ''));
+    t('manual mode: due texts become drafts you approve, with Telegram buttons, nothing sent yet', r.data.drafted === 3 && g.rows.every((x) => x.status === 'draft' && /written offer/.test(x.draft)) && tgDrafts.length === 3 && tgDrafts[0].reply_markup.inline_keyboard.flat().some((b) => b.callback_data.startsWith('NA|')) && rows(`SELECT count(*) FROM messages WHERE body LIKE '%written offer%'`)[0][0] === 0, { r: r.data, tg: tgDrafts.length });
+    const row = (n) => (g.rows.find((x) => x.contact_id === idOf(n)));
+    await tap2(`NA|${row('N1').id}`); await tap2(`NS|${row('N2').id}`); await tap2(`NX|${row('N3').id}`);
+    g = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    const queued = rows(`SELECT contact_id, status FROM messages WHERE body LIKE '%written offer%'`);
+    t('Send queues the text and moves them to text 2 (due about a day later)', queued.length === 1 && queued[0][0] === idOf('N1') && row('N1') && g.rows.find((x) => x.contact_id === idOf('N1')).step === 2 && Math.abs(g.rows.find((x) => x.contact_id === idOf('N1')).due_at - (Date.now() + day)) < 3600000, { queued, rows: g.rows });
+    t('Skip moves on without sending; Stop ends their schedule', g.rows.find((x) => x.contact_id === idOf('N2')).step === 2 && g.rows.find((x) => x.contact_id === idOf('N3')).status === 'stopped', g.rows);
+    await tap2(`NA|${row('N1').id}`);
+    t('tapping an old button twice does nothing', rows(`SELECT count(*) FROM messages WHERE body LIKE '%written offer%'`)[0][0] === 1, 'double');
+    await be.webhook('/hook/sms', { From: nu.find((c) => c.first_name === 'N1').phone, To: '+14155550100', Body: 'what is the lowest price', MessageSid: 'SMnuN1' });
+    g = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    t('a reply ends their schedule (it is yours to answer)', g.rows.find((x) => x.contact_id === idOf('N1')).status === 'stopped' && /replied/.test(g.rows.find((x) => x.contact_id === idOf('N1')).note), g.rows);
+    await call('PUT', `/deals/${D.id}/nudges`, { mode: 'auto' });
+    be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() - 1000} WHERE contact_id = ${idOf('N2')}`);
+    be.sdb.run(`UPDATE messages SET sent_at = ${old}, created_at = ${old} WHERE contact_id = ${idOf('N2')} AND direction = 'out'`);
+    r = await call('POST', '/nudges/run');
+    const q2 = rows(`SELECT body, status FROM messages WHERE contact_id = ${idOf('N2')} AND status = 'queued'`);
+    t('auto mode queues text 2 by itself, moves on to text 3', r.data.queued === 1 && q2.length === 1 && /following up/.test(q2[0][0]) && /written offer/.test(q2[0][0]) && (await call('GET', `/deals/${D.id}/nudges`)).data.rows.find((x) => x.contact_id === idOf('N2')).step === 3, { r: r.data, q2 });
+    await call('PUT', `/contacts/${idOf('N2')}/list`, { list: 'negotiation' });
+    be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() - 1000} WHERE contact_id = ${idOf('N2')}`); be.sdb.run(`UPDATE messages SET status = 'delivered', sent_at = ${old} WHERE contact_id = ${idOf('N2')}`);
+    r = await call('POST', '/nudges/run');
+    t('a buyer who moved on to Negotiation leaves the schedule', r.data.stopped === 1 && (await call('GET', `/deals/${D.id}/nudges`)).data.rows.find((x) => x.contact_id === idOf('N2')).status === 'stopped', r.data);
+    // a buyer who is only a member of the deal (never answered its campaign) is not picked
+    await call('POST', '/contacts/import', { tags: ['nu2'], contacts: [{ first_name: 'M1', phone: '4127770200' }] });
+    const m1 = (await call('GET', '/contacts?tag=nu2&limit=5')).data.contacts[0];
+    await call('PUT', `/contacts/${m1.id}/list`, { list: 'buyer_interested' }); await call('POST', `/deals/${D.id}/buyers`, { ids: [m1.id] });
+    be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at, sent_at) VALUES(${m1.id}, 'out', 'hi', 'delivered', ${old}, ${old})`);
+    r = await call('POST', '/nudges/run');
+    t('someone only added to the deal (never answered it) does not join the schedule', rows(`SELECT count(*) FROM deal_nudges WHERE contact_id = ${m1.id}`)[0][0] === 0 && r.data.started === 0, r.data);
+    // you answered by hand: the sweep picks them up
+    answered(m1.id, campD);
+    r = await call('POST', '/nudges/run');
+    t('a buyer you answered by hand joins the schedule on the next sweep', r.data.started === 1 && rows(`SELECT count(*) FROM deal_nudges WHERE contact_id = ${m1.id}`)[0][0] === 1, r.data);
+    // a draft that waited: written again from today's facts, and refused after the deadline
+    const D2 = (await call('POST', '/deals', { name: 'Stale deal' })).data, camp2 = mkCamp(D2);
+    await call('PUT', `/deals/${D2.id}`, { offer_deadline: nyDay(1), city: 'Boston', asset_type: 'Duplex' });
+    await call('POST', '/contacts/import', { tags: ['nu3'], contacts: ['S1', 'S2', 'G1', 'G2'].map((n, i) => ({ first_name: n, phone: `412777010${i}` })) });
+    const sc = (await call('GET', '/contacts?tag=nu3&limit=10')).data.contacts, sid = (n) => sc.find((c) => c.first_name === n).id;
+    for (const n of ['S1', 'S2', 'G1', 'G2']) { await call('PUT', `/contacts/${sid(n)}/list`, { list: 'buyer_interested' }); answered(sid(n), camp2); be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at, sent_at) VALUES(${sid(n)}, 'out', 'hi', 'delivered', ${old}, ${old})`); }
+    await call('PUT', `/deals/${D2.id}/nudges`, { mode: 'manual' });
+    r = await call('POST', '/nudges/run');
+    const d2rows = () => call('GET', `/deals/${D2.id}/nudges`).then((x) => x.data.rows);
+    let rs = await d2rows();
+    t('the draft says the deadline is tomorrow', r.data.drafted === 4 && rs.every((x) => x.status === 'draft' && /\(tomorrow\)/.test(x.draft)), rs.map((x) => x.draft));
+    await call('PUT', `/deals/${D2.id}`, { offer_deadline: nyDay(6) });
+    rs = await d2rows();
+    t('the deal page shows the draft as it would be written now (no stale "tomorrow")', rs.every((x) => !/tomorrow/.test(x.draft)), rs.map((x) => x.draft));
+    r = await call('POST', `/deals/${D2.id}/nudges/${sid('S1')}`, { action: 'send' });
+    const sent1 = rows(`SELECT body FROM messages WHERE contact_id = ${sid('S1')} AND status = 'queued'`);
+    t('approving a draft that waited sends today\'s wording, not the old draft', r.status === 200 && sent1.length === 1 && !/tomorrow/.test(sent1[0][0]) && /written offer/.test(sent1[0][0]), sent1);
+    const old2 = (await d2rows()).find((x) => x.contact_id === sid('S2'));
+    r = await call('POST', `/deals/${D2.id}/nudges/${sid('S2')}`, { action: 'send', text: 'Hi S2, my own words about the Duplex.' });
+    t('an edited draft is sent exactly as you wrote it', rows(`SELECT body FROM messages WHERE contact_id = ${sid('S2')} AND status = 'queued'`)[0]?.[0] === 'Hi S2, my own words about the Duplex.', old2);
+    await call('PUT', `/deals/${D2.id}`, { offer_deadline: nyDay(-1) });
+    r = await call('POST', `/deals/${D2.id}/nudges/${sid('G1')}`, { action: 'send' });
+    t('after the deadline a draft is refused and the schedule ends', r.status === 400 && /deadline/.test(r.data?.error || '') && rows(`SELECT count(*) FROM messages WHERE contact_id = ${sid('G1')} AND status = 'queued'`)[0][0] === 0 && rows(`SELECT status FROM deal_nudges WHERE contact_id = ${sid('G1')}`)[0][0] === 'done', { r, q: rows(`SELECT id, direction, status, substr(body, 1, 80) FROM messages WHERE contact_id = ${sid('G1')}`), st: rows(`SELECT status, note FROM deal_nudges WHERE contact_id = ${sid('G1')}`) });
+    be.sdb.run(`UPDATE deal_nudges SET status = 'active', draft = '', due_at = ${Date.now() - 1000} WHERE contact_id = ${sid('G2')}`);
+    r = await call('POST', '/nudges/run');
+    t('a text that comes due after the deadline passed is not sent, and the schedule ends', r.data.stopped === 1 && rows(`SELECT count(*) FROM messages WHERE contact_id = ${sid('G2')} AND status = 'queued'`)[0][0] === 0 && rows(`SELECT status FROM deal_nudges WHERE contact_id = ${sid('G2')}`)[0][0] === 'done', r.data);
+    // texting hours and the 2-hour guard
+    await call('PUT', `/deals/${D2.id}`, { offer_deadline: nyDay(10), state: 'PA' });
+    be.sdb.run(`UPDATE deal_nudges SET status = 'active', draft = '', due_at = ${Date.now() - 1000}, step = 1 WHERE contact_id = ${sid('G2')}`);
+    await call('PUT', '/settings', { deal_hours: true, deal_window_start: 1, deal_window_end: 2 });
+    r = await call('POST', '/nudges/run');
+    t('outside the deal\'s texting hours nothing is drafted or sent; it waits', r.data.drafted === 0 && r.data.queued === 0 && r.data.waiting >= 1 && rows(`SELECT status FROM deal_nudges WHERE contact_id = ${sid('G2')}`)[0][0] === 'active', r.data);
+    await call('PUT', '/settings', { deal_hours: false });
+    const recent = Date.now() - 30 * 60000;
+    be.sdb.run(`UPDATE messages SET sent_at = ${recent}, created_at = ${recent} WHERE contact_id = ${sid('G2')}`);
+    r = await call('POST', '/nudges/run');
+    const g2 = rows(`SELECT status, due_at FROM deal_nudges WHERE contact_id = ${sid('G2')}`)[0];
+    t('a text you sent in the last 2 hours holds the schedule back until 2 hours have passed', r.data.drafted === 0 && g2[0] === 'active' && Math.abs(g2[1] - (recent + 2 * 3600000)) < 2000, { r: r.data, g2 });
+    await call('PUT', '/settings', { deal_hours: true, deal_window_start: 420, deal_window_end: 1230 });
+    // the text editor refuses unknown words and broken input
+    r = await call('PUT', '/settings', { nudge_steps: JSON.stringify([{ hours: 4, body: 'Hi {{firstname}}, still interested?' }]) });
+    t('a typo in a {{word}} is refused when saving', r.status === 400 && /firstname/.test(r.data?.error || ''), r);
+    r = await call('PUT', '/settings', { nudge_steps: '{not json' });
+    t('broken schedule text gives a clean 400, not a crash', r.status === 400, r);
+    // deleting a deal cleans up its schedule
+    r = await call('DELETE', `/deals/${D2.id}`);
+    t('deleting a deal removes its schedule rows', r.status === 200 && rows(`SELECT count(*) FROM deal_nudges WHERE deal_id = ${D2.id}`)[0][0] === 0, r);
+    // timing around the deadline
+    const mk = (days) => ({ offer_deadline: ymd(Date.now() + days * day) }), now = Date.now(), st = (await call('GET', `/deals/${D.id}/nudges`)).data.steps;
+    const far = planNext(mk(30), st, 1, now), near = planNext(mk(1), st, 2, now), yest = planNext(mk(-1), st, 1, now), six = planNext(mk(6), st, 4, now);
+    t('far deadline: text 1 is due in 4 hours', far.step === 1 && Math.abs(far.due - (now + 4 * 3600000)) < 1000, far);
+    t('deadline tomorrow: text 2 jumps straight to the last call; deadline passed: nothing more is sent', near.step === 4 && yest === null, { near, yest });
+    t('the last text is the "last call" the day before the deadline', six.step === 4 && six.due < Date.parse(mk(6).offer_deadline + 'T23:59:00Z') && six.due > Date.parse(mk(6).offer_deadline + 'T00:00:00Z') - 2 * day, six);
+    const noDl = renderNudge(st[0].body, { asset_type: 'Condo', city: 'Philadelphia', state: 'PA' }, { first_name: 'Sam' }, { append_footer: true, sms_footer: 'Reply QUIT to opt out' });
+    t('with no deadline the sentence disappears cleanly and the opt-out line stays', !/written offer|\{\{|  /.test(noDl) && /Hi Sam/.test(noDl) && noDl.endsWith('Reply QUIT to opt out'), noDl);
+    const noState = renderNudge(st[0].body, { asset_type: 'Condo', city: 'Philadelphia' }, { first_name: 'Sam' }, {});
+    t('a deal with no state reads "in Philadelphia", not "in Philadelphia, ?"', !/, \?/.test(noState) && /Condo in Philadelphia/.test(noState), noState);
+    r = await call('PUT', '/settings', { nudge_steps: JSON.stringify([{ hours: 2, body: 'Hi {{first_name}}, still interested? {{deadline_sentence}}' }]) });
+    t('the schedule texts can be edited, and a broken schedule is refused', r.status === 200 && (await call('PUT', '/settings', { nudge_steps: JSON.stringify([{ hours: 0, body: 'x' }]) })).status === 400, r);
+    await call('PUT', '/settings', { nudge_steps: '' });
   }
   // inbox: mark one conversation unread again, and mark everything read in one go
   {
