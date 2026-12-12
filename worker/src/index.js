@@ -105,6 +105,7 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages(status, send_at)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_sid ON messages(provider_sid)`,
+  `CREATE INDEX IF NOT EXISTS idx_messages_nudge ON messages(nudge_deal_id) WHERE nudge_deal_id > 0`,
   `CREATE INDEX IF NOT EXISTS idx_nudges_due ON deal_nudges(status, due_at)`,
   `CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started_at)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_created ON inbound_calls(created_at)`,
@@ -132,6 +133,7 @@ const COLUMNS = [
   ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
   ['contacts', 'buy_box', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_value', 'REAL NOT NULL DEFAULT 0'], // what they told us they want ("multifamily (2-4 units)"), and what the property they own is worth (AVM)
+  ['messages', 'nudge_deal_id', 'INTEGER NOT NULL DEFAULT 0'],   // a touch-point follow-up text: the deal it was about (0 = any other text); kept apart from campaign counts
   ['messages', 'media', "TEXT NOT NULL DEFAULT ''"],        // pictures/videos a buyer texted us (MMS): JSON [{k: token, u: where SignalWire keeps it, t: type}]
   ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
   ['campaigns', 'from_number', "TEXT NOT NULL DEFAULT ''"], // which of your numbers a campaign sends from ('' = the default number)
@@ -1683,7 +1685,7 @@ const stopNudge = (env, id, note) => run(env, "UPDATE deal_nudges SET status = '
 async function sendNudge(env, n, deal, s, c, text) {
   const now = Date.now();
   const res = await env.DB.batch([
-    prep(env, `INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) SELECT ?, 'out', ?, 'queued', ?, ? WHERE EXISTS (SELECT 1 FROM deal_nudges WHERE id = ? AND step = ? AND status IN ('active', 'draft'))`, c.id, text, now, now, n.id, n.step),
+    prep(env, `INSERT INTO messages(contact_id, direction, body, status, created_at, send_at, nudge_deal_id) SELECT ?, 'out', ?, 'queued', ?, ?, ? WHERE EXISTS (SELECT 1 FROM deal_nudges WHERE id = ? AND step = ? AND status IN ('active', 'draft'))`, c.id, text, now, now, deal.id, n.id, n.step),
     advanceStmt(env, n, deal, s),
   ]);
   return !!res[0].meta.changes;
@@ -2348,8 +2350,16 @@ const ROUTES = [
     const count = (id, fu, ...sts) => tally.filter((t) => t.id === id && !!t.fu === fu && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
     const s = await getSettings(env);
     const deals = new Map((await all(env, 'SELECT id, state FROM deals')).map((d) => [d.id, d]));
+    // Touch-point follow-ups, kept apart from the campaign's own numbers: shown once per deal, on its newest campaign.
+    const dealIds = [...new Set(rows.map((c) => c.deal_id).filter(Boolean))];
+    const tp = dealIds.length ? await all(env, `SELECT nudge_deal_id AS id, status, count(*) AS n FROM messages WHERE nudge_deal_id IN (${dealIds.map(() => '?').join(',')}) GROUP BY nudge_deal_id, status`, ...dealIds) : [];
+    const tpSched = dealIds.length ? await all(env, `SELECT deal_id AS id, status, count(*) AS n FROM deal_nudges WHERE deal_id IN (${dealIds.map(() => '?').join(',')}) GROUP BY deal_id, status`, ...dealIds) : [];
+    const tpn = (id, ...sts) => tp.filter((t) => t.id === id && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
+    const tps = (id, ...sts) => tpSched.filter((t) => t.id === id && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
+    const seen = new Set();
     return rows.map((c) => ({
       ...c,
+      touch: c.deal_id && !seen.has(c.deal_id) && seen.add(c.deal_id) ? { sent: tpn(c.deal_id, 'sent', 'delivered'), delivered: tpn(c.deal_id, 'delivered'), waiting: tpn(c.deal_id, 'queued', 'sending'), failed: tpn(c.deal_id, 'failed', 'undelivered'), on_schedule: tps(c.deal_id, 'active', 'draft'), needs_ok: tps(c.deal_id, 'draft') } : null,
       queued: count(c.id, false, 'queued', 'sending'), sent: count(c.id, false, 'sent', 'delivered'), delivered: count(c.id, false, 'delivered'), failed: count(c.id, false, 'failed', 'undelivered'),
       followups_waiting: count(c.id, true, 'queued', 'sending'), followups_sent: count(c.id, true, 'sent', 'delivered'),
       deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null,

@@ -1525,6 +1525,17 @@ try {
     t('a paused schedule drafts nothing', r.data.drafted === 0 && rows(`SELECT count(*) FROM messages WHERE contact_id = ${p1.id} AND status = 'queued'`)[0][0] === 0, r.data);
     await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'manual' });
     t('turning it back on wakes it up', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${p1.id}`)[0][0] === 'active', 'wake');
+    // follow-ups sent are counted apart from the campaign's own numbers
+    const lst0 = (await call('GET', '/campaigns')).data.find((x) => x.id === camp3), sent0 = lst0.sent, total0 = lst0.total;
+    t('the campaign card has a follow-ups block that starts at zero and counts the buyers waiting on the schedule', lst0.touch && lst0.touch.sent === 0 && lst0.touch.on_schedule === 1, lst0.touch);
+    await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'auto' });
+    r = await call('POST', '/nudges/run');
+    const lst1 = (await call('GET', '/campaigns')).data.find((x) => x.id === camp3);
+    t('a touch-point text is counted under Follow-ups (waiting, then sent) and the campaign\'s own sent and total do not move', r.data.queued === 1 && lst1.touch.waiting === 1 && lst1.sent === sent0 && lst1.total === total0 && lst1.queued === lst0.queued, { r: r.data, touch: lst1.touch });
+    be.sdb.run(`UPDATE messages SET status = 'delivered', sent_at = ${Date.now()} WHERE contact_id = ${p1.id} AND nudge_deal_id = ${D3.id} AND status = 'queued'`);
+    const lst2 = (await call('GET', '/campaigns')).data.find((x) => x.id === camp3);
+    t('once delivered it shows as Follow-ups sent and delivered, still apart from the campaign numbers', lst2.touch.sent === 1 && lst2.touch.delivered === 1 && lst2.touch.waiting === 0 && lst2.sent === sent0, lst2.touch);
+    await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'manual' });
     // the per-deal pictures line
     await call('PUT', `/deals/${D3.id}`, { pictures_note: 'Pictures: only the ones in the link.' });
     t('the pictures line is saved per deal and fills {{pictures}}', (await call('GET', `/deals/${D3.id}`)).data.deal.pictures_note === 'Pictures: only the ones in the link.' && renderNudge('Here. {{pictures}}', { pictures_note: 'Pictures: only the ones in the link.', state: 'PA' }, { first_name: 'Sam' }, {}) === 'Here. Pictures: only the ones in the link.' && renderNudge('Here. {{pictures}}', { state: 'PA' }, { first_name: 'Sam' }, {}) === 'Here.', 'pics');

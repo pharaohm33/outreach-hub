@@ -31,6 +31,7 @@ Columns: **Code** = names that must exist in the source. **Test** = text that mu
 | H21 | Touch-point texts go out at most 3 a minute, and never within 2 hours of a text you sent that buyer yourself. | `runNudges`, `sweepNudges` | a text you sent in the last 2 hours holds the schedule back |
 | H22 | An unknown `{{word}}` in the touch-point texts is refused when saving, so a typo can never reach a buyer. | `checkSteps`, `NUDGE_WORDS` | a typo in a {{word}} is refused |
 | H23 | Webhooks need the secret key, and Telegram buttons only work from your own chat. | `telegramTap`, `safeEqual` | inbound webhook needs the secret key; a tap from any other chat is ignored |
+| H24 | Touch-point follow-up texts are counted on the campaign card as their own "Follow-ups sent" block, once per deal on its newest campaign. They are never added to the campaign's own sent, queued, failed or total numbers, and never reopen a finished campaign. | `nudge_deal_id`, `touch` | counted under Follow-ups |
 
 ## Working agreements (not code, but always followed)
 
