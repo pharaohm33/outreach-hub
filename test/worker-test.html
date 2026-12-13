@@ -1571,13 +1571,15 @@ try {
       const cst = (c) => rows(`SELECT status FROM contacts WHERE id = ${c.id}`)[0][0];
       const nrow = (c) => rows(`SELECT status, stage, due_at, note FROM deal_nudges WHERE contact_id = ${c.id}`)[0];
       const Pa = await mkP('Pa', '4127770311'), Pb = await mkP('Pb', '4127770312'), Pc = await mkP('Pc', '4127770313'), Pd = await mkP('Pd', '4127770314'), Pe = await mkP('Pe', '4127770315'), Pf = await mkP('Pf', '4127770316');
+      await call('PUT', '/settings', { touch_reply_mode: 'ask' });
       let nT0 = be.tgLog.length;
       await say(Pa, 'No', 'SMpa1');
-      t('a plain "No" to a follow-up becomes a proposal and nothing is done: still Interested, you are asked on Telegram', prop(Pa)?.[1] === 'no' && prop(Pa)[2] === 'pending' && cst(Pa) === 'buyer_interested' && be.tgLog.slice(nT0).some((m) => /Proposal only/.test(JSON.stringify(m)) && /PN\|/.test(JSON.stringify(m))), prop(Pa));
+      t('a plain "No" to a follow-up becomes a proposal and nothing is done: still Interested, you are asked on Telegram', prop(Pa)?.[1] === 'no' && prop(Pa)[2] === 'pending' && cst(Pa) === 'buyer_interested' && be.tgLog.slice(nT0).some((m) => /yours to decide/.test(JSON.stringify(m)) && /PN\|/.test(JSON.stringify(m))), prop(Pa));
       await tap2(`PN|${prop(Pa)[0]}`);
       t('tapping Not interested closes them for this deal and marks them Not interested, with their words in the notes', cst(Pa) === 'not_interested' && nrow(Pa)[1] === 'declined' && prop(Pa)[2] === 'applied' && /"No"/.test(rows(`SELECT notes FROM contacts WHERE id = ${Pa.id}`)[0][0]), [cst(Pa), nrow(Pa)]);
       await tap2(`PN|${prop(Pa)[0]}`);
       t('tapping the same proposal twice does nothing more', cst(Pa) === 'not_interested' && rows(`SELECT count(*) FROM deal_proposals WHERE contact_id = ${Pa.id}`)[0][0] === 1, 'twice');
+      await call('PUT', '/settings', { touch_reply_mode: 'obvious' });
       await say(Pb, 'Im in Los Angeles now\nComing back next week', 'SMpb1');
       t('"coming back next week" is a pause with a date, not a no', prop(Pb)?.[1] === 'pause' && prop(Pb)[4] > Date.now() && cst(Pb) === 'buyer_interested', prop(Pb));
       await tap2(`PP|${prop(Pb)[0]}`);
@@ -1596,6 +1598,36 @@ try {
       t('a no that also says what they want is never treated as a clear no', prop(Pe)?.[1] === 'mixed' && cst(Pe) === 'buyer_interested', prop(Pe));
       await say(Pf, 'Ok', 'SMpf1');
       t('an unclear reply is only a proposal; Keep chasing puts them back on the schedule', prop(Pf)?.[1] === 'unclear' && (await tap2(`PK|${prop(Pf)[0]}`), nrow(Pf)[0] === 'active'), nrow(Pf));
+      // an obvious no acts by itself (not interested in this deal, never do-not-text); undo and do-not-text are one tap
+      {
+        const Pg = await mkP('Pg', '4127770317'), Ph = await mkP('Ph', '4127770318'), Pi = await mkP('Pi', '4127770319');
+        const dnc = (c) => rows(`SELECT dnc, sms_opt_out FROM contacts WHERE id = ${c.id}`)[0];
+        nT0 = be.tgLog.length;
+        await say(Pg, 'No thank you.', 'SMpg1');
+        t('an obvious no acts by itself: Not interested in this deal, not on do-not-text, schedule closed, nothing texted back', cst(Pg) === 'not_interested' && dnc(Pg)[0] === 0 && dnc(Pg)[1] === 0 && nrow(Pg)[1] === 'declined' && nrow(Pg)[0] === 'stopped' && prop(Pg)[2] === 'auto' && rows(`SELECT count(*) FROM messages WHERE contact_id = ${Pg.id} AND direction = 'out' AND status = 'queued'`)[0][0] === 0, [cst(Pg), nrow(Pg), prop(Pg)]);
+        t('you are told after the fact, with Undo and Also do-not-text buttons', be.tgLog.slice(nT0).some((m) => /Not interested in this deal/.test(JSON.stringify(m)) && /PU\|/.test(JSON.stringify(m)) && /PX\|/.test(JSON.stringify(m))), be.tgLog.slice(nT0));
+        await tap2(`PU|${prop(Pg)[0]}`);
+        t('Undo puts them back on Interested and back on the schedule', cst(Pg) === 'buyer_interested' && nrow(Pg)[0] === 'active' && prop(Pg)[2] === 'undone', [cst(Pg), nrow(Pg)]);
+        await say(Ph, 'Not interested', 'SMph1');
+        await tap2(`PX|${prop(Ph)[0]}`);
+        t('Also do-not-text puts them on do-not-text and the opt-out flag', cst(Ph) === 'dnc' && dnc(Ph)[0] === 1, [cst(Ph), dnc(Ph)]);
+        await tap2(`PU|${prop(Ph)[0]}`);
+        t('an old Undo button does nothing once it was used', cst(Ph) === 'dnc', cst(Ph));
+        await call('PUT', '/settings', { touch_reply_mode: 'ask' });
+        await say(Pi, 'No', 'SMpi1');
+        t('with the setting on Ask, even a plain No only asks you', cst(Pi) === 'buyer_interested' && prop(Pi)[2] === 'pending', prop(Pi));
+        await call('PUT', '/settings', { touch_reply_mode: 'obvious' });
+        t('a bad reply mode is refused', (await call('PUT', '/settings', { touch_reply_mode: 'always' })).status === 400, 'bad');
+      }
+      // every Telegram message ends with the link that opens the hub
+      {
+        await call('PUT', '/settings', { app_url: 'https://hub.test/app/' });
+        const Pj = await mkP('Pj', '4127770320'); nT0 = be.tgLog.length;
+        await say(Pj, 'More info please', 'SMpj1');
+        const sent = be.tgLog.slice(nT0).map((m) => JSON.stringify(m));
+        t('every Telegram message about a reply ends with the hub link, to that conversation', sent.length >= 2 && sent.every((m) => m.includes('Open Outreach Hub: https://hub.test/app/#/inbox?c=' + Pj.id)), sent);
+        await call('PUT', '/settings', { app_url: '' });
+      }
       // the replay: real replies (from the PA deal) and tricky ones, with the answer I would give. A buyer wrongly called "no" is the costly mistake.
       const replay = [
         ['No', 'no'], ['No thank you.', 'no'], ['nope', 'no'], ['Not interested', 'no'], ['we found another deal already', 'no'], ['Im good', 'no'],
