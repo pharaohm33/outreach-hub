@@ -123,6 +123,12 @@ function searchMessages() {
   }, 250);
 }
 
+/** Acquisitions: your text to a listing agent about a property you found, filled in for this contact and put in the text box. */
+function openAcq() {
+  if (!st.thread) return;
+  openAcquisitions(st.thread.contact, (text) => { const ta = $('#body', root); ta.value = text; updateSeg(); ta.focus(); });
+}
+
 /** Snippets: saved messages (like GoHighLevel). Click one and it is filled in for this buyer (their name, and the deal's words, zip, full address and deadline) and put in the text box for you to read and send. */
 async function openSnippets() {
   if (!st.thread) return;
@@ -364,7 +370,7 @@ export default {
       else if (b.dataset.act === 'read-all') markAllRead(b);
       else if (b.dataset.act === 'unread') markUnread();
       else if (b.dataset.act === 'snippets') openSnippets();
-      else if (b.dataset.act === 'acquisitions') openAcquisitions(st.thread.contact, (text) => { const ta = $('#body', root); ta.value = text; updateSeg(); ta.focus(); });
+      else if (b.dataset.act === 'acquisitions') openAcq();
       else if (b.dataset.act === 'more') { st.limit += 300; loadConvs().catch((x) => toast(x.message, 'error')); }
       else if (b.dataset.act === 'optin') putBack();
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
@@ -400,6 +406,8 @@ export default {
     await loadConvs();
     const want = Number(params.get('c'));
     if (want) await openThread(want);
+    // the Contacts page opens a conversation straight into the Acquisitions text or the deal snippets (Dispositions)
+    if (want && st.thread?.contact.id === want && !st.thread.contact.sms_opt_out) { const how = params.get('do'); if (how === 'acq') openAcq(); else if (how === 'disp') openSnippets(); }
     // Every 10 seconds ask a tiny question ("anything new?"); reload the lists only when something changed, and at least once a minute (to catch delivery updates).
     let seen = '', quiet = 0;
     timer = setInterval(async () => {

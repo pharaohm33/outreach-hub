@@ -102,8 +102,10 @@ function renderTable() {
         <td>${dealChips(c)}</td>
         <td>${c.tags.map((x) => `<span class="chip">${esc(x)}</span>`).join('')}</td>
         <td>${statusBadge(c.status)} ${c.sms_opt_out ? '<span class="badge red" title="Replied STOP">No texts</span>' : ''} ${c.dnc ? '<span class="badge red">DNC</span>' : ''}</td>
-        <td style="white-space:nowrap"><button class="btn sm" data-act="text" data-id="${c.id}" ${c.sms_opt_out ? 'disabled' : ''}>Text</button>
-          <button class="btn sm" data-act="call" data-id="${c.id}" ${c.dnc ? 'disabled' : ''}>Call</button></td></tr>`).join('')}
+        <td><div style="display:flex;flex-wrap:wrap;gap:4px;min-width:150px"><button class="btn sm" data-act="text" data-id="${c.id}" ${c.sms_opt_out ? 'disabled' : ''}>Text</button>
+          <button class="btn sm" data-act="acq" data-id="${c.id}" ${c.sms_opt_out ? 'disabled' : ''} title="Acquisitions: your text to a listing agent about a property you found">Acquisitions</button>
+          <button class="btn sm" data-act="disp" data-id="${c.id}" ${c.sms_opt_out ? 'disabled' : ''} title="Dispositions: a deal text to a buyer (your saved deal messages)">Dispositions</button>
+          <button class="btn sm" data-act="call" data-id="${c.id}" ${c.dnc ? 'disabled' : ''}>Call</button></div></td></tr>`).join('')}
       </tbody></table>`;
     const all = $('#all', t);
     all.checked = st.contacts.every((c) => st.selected.has(c.id));
@@ -301,6 +303,7 @@ async function onClick(e) {
     else if (act === 'import') openImport();
     else if (act === 'export') await exportAll();
     else if (act === 'text') ctx.go(`#/inbox?c=${id}`);
+    else if (act === 'acq' || act === 'disp') ctx.go(`#/inbox?c=${id}&do=${act}`);
     else if (act === 'call') ctx.go(`#/dialer?c=${id}`);
     else if (act === 'prev') { st.page--; await load(); }
     else if (act === 'next') { st.page++; await load(); }

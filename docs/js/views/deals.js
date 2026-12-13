@@ -103,6 +103,7 @@ function propertyForm(d) {
     <div class="field-row">${f('p-type', 'Type', d.asset_type, 'placeholder="Single Family"')}${f('p-price', 'Asking price', d.price > 0 ? d.price : '', 'inputmode="numeric" placeholder="185000"')}</div>
     <div class="field-row">${f('p-arv', 'ARV', d.arv > 0 ? d.arv : '', 'inputmode="numeric" placeholder="300000"')}${f('p-rehab', 'Rehab estimate', d.rehab > 0 ? d.rehab : '', 'inputmode="numeric" placeholder="40000"')}${f('p-photos', 'Photos we have', d.photos > 0 ? d.photos : '', 'inputmode="numeric" placeholder="0"')}</div>
     ${f('p-link', 'Link to the deal page', d.link, 'placeholder="https://sendmybuyer.com/deals/..."')}
+    <div class="field-row">${f('p-rehab_level', 'Rehab level <small class="muted">(for buyers who ask for pictures)</small>', d.rehab_level, 'placeholder="major/full rehab"')}${f('p-repair_range', 'Estimated repair range', d.repair_range, 'placeholder="$34,000 \u2013 $61,500"')}</div>
     ${f('p-pictures', 'What texts say about pictures <small class="muted">(this deal only; fills {{pictures}})</small>', d.pictures_note, 'placeholder="Pictures: the photos in that link are all we have for now. To see more, request a walkthrough."')}
     <div class="muted small">SendMyBuyer fills city, state, county, type, price, ARV, rehab estimate, photo count and the page link by itself. Type the street address here if the sync has not brought it in.</div>`;
 }
@@ -163,7 +164,7 @@ async function onClick(e) {
     } else if (act === 'details') {
       const m = modal({ title: 'Property details', body: propertyForm(st.deal), actions: [{ label: 'Cancel' }, { label: 'Save', kind: 'primary', onClick: async () => {
         const g = (k) => $(`#p-${k}`, m.el).value.trim();
-        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), arv: g('arv'), rehab: g('rehab'), photos: g('photos'), link: g('link'), pictures_note: g('pictures') });
+        await put(`/deals/${st.deal.id}`, { address: g('address'), city: g('city'), state: g('state').toUpperCase(), county: g('county'), asset_type: g('type'), price: g('price'), arv: g('arv'), rehab: g('rehab'), photos: g('photos'), link: g('link'), pictures_note: g('pictures'), rehab_level: g('rehab_level'), repair_range: g('repair_range') });
         await openDeal(st.deal.id);
       } }] });
     } else if (act === 'matches') await showMatches();

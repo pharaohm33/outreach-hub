@@ -87,6 +87,10 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, step INTEGER NOT NULL DEFAULT 1, due_at INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'active', draft TEXT NOT NULL DEFAULT '', note TEXT NOT NULL DEFAULT '', last_sent_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL DEFAULT 0,
     UNIQUE (deal_id, contact_id))`,
+  // what the hub reads from a buyer's reply to a follow-up text and proposes (you decide; nothing is done until you tap): intent no / pause / pictures / price / yes / question / mixed / unclear
+  `CREATE TABLE IF NOT EXISTS deal_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, nudge_id INTEGER NOT NULL DEFAULT 0, intent TEXT NOT NULL, reply TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '',
+    hold_until INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0)`,
   // one row per DeepSeek call (tokens it reported), so the Usage page can show what it really cost
   `CREATE TABLE IF NOT EXISTS ai_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0)`,
@@ -107,6 +111,7 @@ const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_messages_sid ON messages(provider_sid)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_nudge ON messages(nudge_deal_id) WHERE nudge_deal_id > 0`,
   `CREATE INDEX IF NOT EXISTS idx_nudges_due ON deal_nudges(status, due_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_proposals_status ON deal_proposals(status, id)`,
   `CREATE INDEX IF NOT EXISTS idx_calls_started ON calls(started_at)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_created ON inbound_calls(created_at)`,
   `CREATE INDEX IF NOT EXISTS idx_inbound_token ON inbound_calls(token)`,
@@ -129,6 +134,9 @@ const COLUMNS = [
   ['calls', 'connected_at', 'INTEGER'],
   ['contacts', 'alt_phones', "TEXT NOT NULL DEFAULT ''"],
   ['deals', 'nudge_mode', "TEXT NOT NULL DEFAULT 'off'"], ['deals', 'nudge_set', 'INTEGER NOT NULL DEFAULT 0'],   // follow-up schedule for interested buyers: off, manual (you approve each text) or auto; it counts only once nudge_set = 1 (you picked it), otherwise the deal follows the nudge_default_mode setting
+  ['deal_nudges', 'stage', "TEXT NOT NULL DEFAULT ''"],   // where this buyer stands on this deal after a reply: declined, paused, objecting, engaged ('' = just following the schedule)
+  ['deal_nudges', 'ok_at', 'INTEGER NOT NULL DEFAULT 0'],   // when you said "they have what they need, keep going": a reply from before then no longer stops the schedule
+  ['deals', 'rehab_level', "TEXT NOT NULL DEFAULT ''"], ['deals', 'repair_range', "TEXT NOT NULL DEFAULT ''"],   // for the reply to a buyer who asks for pictures: what kind of rehab it is ("major/full rehab") and the estimated repair range
   ['deals', 'pictures_note', "TEXT NOT NULL DEFAULT ''"],   // what a text says about pictures for this deal ({{pictures}}); empty = nothing
   ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
@@ -462,7 +470,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -474,6 +482,9 @@ async function telegramTap(env, cq) {
       let said = '';
       try { const r = await nudgeAction(env, cid, kind === 'NA' ? 'send' : kind === 'NS' ? 'skip' : 'stop'); said = !r.done ? 'Already handled' : kind === 'NA' ? 'Queued. It sends within a minute.' : kind === 'NS' ? 'Skipped' : 'Follow-ups stopped'; } catch (e) { said = e.message; }
       await say(said); await edit({ inline_keyboard: [] });
+    } else if (['PN', 'PP', 'PK', 'PR', 'PD'].includes(kind)) { // a proposal about a reply to a follow-up text: nothing was done until this tap
+      const r = await proposalAction(env, cid, kind);
+      await say(r.said); await edit({ inline_keyboard: [] });
     } else if (kind === 'RI' || kind === 'RN') { // you read an unclear reply: it is interested (keep the follow-up buttons) or it is not (close it)
       const r = await first(env, 'SELECT * FROM deal_replies WHERE id = ?', cid);
       const c = r && await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id);
@@ -877,7 +888,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge },
+  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1048,11 +1059,12 @@ async function webhook(request, env, url, ctx) {
     else if (react) acts.push('Counted as a reaction: not an opt-out and not an answer.');
     const cancelled = Number(res[2]?.meta?.changes || 0);
     if (cancelled) acts.push(`Cancelled ${cancelled} waiting follow-up text${cancelled === 1 ? '' : 's'} because they replied.`);
-    let deal = null, prompt = null;
+    let deal = null, prompt = null, touchItem = null;
     if (!stop && !wrong && !cursed && !OPT_IN.test(body) && !react) {   // a reaction quotes our own text: it is not an answer
       const bb = await captureBuyBox(env, ctx, c, body, s).catch(() => ''); if (bb) acts.push(bb);
       const dr = await handleDealReply(env, ctx, c, body, s).catch(() => null);
       if (dr) { acts.push(...dr.acts); deal = dr.deal; prompt = dr.prompt; }
+      if (Number(res[3]?.meta?.changes || 0)) { const tp = await proposeTouchReply(env, c, body, s).catch((e) => { console.error('proposal', e?.message); return null; }); if (tp) { touchItem = tp; acts.push('Read their reply to the follow-up and sent you a proposal. Nothing was done.'); } }
     }
     deal ||= await lastDealOf(env, c.id).catch(() => null);
     if (!acts.length) acts.push('Nothing automatic. It is unread in your Inbox for you to answer.');
@@ -1063,6 +1075,7 @@ async function webhook(request, env, url, ctx) {
       items.push([text, telegramReady(env) ? await alertKeyboard(env, c.id, (await getContact(env, c.id))?.status ?? c.status) : undefined]);
     }
     if (prompt) items.push([prompt.text, prompt.markup]);
+    if (touchItem) items.push(touchItem);
     await notifySeq(env, ctx, items);
     return cxml(reply);
   }
@@ -1502,6 +1515,7 @@ const SOFT_NO = /^\s*(no|nope|nah|pass|not now)\b/i;
 /** Cheap first look at a reply with no AI: 'yes', 'no' or 'unsure' (a question, an odd answer, anything not obvious). */
 function classifyRule(text) {
   const t = String(text || '');
+  if (/^[\s?!¿]*\?[\s?!¿]*$/.test(t)) return 'no';    // only question marks ("?", "??") in answer to our first text: not interested
   if (HARD_NO.test(t)) return 'no';
   if (MIGHT_BE.test(t)) return 'unsure';
   if (YES_WORDS.test(t)) return 'yes';
@@ -1566,7 +1580,7 @@ async function handleDealReply(env, ctx, c, body, s) {
   const draft = renderFollowup(ca.reply_body, deal, c, s);
   await run(env, 'UPDATE deal_replies SET draft = ? WHERE id = ?', draft, id);
   if (ca.reply_mode === 'auto' && verdict === 'yes') {
-    await sendReplyDraft(env, id);
+    await sendReplyDraft(env, id, undefined, AUTO_REPLY_DELAY_MS);
     acts.push('The follow-up is sending now (it goes out inside your sending hours) and they are on the deal.');
     return out();
   }
@@ -1578,8 +1592,10 @@ async function handleDealReply(env, ctx, c, body, s) {
   if (open) rows.push(open);
   return out({ prompt: { text: draft, markup: { inline_keyboard: rows } } });
 }
+/** An automatic follow-up waits this long before it goes out, so a buyer who types two messages in a row gets one answer and it does not look like a machine. */
+const AUTO_REPLY_DELAY_MS = 30000;
 /** Queue the follow-up (the minute cron sends it, inside your sending hours) and put the buyer on the deal. `text` lets you edit the draft first. */
-async function sendReplyDraft(env, replyId, text) {
+async function sendReplyDraft(env, replyId, text, delayMs = 0) {
   const r = await first(env, "SELECT * FROM deal_replies WHERE id = ? AND status = 'draft'", replyId);
   if (!r) return null;
   const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id);
@@ -1589,7 +1605,7 @@ async function sendReplyDraft(env, replyId, text) {
   const now = Date.now();
   const dealId = (await first(env, 'SELECT deal_id FROM campaigns WHERE id = ?', r.campaign_id))?.deal_id;
   await env.DB.batch([
-    prep(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, body, now, now),
+    prep(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, body, now, now + delayMs),
     prep(env, "UPDATE deal_replies SET status = 'sent', draft = ? WHERE id = ?", body, replyId),
   ]);
   if (dealId) await setDealMember(env, dealId, c.id, true).catch(() => {});
@@ -1670,7 +1686,7 @@ async function nudgeCheck(env, n) {
   if (c.status === 'bad_number') return { stop: 'Bad number.' };
   if (c.status !== 'buyer_interested') return { stop: 'They are no longer on the Interested list.' };
   const last = await lastTextOf(env, c.id);
-  if (last?.direction === 'in') return { stop: 'They replied, so it is yours to answer.' };
+  if (last?.direction === 'in' && last.at > (n.ok_at || 0)) return { stop: 'They replied, so it is yours to answer.' };
   return { c, last };
 }
 /** The statement that moves a buyer on to their next text (or finishes them). It only changes the row if it is still on `n.step` and waiting, so a double tap or two minutes at once cannot do it twice. */
@@ -1727,6 +1743,7 @@ async function runNudges(env, ctx, limit = 3) {
 /** Approve a draft (optionally edited), skip it, or stop the buyer's schedule. */
 async function nudgeAction(env, id, action, text) {
   const n = await first(env, 'SELECT * FROM deal_nudges WHERE id = ?', id);
+  if (n && n.status === 'stopped' && action === 'resume') { await resumeNudge(env, n); return { done: true }; }   // "they have what they need, keep going"
   if (!n || !['active', 'draft'].includes(n.status)) return { done: false };
   const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id), s = await getSettings(env);
   if (action === 'stop') { await stopNudge(env, id, 'You stopped it.'); return { done: true }; }
@@ -1740,6 +1757,129 @@ async function nudgeAction(env, id, action, text) {
   const body = (edited ? String(text) : fresh).trim().slice(0, 1000);
   if (!body) throw new ApiError(400, 'The message is empty.');
   return { done: await sendNudge(env, n, deal, s, chk.c, body) };
+}
+
+/** Put a buyer who was stopped because they replied back on the schedule. `dueAt` (optional) holds them until a date they gave. */
+async function resumeNudge(env, n, dueAt = 0, stage = '', note = '') {
+  if (!/replied/.test(n.note)) throw new ApiError(400, 'Only a buyer who was stopped because they replied can be put back.');
+  const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id), s = await getSettings(env), c = await first(env, 'SELECT id, dnc, sms_opt_out, status FROM contacts WHERE id = ?', n.contact_id);
+  if (!c || c.dnc || c.sms_opt_out || c.status !== 'buyer_interested') throw new ApiError(400, 'They are no longer an Interested buyer who can be texted.');
+  const steps = nudgeSteps(s), lastOut = (await first(env, "SELECT max(COALESCE(sent_at, created_at)) AS at FROM messages WHERE contact_id = ? AND direction = 'out' AND status NOT IN ('cancelled', 'failed', 'undelivered')", n.contact_id))?.at || Date.now();
+  const plan = planNext(deal, steps, n.step, dueAt ? dueAt - steps[n.step - 1].hours * 3600000 : lastOut);
+  if (!plan) throw new ApiError(400, 'The offer deadline has passed.');
+  await run(env, "UPDATE deal_nudges SET status = 'active', step = ?, due_at = ?, ok_at = ?, note = ?, stage = ?, draft = '' WHERE id = ? AND status = 'stopped'", plan.step, plan.due, Date.now(), note, stage, n.id);
+}
+
+/* ---------- reading a buyer's reply to a follow-up text (proposals only: you tap before anything is done) ---------- */
+const DAYS = ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'], MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+/** A date a buyer gave for when to come back ("next week", "tomorrow", "Monday", "Dec 20", "in 3 days"), as about noon Eastern that day. Null when there is no date. */
+function parseHold(text, now = Date.now()) {
+  const t = String(text || '').toLowerCase();
+  const et = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: 'numeric', day: 'numeric', weekday: 'long' }).formatToParts(new Date(now));
+  const g = (k) => et.find((x) => x.type === k).value, y = Number(g('year')), m = Number(g('month')) - 1, d = Number(g('day')), wd = DAYS.indexOf(g('weekday').toLowerCase());
+  const at = (add) => Date.UTC(y, m, d + add, 17, 0);
+  let x;
+  if (/\btomorrow\b/.test(t)) return at(1);
+  if ((x = t.match(/\bin (\d{1,2}) (day|week)s?\b/))) return at(Number(x[1]) * (x[2] === 'week' ? 7 : 1));
+  if (/\bnext week\b|\bafter the weekend\b/.test(t)) return at(((1 - wd + 7) % 7) || 7);
+  if (/\b(this )?weekend\b/.test(t)) return at(((6 - wd + 7) % 7) || 7);
+  for (let i = 0; i < 7; i++) if (new RegExp(`\\b${DAYS[i]}\\b`).test(t)) return at(((i - wd + 7) % 7) || 7);
+  if ((x = t.match(new RegExp(`\\b(${MONTHS.join('|')})[a-z]*\\.? (\\d{1,2})\\b`)))) { const ts = Date.UTC(y, MONTHS.indexOf(x[1]), Number(x[2]), 17, 0); return ts > now ? ts : null; }
+  if ((x = t.match(/\bthe (\d{1,2})(st|nd|rd|th)\b/))) { const ts = Date.UTC(y, m, Number(x[1]), 17, 0); return ts > now ? ts : null; }
+  return null;
+}
+const TP_NO = /^\s*(no|nope|nah|no,? (thanks?|thank you)|no thanks?|no thank you|not interested|pass|not for me|i'?m good|i am good|all set|we'?re good|not now)\W*$/i;
+const TP_NO_WORDS = /\b(not interested|found (another|something else)|already (have|bought|got)|no longer (interested|looking|buying)|not (looking|buying))\b/i;
+const TP_WANTS = /\b(but|however|looking for|multi|want|send|can you|could you|do you|will you|need|\?)/i;
+/**
+ * What a reply to a follow-up text means. Plain rules, no guessing: only a short, whole-message "no" is called a no. Anything that mixes a no with a want is `mixed`.
+ * no | pause (with hold_until) | pictures | price | yes | question | mixed | unclear
+ */
+function readIntent(body, now = Date.now()) {
+  const t = String(body || '').trim();
+  if (!t) return { intent: 'unclear' };
+  if (TP_NO.test(t) || (TP_NO_WORDS.test(t) && !TP_WANTS.test(t))) return { intent: 'no' };
+  const away = /\b(back|return|home|away|out of town|traveling|travelling|vacation|busy|later|until|after|get back|check back|reach out|call me|text me|not available)\b/i.test(t), hold = parseHold(t, now);
+  if (away && hold) return { intent: 'pause', hold_until: hold };
+  if (/^\W*no\b/i.test(t) && /\b(please|but|multi|want|looking)\b/i.test(t)) return { intent: 'mixed' };
+  if (/\b(pic|pics|picture|pictures|photo|photos|video|videos|images?)\b/i.test(t)) return { intent: 'pictures' };
+  if (/\b(too (high|much|expensive)|lower|best price|discount|negotiable|come down)\b/i.test(t)) return { intent: 'price' };
+  if (/\b(yes|yeah|yep|interested|schedule|walk[- ]?through|see it|when can|what time|i('| wi)ll (send|submit)|sending (an )?offer)\b/i.test(t)) return { intent: 'yes' };
+  if (/\?|^\s*(what|when|where|how|can|do|is|are|will|which|who)\b|\b(more info|address|details|how much)\b/i.test(t)) return { intent: 'question' };
+  return { intent: 'unclear' };
+}
+const INTENT_TEXT = {
+  no: ['🚫', 'a clear no', 'Mark them not interested in this deal'],
+  pause: ['⏸', 'a pause with a date', 'Pause the follow-ups until then'],
+  pictures: ['🖼', 'a request for pictures (an objection, not a no)', 'Send a reply about pictures'],
+  price: ['💲', 'a price objection (not a no)', 'Send a reply that asks for their offer'],
+  yes: ['✅', 'they want to move forward', 'Send a reply about a walkthrough'],
+  question: ['❓', 'a question', 'You answer it'],
+  mixed: ['🤔', 'a no that also says what they want', 'You decide'],
+  unclear: ['🤷', 'unclear', 'You decide'],
+};
+/** The reply to a buyer who asks for pictures and has not agreed to a walkthrough: be straight that there are none yet, say what kind of rehab it is and what it should cost, and ask for walkthrough times. */
+function picturesReplyTemplate(deal) {
+  const lit = (x) => String(x || '').replace(/[{}]/g, '').trim();
+  const level = lit(deal?.rehab_level), range = lit(deal?.repair_range);
+  // the numbers that show there is room in it: asking price, ARV and the repair range (each only when the deal has it), with the due-diligence line that always goes with figures
+  const nums = [Number(deal?.price) > 0 ? 'Asking price: {{price}}' : '', Number(deal?.arv) > 0 ? 'ARV: {{arv}}' : '', range ? `Estimated repair range: ${range}` : ''].filter(Boolean).join('\n');
+  return `Hi {{first_name}}, ${level ? `this is a ${level} deal. ` : ''}We don't currently have additional pictures, which we know would be very helpful, but if you'd please let us know some availability for a walkthrough we could work with you to set it up.${nums ? `\n\n${nums}\n\n{{disclaimer}}` : ''}\n\n{{deadline_sentence}}`;
+}
+const PROPOSAL_DRAFTS = {
+  price: "Thanks {{first_name}}. If you can send over what you would offer, I can take it to the seller. {{deadline_sentence}}",
+  yes: "Great, {{first_name}}. Would you like to schedule a walkthrough? Let me know a day and time that works. {{deadline_sentence}}",
+};
+/** A buyer on the schedule answered one of its texts. Read the reply and put a proposal in front of you; do nothing else (their schedule already stopped, as it always does on a reply). */
+async function proposeTouchReply(env, c, body, s) {
+  const n = await first(env, "SELECT n.* FROM deal_nudges n WHERE n.contact_id = ? AND n.status = 'stopped' AND n.note LIKE 'They replied%' AND n.last_sent_at > 0 ORDER BY n.id DESC LIMIT 1", c.id);
+  if (!n) return null;
+  const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id);
+  if (!deal || c.status !== 'buyer_interested') return null;
+  const r = readIntent(body), now = Date.now();
+  const tpl = r.intent === 'pictures' ? picturesReplyTemplate(deal) : PROPOSAL_DRAFTS[r.intent], draft = tpl ? renderNudge(tpl, deal, c, s) : '';
+  const ins = await run(env, "INSERT INTO deal_proposals(deal_id, contact_id, nudge_id, intent, reply, draft, hold_until, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", deal.id, c.id, n.id, r.intent, String(body).slice(0, 500), draft, r.hold_until || 0, now);
+  const id = ins.meta.last_row_id, [icon, what, action] = INTENT_TEXT[r.intent];
+  const hold = r.hold_until ? new Date(r.hold_until).toLocaleDateString('en-US', { timeZone: 'America/New_York', weekday: 'long', month: 'short', day: 'numeric' }) : '';
+  const rows = [];
+  if (r.intent === 'no') rows.push([{ text: '🚫 Yes, not interested', callback_data: `PN|${id}` }, { text: '▶ Keep chasing', callback_data: `PK|${id}` }]);
+  else if (r.intent === 'pause') rows.push([{ text: `⏸ Pause until ${hold}`, callback_data: `PP|${id}` }, { text: '▶ Keep chasing now', callback_data: `PK|${id}` }]);
+  else if (draft) rows.push([{ text: '✅ Send this reply', callback_data: `PR|${id}` }, { text: '▶ Keep chasing', callback_data: `PK|${id}` }]);
+  else rows.push([{ text: '🚫 Not interested', callback_data: `PN|${id}` }, { text: '▶ Keep chasing', callback_data: `PK|${id}` }]);
+  rows.push([{ text: "I'll answer it myself", callback_data: `PD|${id}` }]);
+  const text = `${icon} ${whoIs(c, c.phone)} answered the follow-up about ${deal.name}\n\n“${String(body).slice(0, 300)}”\n\nI read it as: ${what}.${hold ? ` They said ${hold}.` : ''}\nProposal: ${action}.${draft ? `\n\nDraft reply:\n${draft}` : ''}\n\nProposal only: nothing has been done yet.`;
+  return [text, { inline_keyboard: rows }];
+}
+/** You tapped a button under a proposal (or used the hub). Each proposal can be used once. */
+async function proposalAction(env, id, kind) {
+  const p = await first(env, "SELECT * FROM deal_proposals WHERE id = ? AND status = 'pending'", id);
+  if (!p) return { said: 'Already handled' };
+  const claim = async (st) => (await run(env, "UPDATE deal_proposals SET status = ? WHERE id = ? AND status = 'pending'", st, id)).meta.changes;
+  if (kind === 'PD') { await claim('dismissed'); return { said: 'Left for you to answer' }; }
+  const n = await first(env, 'SELECT * FROM deal_nudges WHERE id = ?', p.nudge_id), c = await first(env, 'SELECT * FROM contacts WHERE id = ?', p.contact_id);
+  if (!n || !c) { await claim('dismissed'); return { said: 'They are gone' }; }
+  if (c.dnc || c.sms_opt_out) { await claim('dismissed'); return { said: 'They opted out, so nothing was done' }; }
+  if (kind === 'PN') {
+    if (!(await claim('applied'))) return { said: 'Already handled' };
+    await run(env, "UPDATE deal_nudges SET status = 'stopped', stage = 'declined', note = 'Not interested in this deal.', draft = '' WHERE id = ?", n.id);
+    let moved = false;
+    if (c.status === 'buyer_interested') { await run(env, "UPDATE contacts SET status = 'not_interested', notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE id = ?", `Not interested (${new Date().toISOString().slice(0, 10)}): "${p.reply.slice(0, 80)}"`, `Not interested (${new Date().toISOString().slice(0, 10)}): "${p.reply.slice(0, 80)}"`, Date.now(), c.id); moved = true; }
+    return { said: moved ? 'Marked not interested' : 'Schedule closed (they were already moved on)' };
+  }
+  if (kind === 'PR') {
+    if (!p.draft) return { said: 'No reply was drafted' };
+    if (!(await claim('applied'))) return { said: 'Already handled' };
+    const now = Date.now();
+    await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, p.draft, now, now);
+    await run(env, "UPDATE deal_nudges SET stage = ? WHERE id = ?", p.intent === 'yes' ? 'engaged' : 'objecting', n.id);
+    return { said: 'Queued. It sends within a minute.' };
+  }
+  // PP / PK: back on the schedule, now or on the date they gave
+  try {
+    if (!(await claim('applied'))) return { said: 'Already handled' };
+    await resumeNudge(env, n, kind === 'PP' ? p.hold_until : 0, kind === 'PP' ? 'paused' : '', kind === 'PP' ? 'Paused until the date they gave.' : '');
+    return { said: kind === 'PP' ? 'Paused until their date' : 'Back on the schedule' };
+  } catch (e) { await run(env, "UPDATE deal_proposals SET status = 'pending' WHERE id = ?", id); throw e; }
 }
 
 /* ---------- usage and cost (texts on SignalWire, replies read by DeepSeek) ---------- */
@@ -2235,7 +2375,7 @@ const ROUTES = [
       const was = await first(env, 'SELECT status FROM deals WHERE id = ?', Number(args[0]));
       if (was && was.status !== body.status) { sets.push('closed_at = ?'); b.push(body.status === 'closed' ? Date.now() : 0); }   // remember when it went dead
     }
-    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300], ['pictures_note', 240]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
+    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300], ['pictures_note', 240], ['rehab_level', 60], ['repair_range', 60]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
     for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
     if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }
     if ('offer_deadline' in body) { const v = String(body.offer_deadline ?? '').trim(); if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new ApiError(400, 'The offer deadline must look like 2026-12-18'); sets.push('offer_deadline = ?'); b.push(v); }
@@ -2250,7 +2390,8 @@ const ROUTES = [
     const mode = dealMode(deal, s), would = mode === 'off' ? (await nudgeCandidates(env, deal)).map((c) => ({ id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.phone })) : [];
     for (const r of rows) if (r.status === 'draft') { const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id); if (c) r.draft = renderNudge(steps[r.step - 1]?.body || '', deal, c, s); }   // what would go out if you approved it now
     return { mode, is_default: !deal.nudge_set, default_mode: s.nudge_default_mode, steps, previews: steps.map((x) => renderNudge(x.body, deal, { first_name: 'Alex' }, s)), deadline: deal.offer_deadline || '', deadline_sentence: deadlineSentence(deal, s),
-      time: dealTime(s, deal), rows, would_start: would, total: steps.length };
+      time: dealTime(s, deal), rows, would_start: would, total: steps.length,
+      proposals: await all(env, `SELECT p.id, p.contact_id, p.intent, p.reply, p.draft, p.hold_until, p.created_at, c.first_name, c.last_name, c.phone FROM deal_proposals p JOIN contacts c ON c.id = p.contact_id WHERE p.deal_id = ? AND p.status = 'pending' ORDER BY p.id DESC LIMIT 30`, deal.id) };
   }],
   ['PUT', /^\/deals\/(\d+)\/nudges$/, async ({ env, args, body }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
@@ -2264,10 +2405,17 @@ const ROUTES = [
   }],
   ['POST', /^\/deals\/(\d+)\/nudges\/(\d+)$/, async ({ env, args, body }) => {
     const n = need(await first(env, 'SELECT id FROM deal_nudges WHERE deal_id = ? AND contact_id = ?', Number(args[0]), Number(args[1])), 'That buyer is not on the schedule');
-    if (!['send', 'skip', 'stop'].includes(body.action)) throw new ApiError(400, 'Pick send, skip or stop.');
+    if (!['send', 'skip', 'stop', 'resume'].includes(body.action)) throw new ApiError(400, 'Pick send, skip, stop or resume.');
     const r = await nudgeAction(env, n.id, body.action, body.text);
     if (!r.done) throw new ApiError(400, 'That one was already handled.');
     return { ok: true };
+  }],
+  // a proposal about a buyer's reply to a follow-up text: the same five choices as the Telegram buttons
+  ['POST', /^\/proposals\/(\d+)\/(none|pause|keep|send|answer)$/, async ({ env, args }) => {
+    const kind = { none: 'PN', pause: 'PP', keep: 'PK', send: 'PR', answer: 'PD' }[args[1]];
+    const r = await proposalAction(env, Number(args[0]), kind);
+    if (/^Already|^They|^No reply/.test(r.said)) throw new ApiError(400, r.said);
+    return { ok: true, said: r.said };
   }],
   ['POST', /^\/nudges\/run$/, async ({ env, ctx }) => { const started = await sweepNudges(env); return { ...(await runNudges(env, ctx, 50)), started }; }],
   // Which buyers on file are likely to want this deal, best first (see scoreBuyer). Only people who can be texted.

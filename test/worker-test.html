@@ -10,7 +10,7 @@ import { detectPhoneColumns, extractPhones, buildPeople, splitName, tidyName, lo
 import { stateOfNumber, AREA_STATE } from '../docs/js/areacodes.js';
 import { acquisitionsText } from '../docs/js/acquisitions.js';
 import { sortDeals, profitTier, dealBrief, SORTS, filterDeals, placeOptions, placeSelectHtml } from '../docs/js/dealsort.js';
-const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge } = worker.__test;
+const { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate } = worker.__test;
 
 const out = document.getElementById('out');
 let pass = 0, fail = 0;
@@ -1145,6 +1145,10 @@ try {
   nT = be.tgLog.length;
   await be.webhook('/hook/sms', { From: au.A1.phone, Body: 'yes interested', MessageSid: 'SMau1' });
   await call('POST', '/sms/process');
+  { const q = rows(`SELECT send_at, created_at FROM messages WHERE contact_id = ${au.A1.id} AND direction = 'out' AND status = 'queued'`);
+    t('auto: the follow-up waits about 30 seconds before it goes out (one answer for a buyer who types twice)', q.length === 1 && q[0][0] - q[0][1] >= 29000 && q[0][0] - q[0][1] <= 31000 && (await outs(au.A1)).filter((m) => m.status !== 'queued').length === 1, q); }
+  be.sdb.run(`UPDATE messages SET send_at = 0 WHERE contact_id = ${au.A1.id} AND direction = 'out' AND status = 'queued'`);
+  await call('POST', '/sms/process');
   t('auto: a clear yes gets the follow-up by itself and you are told', (await outs(au.A1)).length === 2 && /Asking: \$300,000\nARV: \$400,000/.test((await outs(au.A1))[1].body) && /Address: 9 Dune Rd, Duck, NC/.test((await outs(au.A1))[1].body) && !/Est\. rehab/.test((await outs(au.A1))[1].body) && be.tgLog.slice(nT).some((x) => /follow-up is sending/.test(x.text || '')), be.tgLog.slice(nT));
   { const rows = (await call('GET', '/conversations')).data; const row = rows.find((q) => q.id === au.A1.id); t('the inbox row knows which deal they were texted about (for the little deal tag)', !!row && row.deal_id === autoDeal.id, row); const th = (await call('GET', `/contacts/${au.A1.id}/messages`)).data; t('the conversation knows its deal too', th.contact.deal_id === autoDeal.id, th.contact.deal_id); }
   t('auto: that buyer joined the deal and nothing waits in the hub', (await call('GET', '/replies')).data.length === 0);
@@ -1445,6 +1449,20 @@ try {
     await be.webhook('/hook/sms', { From: nu.find((c) => c.first_name === 'N1').phone, To: '+14155550100', Body: 'what is the lowest price', MessageSid: 'SMnuN1' });
     g = (await call('GET', `/deals/${D.id}/nudges`)).data;
     t('a reply ends their schedule (it is yours to answer)', g.rows.find((x) => x.contact_id === idOf('N1')).status === 'stopped' && /replied/.test(g.rows.find((x) => x.contact_id === idOf('N1')).note), g.rows);
+    // "they have what they need": put a buyer who replied back on the schedule; their earlier reply no longer stops it, a new one does
+    r = await call('POST', `/deals/${D.id}/nudges/${idOf('N1')}`, { action: 'resume' });
+    g = (await call('GET', `/deals/${D.id}/nudges`)).data;
+    t('Put back on schedule: a buyer stopped for replying is active again at the same text, due now', r.status === 200 && g.rows.find((x) => x.contact_id === idOf('N1')).status === 'active' && g.rows.find((x) => x.contact_id === idOf('N1')).step === 2, g.rows);
+    r = await call('POST', `/deals/${D.id}/nudges/${idOf('N1')}`, { action: 'resume' });
+    t('Put back on schedule does nothing for a buyer who is already running', r.status === 400, r.data);
+    r = await call('POST', `/deals/${D.id}/nudges/${idOf('N3')}`, { action: 'resume' });
+    t('Put back on schedule is refused for a buyer you stopped yourself', r.status === 400, r.data);
+    be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() - 1000} WHERE contact_id = ${idOf('N1')}`);
+    be.sdb.run(`UPDATE messages SET sent_at = ${old}, created_at = ${old} WHERE contact_id = ${idOf('N1')} AND direction = 'out'`);
+    await call('POST', '/nudges/run');
+    t('a resumed buyer is not stopped again by the reply they sent before', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${idOf('N1')}`)[0][0] !== 'stopped', rows(`SELECT status, note FROM deal_nudges WHERE contact_id = ${idOf('N1')}`));
+    await be.webhook('/hook/sms', { From: nu.find((c) => c.first_name === 'N1').phone, To: '+14155550100', Body: 'one more question', MessageSid: 'SMnuN1b' });
+    t('a new reply after they were put back stops the schedule again', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${idOf('N1')}`)[0][0] === 'stopped', 'again');
     await call('PUT', `/deals/${D.id}/nudges`, { mode: 'auto' });
     be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() - 1000} WHERE contact_id = ${idOf('N2')}`);
     be.sdb.run(`UPDATE messages SET sent_at = ${old}, created_at = ${old} WHERE contact_id = ${idOf('N2')} AND direction = 'out'`);
@@ -1539,6 +1557,64 @@ try {
     t('once delivered it shows as Follow-ups sent and delivered, still apart from the campaign numbers', lst2.touch.sent === 1 && lst2.touch.delivered === 1 && lst2.touch.waiting === 0 && lst2.sent === sent0, lst2.touch);
     await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'off' });
     t('turning it off shows Off on the campaign card, and on again shows the mode', (await call('GET', '/campaigns')).data.find((x) => x.id === camp3).touch.mode === 'off' && (await call('PUT', `/deals/${D3.id}/nudges`, { mode: 'manual' })).data.mode === 'manual' && (await call('GET', '/campaigns')).data.find((x) => x.id === camp3).touch.mode === 'manual', 'toggle');
+    // reading a reply to a follow-up text: proposals only, you tap before anything is done
+    {
+      const mkP = async (name, phone) => {
+        await call('POST', '/contacts/import', { tags: ['px'], contacts: [{ first_name: name, phone }] });
+        const c = (await call('GET', '/contacts?tag=px&limit=50')).data.contacts.find((x) => x.first_name === name);
+        await call('PUT', `/contacts/${c.id}/list`, { list: 'buyer_interested' }); answered(c.id, camp3);
+        be.sdb.run(`INSERT INTO deal_nudges(deal_id, contact_id, step, due_at, status, created_at, last_sent_at) VALUES(${D3.id}, ${c.id}, 2, ${Date.now() + 86400000}, 'active', ${Date.now()}, ${Date.now() - 3600000})`);
+        return c;
+      };
+      const say = (c, b, sid) => be.webhook('/hook/sms', { From: c.phone, To: '+14155550100', Body: b, MessageSid: sid });
+      const prop = (c) => rows(`SELECT id, intent, status, draft, hold_until FROM deal_proposals WHERE contact_id = ${c.id} ORDER BY id DESC`)[0];
+      const cst = (c) => rows(`SELECT status FROM contacts WHERE id = ${c.id}`)[0][0];
+      const nrow = (c) => rows(`SELECT status, stage, due_at, note FROM deal_nudges WHERE contact_id = ${c.id}`)[0];
+      const Pa = await mkP('Pa', '4127770311'), Pb = await mkP('Pb', '4127770312'), Pc = await mkP('Pc', '4127770313'), Pd = await mkP('Pd', '4127770314'), Pe = await mkP('Pe', '4127770315'), Pf = await mkP('Pf', '4127770316');
+      let nT0 = be.tgLog.length;
+      await say(Pa, 'No', 'SMpa1');
+      t('a plain "No" to a follow-up becomes a proposal and nothing is done: still Interested, you are asked on Telegram', prop(Pa)?.[1] === 'no' && prop(Pa)[2] === 'pending' && cst(Pa) === 'buyer_interested' && be.tgLog.slice(nT0).some((m) => /Proposal only/.test(JSON.stringify(m)) && /PN\|/.test(JSON.stringify(m))), prop(Pa));
+      await tap2(`PN|${prop(Pa)[0]}`);
+      t('tapping Not interested closes them for this deal and marks them Not interested, with their words in the notes', cst(Pa) === 'not_interested' && nrow(Pa)[1] === 'declined' && prop(Pa)[2] === 'applied' && /"No"/.test(rows(`SELECT notes FROM contacts WHERE id = ${Pa.id}`)[0][0]), [cst(Pa), nrow(Pa)]);
+      await tap2(`PN|${prop(Pa)[0]}`);
+      t('tapping the same proposal twice does nothing more', cst(Pa) === 'not_interested' && rows(`SELECT count(*) FROM deal_proposals WHERE contact_id = ${Pa.id}`)[0][0] === 1, 'twice');
+      await say(Pb, 'Im in Los Angeles now\nComing back next week', 'SMpb1');
+      t('"coming back next week" is a pause with a date, not a no', prop(Pb)?.[1] === 'pause' && prop(Pb)[4] > Date.now() && cst(Pb) === 'buyer_interested', prop(Pb));
+      await tap2(`PP|${prop(Pb)[0]}`);
+      t('tapping Pause holds the schedule until their date (not before)', nrow(Pb)[0] === 'active' && nrow(Pb)[1] === 'paused' && Math.abs(nrow(Pb)[2] - prop(Pb)[4]) < 90000000, nrow(Pb));
+      await call('PUT', `/deals/${D3.id}`, { rehab_level: 'major/full rehab', repair_range: '$34,000 \u2013 $61,500', price: 95000, arv: 227000 });
+      await say(Pc, 'I need to see pictures to give you offer', 'SMpc1');
+      t('"I need pictures to give you an offer" is an objection with a drafted reply, not a no', prop(Pc)?.[1] === 'pictures' && /this is a major\/full rehab deal\. We don't currently have additional pictures/.test(prop(Pc)[3]) && /availability for a walkthrough/.test(prop(Pc)[3]) && /Asking price: \$95,000\nARV: \$227,000\nEstimated repair range: \$34,000 \u2013 \$61,500\n\nAll numbers are estimates/.test(prop(Pc)[3]) && !/photos in the link/.test(prop(Pc)[3]) && cst(Pc) === 'buyer_interested', prop(Pc));
+      t('the pictures reply leaves out the rehab level and range sentences when the deal has none, and a stray brace cannot get in', !/this is a|Estimated repair/.test(picturesReplyTemplate({})) && /walkthrough/.test(picturesReplyTemplate({})) && !/\{\{x\}\}/.test(picturesReplyTemplate({ rehab_level: '{{x}}' })), picturesReplyTemplate({ rehab_level: '{{x}}' }));
+      await tap2(`PR|${prop(Pc)[0]}`);
+      t('tapping Send this reply queues the drafted reply and changes nothing else about them', rows(`SELECT count(*) FROM messages WHERE contact_id = ${Pc.id} AND direction = 'out' AND status = 'queued' AND body LIKE '%additional pictures%'`)[0][0] === 1 && cst(Pc) === 'buyer_interested' && nrow(Pc)[1] === 'objecting', nrow(Pc));
+      await say(Pd, '??', 'SMpd1');
+      t('"??" to a follow-up is a question for you, never a decision', prop(Pd)?.[1] === 'question' && cst(Pd) === 'buyer_interested', prop(Pd));
+      await tap2(`PD|${prop(Pd)[0]}`);
+      t('I will answer it myself leaves everything as it was', prop(Pd)[2] === 'dismissed' && cst(Pd) === 'buyer_interested' && nrow(Pd)[0] === 'stopped', nrow(Pd));
+      await say(Pe, 'No thank you. Multi family please', 'SMpe1');
+      t('a no that also says what they want is never treated as a clear no', prop(Pe)?.[1] === 'mixed' && cst(Pe) === 'buyer_interested', prop(Pe));
+      await say(Pf, 'Ok', 'SMpf1');
+      t('an unclear reply is only a proposal; Keep chasing puts them back on the schedule', prop(Pf)?.[1] === 'unclear' && (await tap2(`PK|${prop(Pf)[0]}`), nrow(Pf)[0] === 'active'), nrow(Pf));
+      // the replay: real replies (from the PA deal) and tricky ones, with the answer I would give. A buyer wrongly called "no" is the costly mistake.
+      const replay = [
+        ['No', 'no'], ['No thank you.', 'no'], ['nope', 'no'], ['Not interested', 'no'], ['we found another deal already', 'no'], ['Im good', 'no'],
+        ['Im in Los Angeles now\nComing back next week', 'pause'], ['I am traveling, will be back tomorrow', 'pause'],
+        ['I need to see pictures to give you offer', 'pictures'], ['Do you have more pictures', 'pictures'], ['Price is too high', 'price'],
+        ['I want to see it, can we schedule a walkthrough', 'yes'],
+        ['More info', 'question'], ['Address', 'question'], ['What is the lowest price?', 'question'], ['?', 'question'], ['??', 'question'],
+        ['Ok', 'unclear'], ['Thank you', 'unclear'], ['Excuse me, must you', 'unclear'],
+        ['No thank you. Multi family please', 'mixed'],
+        ['no problem, send it', 'notno'], ['no pictures?', 'notno'], ['not right now', 'notno'], ['No, but I want a lower price', 'notno'], ['Nope wait, what is the address', 'notno'],
+        ['not interested in this one but send me multi family', 'notno'], ['I have no problem with that', 'notno'],
+      ];
+      const got = replay.map(([x, want]) => [x, want, readIntent(x).intent]);
+      const wrongNo = got.filter(([, want, g]) => g === 'no' && want !== 'no'), missed = got.filter(([, want, g]) => want !== 'no' && want !== 'notno' && g !== want);
+      t('replay: no buyer is wrongly called a clear no (the costly mistake)', wrongNo.length === 0, wrongNo);
+      t('replay: every real reply is read the way I would read it', missed.length === 0 && got.filter(([, want, g]) => want === 'no' && g !== 'no').length === 0, [missed, got.filter(([, want, g]) => want === 'no' && g !== 'no')]);
+      t('a date a buyer gives is read: tomorrow, next week (a Monday), a weekday, in 3 days, a calendar date, and none when there is none', (() => { const n0 = Date.parse('2026-12-12T15:00:00Z'); const d = (x) => { const v = parseHold(x, n0); return v && new Date(v).toISOString().slice(0, 10); }; return d('tomorrow') === '2026-12-13' && d('next week') === '2026-12-14' && d('on friday') === '2026-12-18' && d('in 3 days') === '2026-12-15' && d('back dec 20') === '2026-12-20' && d('the 20th') === '2026-12-20' && parseHold('let me think', n0) === null; })(), 'dates');
+      t('only question marks in answer to our first text is not interested', ['?', '??', '???', ' ? ', '?!', '!?'].every((x) => classifyRule(x) === 'no') && classifyRule('what?') !== 'no' && classifyRule('?? who is this') !== 'no', 'q');
+    }
     // the per-deal pictures line
     await call('PUT', `/deals/${D3.id}`, { pictures_note: 'Pictures: only the ones in the link.' });
     t('the pictures line is saved per deal and fills {{pictures}}', (await call('GET', `/deals/${D3.id}`)).data.deal.pictures_note === 'Pictures: only the ones in the link.' && renderNudge('Here. {{pictures}}', { pictures_note: 'Pictures: only the ones in the link.', state: 'PA' }, { first_name: 'Sam' }, {}) === 'Here. Pictures: only the ones in the link.' && renderNudge('Here. {{pictures}}', { state: 'PA' }, { first_name: 'Sam' }, {}) === 'Here.', 'pics');
@@ -1686,7 +1762,7 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
-  const files = ['../worker/src/index.js', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js'];
+  const files = ['../worker/src/index.js', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js'];
   const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
   const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
   t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);
