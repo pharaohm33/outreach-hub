@@ -1439,7 +1439,18 @@ try {
     const tgDrafts = be.tgLog.slice(nT).filter((x) => x.path.endsWith('/sendMessage') && /Follow-up 1 of 4/.test(x.text || ''));
     t('manual mode: due texts become drafts you approve, with Telegram buttons, nothing sent yet', r.data.drafted === 3 && g.rows.every((x) => x.status === 'draft' && /written offer/.test(x.draft)) && tgDrafts.length === 3 && tgDrafts[0].reply_markup.inline_keyboard.flat().some((b) => b.callback_data.startsWith('NA|')) && rows(`SELECT count(*) FROM messages WHERE body LIKE '%written offer%'`)[0][0] === 0, { r: r.data, tg: tgDrafts.length });
     const row = (n) => (g.rows.find((x) => x.contact_id === idOf(n)));
-    await tap2(`NA|${row('N1').id}`); await tap2(`NS|${row('N2').id}`); await tap2(`NX|${row('N3').id}`);
+    t('a follow-up draft says in plain words that it is NOT SENT until you tap, and remembers its Telegram message', tgDrafts.every((x) => /NOT SENT\. It only goes out if you tap Send this/.test(x.text)) && rows('SELECT count(*) FROM deal_nudges WHERE tg_msg > 0')[0][0] === 3, tgDrafts.map((x) => x.text));
+    const tap3 = (data, text = 'draft text') => be.webhookJson('/hook/telegram', { update_id: 3, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 12, text } } });
+    const nTap = be.tgLog.length;
+    await tap3(`NA|${row('N1').id}`); await tap3(`NS|${row('N2').id}`); await tap3(`NX|${row('N3').id}`);
+    const tapEdits = be.tgLog.slice(nTap).filter((x) => x.path.endsWith('/editMessageText')).map((x) => x.text);
+    t('after you tap, the Telegram message itself says what happened (approved and queued, skipped, stopped) and loses its buttons', tapEdits.length === 3 && /You approved it\. It is queued/.test(tapEdits[0]) && /You skipped this text\. Nothing was sent/.test(tapEdits[1]) && /You stopped their follow-ups\. Nothing was sent/.test(tapEdits[2]) && tapEdits.every((x) => x.startsWith('draft text')) && be.tgLog.slice(nTap).filter((x) => x.path.endsWith('/editMessageText')).every((x) => x.reply_markup.inline_keyboard.length === 0), tapEdits);
+    t('how each follow-up was approved is recorded on its row', rows(`SELECT sent_how, sent_n FROM deal_nudges WHERE contact_id = ${idOf('N1')}`)[0].join() === 'telegram,1', rows('SELECT contact_id, sent_how, sent_n FROM deal_nudges'));
+    const nSent = be.tgLog.length;
+    await call('POST', '/sms/process');
+    r = await call('POST', '/nudges/run');
+    const sentMsgs = be.tgLog.slice(nSent).filter((x) => x.path.endsWith('/sendMessage') && /SENT: follow-up/.test(x.text || ''));
+    t('Telegram tells you when a follow-up has actually gone out, and that you approved it', sentMsgs.length >= 1 && /SENT: follow-up 1 to N1/.test(sentMsgs[0].text) && /You approved it in Telegram/.test(sentMsgs[0].text) && (await call('POST', '/nudges/run')).data.announced === 0, sentMsgs.map((x) => x.text));
     g = (await call('GET', `/deals/${D.id}/nudges`)).data;
     const queued = rows(`SELECT contact_id, status FROM messages WHERE body LIKE '%written offer%'`);
     t('Send queues the text and moves them to text 2 (due about a day later)', queued.length === 1 && queued[0][0] === idOf('N1') && row('N1') && g.rows.find((x) => x.contact_id === idOf('N1')).step === 2 && Math.abs(g.rows.find((x) => x.contact_id === idOf('N1')).due_at - (Date.now() + day)) < 3600000, { queued, rows: g.rows });
@@ -1463,12 +1474,32 @@ try {
     t('a resumed buyer is not stopped again by the reply they sent before', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${idOf('N1')}`)[0][0] !== 'stopped', rows(`SELECT status, note FROM deal_nudges WHERE contact_id = ${idOf('N1')}`));
     await be.webhook('/hook/sms', { From: nu.find((c) => c.first_name === 'N1').phone, To: '+14155550100', Body: 'one more question', MessageSid: 'SMnuN1b' });
     t('a new reply after they were put back stops the schedule again', rows(`SELECT status FROM deal_nudges WHERE contact_id = ${idOf('N1')}`)[0][0] === 'stopped', 'again');
+    // unclear or unanswered replies: the hub asks you in Telegram (nothing is decided for you, and it asks once)
+    be.sdb.run(`DELETE FROM deal_proposals WHERE contact_id = ${idOf('N1')}`);
+    let nAsk = be.tgLog.length;
+    r = await call('POST', '/nudges/run');
+    let asked = be.tgLog.slice(nAsk).filter((x) => x.path.endsWith('/sendMessage') && /answered the follow-up/.test(x.text || ''));
+    t('a reply to a follow-up that nobody has dealt with gets asked about in Telegram, with the buttons and "nothing has been done yet"', r.data.asked === 1 && asked.length === 1 && /one more question/.test(asked[0].text) && /Nothing has been done yet/.test(asked[0].text) && asked[0].reply_markup.inline_keyboard.flat().some((b) => /^PK\|/.test(b.callback_data)), { r: r.data, asked: asked.map((x) => x.text) });
+    t('it asks only once per reply', (await call('POST', '/nudges/run')).data.asked === 0, 'twice');
+    be.sdb.run(`UPDATE messages SET body = 'No' WHERE id = (SELECT max(id) FROM messages WHERE contact_id = ${idOf('N1')} AND direction = 'in')`);
+    be.sdb.run(`DELETE FROM deal_proposals WHERE contact_id = ${idOf('N1')}`);
+    nAsk = be.tgLog.length;
+    r = await call('POST', '/nudges/run');
+    asked = be.tgLog.slice(nAsk).filter((x) => x.path.endsWith('/sendMessage') && /answered the follow-up/.test(x.text || ''));
+    t('an old plain "No" nobody dealt with is asked about too (it is not closed for you), and the buyer stays Interested', r.data.asked === 1 && asked.length === 1 && asked[0].reply_markup.inline_keyboard.flat().some((b) => /^PN\|/.test(b.callback_data)) && rows(`SELECT status FROM contacts WHERE id = ${idOf('N1')}`)[0][0] === 'buyer_interested', { r: r.data, asked: asked.map((x) => x.text) });
     await call('PUT', `/deals/${D.id}/nudges`, { mode: 'auto' });
     be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() - 1000} WHERE contact_id = ${idOf('N2')}`);
     be.sdb.run(`UPDATE messages SET sent_at = ${old}, created_at = ${old} WHERE contact_id = ${idOf('N2')} AND direction = 'out'`);
     r = await call('POST', '/nudges/run');
     const q2 = rows(`SELECT body, status FROM messages WHERE contact_id = ${idOf('N2')} AND status = 'queued'`);
     t('auto mode queues text 2 by itself, moves on to text 3', r.data.queued === 1 && q2.length === 1 && /following up/.test(q2[0][0]) && /written offer/.test(q2[0][0]) && (await call('GET', `/deals/${D.id}/nudges`)).data.rows.find((x) => x.contact_id === idOf('N2')).step === 3, { r: r.data, q2 });
+    {
+      const nAuto = be.tgLog.length;
+      await call('POST', '/sms/process');
+      await call('POST', '/nudges/run');
+      const autoMsgs = be.tgLog.slice(nAuto).filter((x) => x.path.endsWith('/sendMessage') && /SENT: follow-up 2 to N2/.test(x.text || ''));
+      t('a follow-up that goes out by itself on an Auto deal is announced in Telegram as sent by itself', autoMsgs.length === 1 && /went out by itself because this deal is set to Send automatically/.test(autoMsgs[0].text), autoMsgs.map((x) => x.text));
+    }
     await call('PUT', `/contacts/${idOf('N2')}/list`, { list: 'negotiation' });
     be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() - 1000} WHERE contact_id = ${idOf('N2')}`); be.sdb.run(`UPDATE messages SET status = 'delivered', sent_at = ${old} WHERE contact_id = ${idOf('N2')}`);
     r = await call('POST', '/nudges/run');

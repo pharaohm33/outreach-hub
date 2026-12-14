@@ -141,6 +141,8 @@ const COLUMNS = [
   ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
   ['contacts', 'buy_box', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_value', 'REAL NOT NULL DEFAULT 0'], // what they told us they want ("multifamily (2-4 units)"), and what the property they own is worth (AVM)
+  ['deal_nudges', 'tg_msg', 'INTEGER NOT NULL DEFAULT 0'], ['deal_nudges', 'sent_how', "TEXT NOT NULL DEFAULT ''"], ['deal_nudges', 'sent_n', 'INTEGER NOT NULL DEFAULT 0'],   // the Telegram message that asked you, how the last text was approved (telegram, hub, auto) and which text number it was
+  ['messages', 'tg_told', 'INTEGER NOT NULL DEFAULT 0'],   // a follow-up text whose outcome (sent or failed) Telegram has been told
   ['messages', 'nudge_deal_id', 'INTEGER NOT NULL DEFAULT 0'],   // a touch-point follow-up text: the deal it was about (0 = any other text); kept apart from campaign counts
   ['messages', 'media', "TEXT NOT NULL DEFAULT ''"],        // pictures/videos a buyer texted us (MMS): JSON [{k: token, u: where SignalWire keeps it, t: type}]
   ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
@@ -406,7 +408,7 @@ async function sendTelegram(env, text, markup, hash = 'inbox') {
       body: JSON.stringify({ chat_id: env.TELEGRAM_CHAT_ID, text: shown, disable_web_page_preview: true, ...(markup ? { reply_markup: markup } : {}) }),
     });
     const d = await r.json().catch(() => ({}));
-    return d.ok ? { ok: true } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
+    return d.ok ? { ok: true, id: d.result?.message_id || 0 } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
   } catch {
     return { ok: false, error: 'Could not reach Telegram.' };
   }
@@ -436,7 +438,7 @@ const lastDealOf = (env, contactId) => first(env, "SELECT d.* FROM messages m JO
 /** Several Telegram messages in order (one after the other, so the alert always lands before the draft under it). */
 async function notifySeq(env, ctx, items) {
   if (!telegramReady(env) || !items.length) return;
-  const p = (async () => { for (const [text, markup, hash] of items) await sendTelegram(env, text, markup, hash); })();
+  const p = (async () => { for (const [text, markup, hash, after] of items) { const r = await sendTelegram(env, text, markup, hash); if (after) await after(r).catch(() => {}); } })();
   if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
 }
 async function alertKeyboard(env, contactId, current) {
@@ -462,6 +464,18 @@ async function tgApi(env, method, payload) {
     return d.ok ? { ok: true, result: d.result } : { ok: false, error: d.description || `Telegram answered ${r.status}.` };
   } catch { return { ok: false, error: 'Could not reach Telegram.' }; }
 }
+/** Show what happened under a Telegram message you tapped: the buttons go and one line says the outcome (sent, skipped, stopped, already handled), so a message never looks pending when it is not. */
+async function settleTelegram(env, cq, line) {
+  const m = cq.message || {}, text = String(m.text || '');
+  const r = text ? await tgApi(env, 'editMessageText', { chat_id: m.chat?.id, message_id: m.message_id, text: `${text.slice(0, 3700)}\n\n${line}`, disable_web_page_preview: true, reply_markup: { inline_keyboard: [] } }) : { ok: false };
+  if (!r.ok) await tgApi(env, 'editMessageReplyMarkup', { chat_id: m.chat?.id, message_id: m.message_id, reply_markup: { inline_keyboard: [] } });
+}
+/** The same for a follow-up you handled in the hub instead of Telegram: the buttons under its Telegram message go and a reply under it says what happened. */
+async function settleNudgeTelegram(env, n, line) {
+  if (!n?.tg_msg || !telegramReady(env)) return;
+  await tgApi(env, 'editMessageReplyMarkup', { chat_id: env.TELEGRAM_CHAT_ID, message_id: n.tg_msg, reply_markup: { inline_keyboard: [] } });
+  await tgApi(env, 'sendMessage', { chat_id: env.TELEGRAM_CHAT_ID, reply_to_message_id: n.tg_msg, text: line, disable_web_page_preview: true });
+}
 /** Point Telegram at this Worker for button taps and the /usage command, and list /usage in the bot's command menu. */
 async function connectTelegram(env, origin, s) {
   const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query', 'message'], drop_pending_updates: true });
@@ -481,14 +495,19 @@ async function telegramTap(env, cq) {
     if (kind === 'RA' || kind === 'RS') { // approve or skip a drafted follow-up (cid is the draft's id)
       const done = kind === 'RA' ? await sendReplyDraft(env, cid) : (await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", cid)).meta.changes;
       await say(!done ? 'Already handled' : kind === 'RA' ? 'Queued. It sends within a minute.' : 'Skipped');
-      await edit({ inline_keyboard: [] });
+      await settleTelegram(env, cq, !done ? '\u2139\uFE0F Already handled. Nothing more was done.' : kind === 'RA' ? '\u2705 You approved it. It is queued and goes out within a minute.' : '\u23ED You skipped it. Nothing was sent.');
     } else if (kind === 'NA' || kind === 'NS' || kind === 'NX') { // the follow-up schedule: send the draft, skip it, or stop their schedule
       let said = '';
-      try { const r = await nudgeAction(env, cid, kind === 'NA' ? 'send' : kind === 'NS' ? 'skip' : 'stop'); said = !r.done ? 'Already handled' : kind === 'NA' ? 'Queued. It sends within a minute.' : kind === 'NS' ? 'Skipped' : 'Follow-ups stopped'; } catch (e) { said = e.message; }
-      await say(said); await edit({ inline_keyboard: [] });
+      let line = '';
+      try {
+        const r = await nudgeAction(env, cid, kind === 'NA' ? 'send' : kind === 'NS' ? 'skip' : 'stop', undefined, 'telegram');
+        said = !r.done ? 'Already handled' : kind === 'NA' ? 'Queued. It sends within a minute.' : kind === 'NS' ? 'Skipped' : 'Follow-ups stopped';
+        line = !r.done ? '\u2139\uFE0F Already handled (in the hub, or by an earlier tap). Nothing more was done.' : kind === 'NA' ? '\u2705 You approved it. It is queued and goes out within a minute. I will tell you here when it is sent.' : kind === 'NS' ? '\u23ED You skipped this text. Nothing was sent; the next one stays on schedule.' : '\u{1F6D1} You stopped their follow-ups. Nothing was sent.';
+      } catch (e) { said = e.message; line = `\u26A0\uFE0F ${e.message}`; }
+      await say(said); await settleTelegram(env, cq, line);
     } else if (['PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX'].includes(kind)) { // a proposal about a reply to a follow-up text: nothing was done until this tap
       const r = await proposalAction(env, cid, kind);
-      await say(r.said); await edit({ inline_keyboard: [] });
+      await say(r.said); await settleTelegram(env, cq, `\u2705 ${r.said}.`);
     } else if (kind === 'RI' || kind === 'RN') { // you read an unclear reply: it is interested (keep the follow-up buttons) or it is not (close it)
       const r = await first(env, 'SELECT * FROM deal_replies WHERE id = ?', cid);
       const c = r && await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id);
@@ -923,6 +942,8 @@ export default {
       const tenth = new Date().getUTCMinutes() % 10 === 0;
       await (tenth ? sweepNudges(env) : Promise.resolve()).catch((e) => console.error('follow-up schedule (sweep):', e));
       await runNudges(env, ctx).catch((e) => console.error('follow-up schedule:', e));   // follow-up schedule texts that are due
+      await announceNudgeSends(env, ctx).catch((e) => console.error('follow-up schedule (announce):', e));   // tell you which ones went out, and how they were approved
+      if (tenth) await askAboutUnansweredReplies(env, ctx).catch((e) => console.error('follow-up schedule (unanswered):', e));   // a reply nobody has dealt with: ask you
       if (!(await somethingToSend(env))) return;   // idle minutes cost three tiny reads instead of a queue scan
       const s = await getSettings(env);
       if (s.public_url) await processQueue(env, s.public_url, { horizon: 30000, cleanup: new Date().getUTCMinutes() % 10 === 0 });
@@ -1705,11 +1726,12 @@ function advanceStmt(env, n, deal, s, expect = ['active', 'draft']) {
 const advanceNudge = async (env, n, deal, s) => !!(await advanceStmt(env, n, deal, s).run()).meta.changes;
 const stopNudge = (env, id, note) => run(env, "UPDATE deal_nudges SET status = 'stopped', draft = '', note = ? WHERE id = ? AND status IN ('active', 'draft')", note, id);
 /** Queue one schedule text for sending (the minute job sends it) and move the buyer on, in one go: either both happen or neither, and only if nobody else got there first. */
-async function sendNudge(env, n, deal, s, c, text) {
+async function sendNudge(env, n, deal, s, c, text, how = 'auto') {
   const now = Date.now();
   const res = await env.DB.batch([
     prep(env, `INSERT INTO messages(contact_id, direction, body, status, created_at, send_at, nudge_deal_id) SELECT ?, 'out', ?, 'queued', ?, ?, ? WHERE EXISTS (SELECT 1 FROM deal_nudges WHERE id = ? AND step = ? AND status IN ('active', 'draft'))`, c.id, text, now, now, deal.id, n.id, n.step),
     advanceStmt(env, n, deal, s),
+    prep(env, "UPDATE deal_nudges SET sent_how = ?, sent_n = ? WHERE id = ? AND last_sent_at >= ?", how, n.step, n.id, now),   // only if the move-on above just happened (it stamps last_sent_at with the time it ran)
   ]);
   return !!res[0].meta.changes;
 }
@@ -1742,14 +1764,55 @@ async function runNudges(env, ctx, limit = 3) {
     const r = await run(env, "UPDATE deal_nudges SET status = 'draft', draft = ? WHERE id = ? AND status = 'active'", text, n.id);
     if (!r.meta.changes) continue;
     out.drafted++;
-    items.push([`📅 Follow-up ${n.step} of ${total} for ${whoIs(chk.c, chk.c.phone)} about ${deal.name}\n\n${text}`, { inline_keyboard: [[{ text: '✅ Send this', callback_data: `NA|${n.id}` }, { text: '⏭ Skip this one', callback_data: `NS|${n.id}` }], [{ text: '🛑 Stop follow-ups for them', callback_data: `NX|${n.id}` }]] }, `inbox?c=${chk.c.id}`]);
+    items.push([`📅 Follow-up ${n.step} of ${total} for ${whoIs(chk.c, chk.c.phone)} about ${deal.name}\n\n${text}\n\n⏳ NOT SENT. It only goes out if you tap Send this.`, { inline_keyboard: [[{ text: '✅ Send this', callback_data: `NA|${n.id}` }, { text: '⏭ Skip this one', callback_data: `NS|${n.id}` }], [{ text: '🛑 Stop follow-ups for them', callback_data: `NX|${n.id}` }]] }, `inbox?c=${chk.c.id}`,
+      async (r) => { if (r?.id) await run(env, 'UPDATE deal_nudges SET tg_msg = ? WHERE id = ?', r.id, n.id); }]);
   }
   if (items.length) await notifySeq(env, ctx, items);
   return out;
 }
+/** Tell you in Telegram what became of each follow-up text: sent (and how it was approved) or not sent. A text that went out by itself on an Auto deal says so, so nothing ever goes out silently. Only texts from the last 2 hours; each is told once. */
+async function announceNudgeSends(env, ctx) {
+  if (!telegramReady(env)) return 0;
+  const rows = await all(env, `SELECT m.id, m.status, m.error, m.sent_at, m.nudge_deal_id, c.id AS cid, c.first_name, c.last_name, c.phone, n.sent_how, n.sent_n, d.name AS deal_name
+    FROM messages m JOIN contacts c ON c.id = m.contact_id LEFT JOIN deal_nudges n ON n.deal_id = m.nudge_deal_id AND n.contact_id = m.contact_id LEFT JOIN deals d ON d.id = m.nudge_deal_id
+    WHERE m.nudge_deal_id > 0 AND m.direction = 'out' AND m.tg_told = 0 AND m.created_at > ? AND m.status IN ('sent', 'delivered', 'failed', 'undelivered', 'cancelled') ORDER BY m.id LIMIT 10`, Date.now() - 2 * 3600000);
+  if (!rows.length) return 0;
+  const s = await getSettings(env), items = [];
+  for (const m of rows) {
+    await run(env, 'UPDATE messages SET tg_told = 1 WHERE id = ? AND tg_told = 0', m.id);
+    const who = whoIs(m, m.phone), how = m.sent_how === 'telegram' ? 'You approved it in Telegram.' : m.sent_how === 'hub' ? 'You approved it in the hub.' : m.sent_how === 'auto' ? 'It went out by itself because this deal is set to Send automatically.' : 'I cannot tell how it was approved.';
+    const when = new Date(m.sent_at || Date.now()).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' });
+    const ok = m.status === 'sent' || m.status === 'delivered';
+    items.push([ok ? `📤 SENT: follow-up ${m.sent_n || ''} to ${who} about ${m.deal_name || 'the deal'} at ${when} ET.\n${how}` : `❌ NOT SENT: the follow-up to ${who} about ${m.deal_name || 'the deal'} ${m.status === 'cancelled' ? 'was cancelled before it went out' : 'did not go out' + (m.error ? ` (${m.error})` : '')}.`, undefined, `inbox?c=${m.cid}`]);
+  }
+  await notifySeq(env, ctx, items);
+  return items.length;
+}
+/** A buyer who answered a follow-up and nobody has dealt with it (no proposal asked you, you have not texted back): ask you about it in Telegram. A plain no is asked about too here, because it has already waited. Seven days back at most, three per run. */
+async function askAboutUnansweredReplies(env, ctx, limit = 3) {
+  if (!telegramReady(env)) return 0;
+  const rows = await all(env, `SELECT n.* FROM deal_nudges n WHERE n.status = 'stopped' AND n.note LIKE 'They replied%' AND n.last_sent_at > ?
+    AND NOT EXISTS (SELECT 1 FROM deal_proposals p WHERE p.nudge_id = n.id AND p.created_at >= n.last_sent_at) ORDER BY n.id DESC LIMIT 30`, Date.now() - 7 * 86400000);
+  const s = await getSettings(env), items = [];
+  for (const n of rows) {
+    if (items.length >= limit) break;
+    const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', n.contact_id);
+    const last = await first(env, `SELECT direction, body, COALESCE(sent_at, created_at) AS at FROM messages WHERE contact_id = ? AND NOT (direction = 'out' AND status IN ('cancelled', 'failed', 'undelivered')) ORDER BY id DESC LIMIT 1`, n.contact_id);
+    if (!c || c.dnc || c.sms_opt_out || !last || last.direction !== 'in' || last.at <= n.last_sent_at) continue;
+    const item = await proposeTouchReply(env, c, last.body, s, true).catch(() => null);
+    if (item) items.push(item);
+  }
+  if (items.length) await notifySeq(env, ctx, items);
+  return items.length;
+}
 /** Approve a draft (optionally edited), skip it, or stop the buyer's schedule. */
-async function nudgeAction(env, id, action, text) {
+async function nudgeAction(env, id, action, text, how = 'hub') {
   const n = await first(env, 'SELECT * FROM deal_nudges WHERE id = ?', id);
+  const r = await nudgeActionInner(env, n, id, action, text, how);
+  if (how === 'hub' && r?.done) await settleNudgeTelegram(env, n, action === 'send' ? '\u2705 You approved this one in the hub. It is queued and goes out within a minute. I will tell you here when it is sent.' : action === 'skip' ? '\u23ED You skipped this one in the hub. Nothing was sent.' : action === 'stop' ? '\u{1F6D1} You stopped their follow-ups in the hub. Nothing was sent.' : '\u2705 Handled in the hub.').catch(() => {});
+  return r;
+}
+async function nudgeActionInner(env, n, id, action, text, how) {
   if (n && n.status === 'stopped' && action === 'resume') { await resumeNudge(env, n); return { done: true }; }   // "they have what they need, keep going"
   if (!n || !['active', 'draft'].includes(n.status)) return { done: false };
   const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id), s = await getSettings(env);
@@ -1763,7 +1826,7 @@ async function nudgeAction(env, id, action, text) {
   const fresh = renderNudge(nudgeSteps(s)[n.step - 1].body, deal, chk.c, s), edited = text != null && String(text).trim() !== String(n.draft).trim() && String(text).trim() !== fresh;
   const body = (edited ? String(text) : fresh).trim().slice(0, 1000);
   if (!body) throw new ApiError(400, 'The message is empty.');
-  return { done: await sendNudge(env, n, deal, s, chk.c, body) };
+  return { done: await sendNudge(env, n, deal, s, chk.c, body, how) };
 }
 
 /** Put a buyer who was stopped because they replied back on the schedule. `dueAt` (optional) holds them until a date they gave. */
@@ -1846,7 +1909,7 @@ async function declineForDeal(env, n, c, reply) {
   return true;
 }
 /** A buyer on the schedule answered one of its texts. Read the reply and put a proposal in front of you; do nothing else (their schedule already stopped, as it always does on a reply). */
-async function proposeTouchReply(env, c, body, s) {
+async function proposeTouchReply(env, c, body, s, ask = false) {
   const n = await first(env, "SELECT n.* FROM deal_nudges n WHERE n.contact_id = ? AND n.status = 'stopped' AND n.note LIKE 'They replied%' AND n.last_sent_at > 0 ORDER BY n.id DESC LIMIT 1", c.id);
   if (!n) return null;
   const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id);
@@ -1855,7 +1918,7 @@ async function proposeTouchReply(env, c, body, s) {
   const tpl = r.intent === 'pictures' ? picturesReplyTemplate(deal) : PROPOSAL_DRAFTS[r.intent], draft = tpl ? renderNudge(tpl, deal, c, s) : '';
   const ins = await run(env, "INSERT INTO deal_proposals(deal_id, contact_id, nudge_id, intent, reply, draft, hold_until, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)", deal.id, c.id, n.id, r.intent, String(body).slice(0, 500), draft, r.hold_until || 0, now);
   const id = ins.meta.last_row_id, [icon, what, action] = INTENT_TEXT[r.intent];
-  if (r.intent === 'no' && s.touch_reply_mode !== 'ask') {
+  if (r.intent === 'no' && s.touch_reply_mode !== 'ask' && !ask) {
     // An obvious no is acted on by itself: closed for this deal only, never do-not-text. You are told and can undo it or add them to do-not-text with a tap.
     await run(env, "UPDATE deal_proposals SET status = 'auto' WHERE id = ?", id);
     await declineForDeal(env, n, c, body);
@@ -2421,7 +2484,7 @@ const ROUTES = [
   // The follow-up schedule for interested buyers on one deal: its mode, texts, who is on it, and who would start if you turn it on.
   ['GET', /^\/deals\/(\d+)\/nudges$/, async ({ env, args }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'), s = await getSettings(env), steps = nudgeSteps(s);
-    const rows = await all(env, `SELECT n.id, n.contact_id, n.step, n.due_at, n.status, n.draft, n.note, n.last_sent_at, c.first_name, c.last_name, c.phone FROM deal_nudges n JOIN contacts c ON c.id = n.contact_id
+    const rows = await all(env, `SELECT n.id, n.contact_id, n.step, n.due_at, n.status, n.draft, n.note, n.last_sent_at, n.sent_how, n.sent_n, c.first_name, c.last_name, c.phone FROM deal_nudges n JOIN contacts c ON c.id = n.contact_id
       WHERE n.deal_id = ? ORDER BY CASE n.status WHEN 'draft' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, n.due_at, n.id`, deal.id);
     const mode = dealMode(deal, s), would = mode === 'off' ? (await nudgeCandidates(env, deal)).map((c) => ({ id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.phone })) : [];
     for (const r of rows) if (r.status === 'draft') { const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', r.contact_id); if (c) r.draft = renderNudge(steps[r.step - 1]?.body || '', deal, c, s); }   // what would go out if you approved it now
@@ -2453,7 +2516,7 @@ const ROUTES = [
     if (/^Already|^They|^No reply/.test(r.said)) throw new ApiError(400, r.said);
     return { ok: true, said: r.said };
   }],
-  ['POST', /^\/nudges\/run$/, async ({ env, ctx }) => { const started = await sweepNudges(env); return { ...(await runNudges(env, ctx, 50)), started }; }],
+  ['POST', /^\/nudges\/run$/, async ({ env, ctx }) => { const started = await sweepNudges(env); return { ...(await runNudges(env, ctx, 50)), started, announced: await announceNudgeSends(env, ctx), asked: await askAboutUnansweredReplies(env, ctx) }; }],
   // Which buyers on file are likely to want this deal, best first (see scoreBuyer). Only people who can be texted.
   ['GET', /^\/deals\/(\d+)\/matches$/, async ({ env, args, query }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');

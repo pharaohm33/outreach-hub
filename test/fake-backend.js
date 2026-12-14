@@ -107,7 +107,7 @@ export async function createBackend() {
       const b = JSON.parse(await req.text());
       tgLog.push({ path: url.pathname, ...b });
       if (tgFail.on) return new Response(JSON.stringify({ ok: false, description: 'Bad Request: chat not found' }), { status: 400 });
-      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      return new Response(JSON.stringify({ ok: true, result: { message_id: url.pathname.endsWith('/sendMessage') ? 9000 + tgLog.length : b.message_id } }), { status: 200 });
     }
     if (url.hostname === 'api.deepseek.com' && url.pathname === '/user/balance') return new Response(JSON.stringify({ is_available: true, balance_infos: [{ currency: 'USD', total_balance: '7.50', granted_balance: '0.00', topped_up_balance: '7.50' }] }), { status: 200 });
     if (url.hostname === 'api.deepseek.com') { // the cheap yes/no reader for unclear replies
