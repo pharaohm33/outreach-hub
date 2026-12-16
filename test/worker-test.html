@@ -1625,6 +1625,15 @@ try {
       t('"??" to a follow-up is a question for you, never a decision', prop(Pd)?.[1] === 'question' && cst(Pd) === 'buyer_interested', prop(Pd));
       await tap2(`PD|${prop(Pd)[0]}`);
       t('I will answer it myself leaves everything as it was', prop(Pd)[2] === 'dismissed' && cst(Pd) === 'buyer_interested' && nrow(Pd)[0] === 'stopped', nrow(Pd));
+      {
+        // manual reply to a follow-up: what the card's text box and Reply button do (sendReplyHere): send now, then mark the waiting proposal answered
+        const Pm = await mkP('Pm', '4127770330'); await say(Pm, '??', 'SMpm1');
+        const pid = prop(Pm)[0], sent = await call('POST', `/contacts/${Pm.id}/messages`, { body: 'Happy to help. What would you like to know?' }), done = await call('POST', `/proposals/${pid}/answer`);
+        t('manual reply to a follow-up goes out at once and the waiting proposal is marked as answered', sent.status < 300 && rows(`SELECT count(*) FROM messages WHERE contact_id = ${Pm.id} AND direction = 'out' AND body LIKE 'Happy to help%'`)[0][0] === 1 && done.status < 300 && prop(Pm)[2] === 'dismissed', prop(Pm));
+        await call('PUT', `/contacts/${Pm.id}/list`, { list: 'dnc' });
+        const blocked = await call('POST', `/contacts/${Pm.id}/messages`, { body: 'one more' });
+        t('manual reply to a follow-up is refused for a buyer who opted out', blocked.status === 400 && rows(`SELECT count(*) FROM messages WHERE contact_id = ${Pm.id} AND direction = 'out' AND body = 'one more'`)[0][0] === 0, blocked.status);
+      }
       await say(Pe, 'No thank you. Multi family please', 'SMpe1');
       t('a no that also says what they want is never treated as a clear no', prop(Pe)?.[1] === 'mixed' && cst(Pe) === 'buyer_interested', prop(Pe));
       await say(Pf, 'Ok', 'SMpf1');
