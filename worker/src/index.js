@@ -91,6 +91,13 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS deal_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, nudge_id INTEGER NOT NULL DEFAULT 0, intent TEXT NOT NULL, reply TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '',
     hold_until INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0)`,
+  // The comps behind a deal's ARV, one row per pull (rule H42; admin only, like everything here behind the hub password): data = the whole record the browser agent built
+  // (every comp with date sold, price per sqft / acre, distance; engine; subject facts). adjusted_* is YOUR correction, kept beside the original numbers that are never overwritten.
+  `CREATE TABLE IF NOT EXISTS deal_comps (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, deal_code TEXT NOT NULL DEFAULT '', pulled_at TEXT NOT NULL, engine TEXT NOT NULL DEFAULT '',
+    arv_low INTEGER NOT NULL DEFAULT 0, arv_high INTEGER NOT NULL DEFAULT 0, arv_estimate INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '{}',
+    adjusted_arv INTEGER NOT NULL DEFAULT 0, adjusted_note TEXT NOT NULL DEFAULT '', adjusted_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
+    UNIQUE (deal_id, pulled_at))`,
   // every email the hub put in your mailbox's Drafts folder (it only drafts: nothing here was ever sent by the hub)
   `CREATE TABLE IF NOT EXISTS email_drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL DEFAULT 0, deal_id INTEGER NOT NULL DEFAULT 0, to_addr TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
@@ -109,6 +116,7 @@ const SCHEMA = [
 ];
 
 const INDEXES = [
+  `CREATE INDEX IF NOT EXISTS idx_deal_comps ON deal_comps(deal_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_contacts_msg ON contacts(last_message_at)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages(status, send_at)`,
@@ -2683,8 +2691,49 @@ const ROUTES = [
         on_deal: !!r.c.on_deal, score: r.score, why: r.why }));
     return { deal: { id: deal.id, name: deal.name }, matches: out, total: out.length };
   }],
+  // Comp records (rule H42): the comps behind a deal's ARV, kept for record keeping and so one number can be adjusted. Admin only: behind the hub password like every route.
+  ['GET', /^\/deals\/(\d+)\/comps$/, async ({ env, args }) => {
+    const id = Number(args[0]);
+    need(await first(env, 'SELECT id FROM deals WHERE id = ?', id), 'Deal not found');
+    const rows = await all(env, 'SELECT * FROM deal_comps WHERE deal_id = ? ORDER BY id DESC LIMIT 20', id);
+    const shape = (r, full) => ({ id: r.id, deal_code: r.deal_code, pulled_at: r.pulled_at, engine: r.engine, arv_low: r.arv_low, arv_high: r.arv_high, arv_estimate: r.arv_estimate,
+      adjusted_arv: r.adjusted_arv, adjusted_note: r.adjusted_note, adjusted_at: r.adjusted_at, arv_used: r.adjusted_arv || r.arv_estimate, ...(full ? { record: JSON.parse(r.data || '{}') } : {}) });
+    return { latest: rows[0] ? shape(rows[0], true) : null, history: rows.map((r) => shape(r, false)) };
+  }],
+  ['POST', /^\/deals\/(\d+)\/comps$/, async ({ env, args, body }) => {
+    const id = Number(args[0]);
+    need(await first(env, 'SELECT id FROM deals WHERE id = ?', id), 'Deal not found');
+    const rec = body && typeof body === 'object' ? body : {};
+    if (!Array.isArray(rec.comps)) throw new ApiError(400, 'A comp record needs a comps list.');
+    const pulledAt = String(rec.pulled_at || '').slice(0, 40);
+    if (!pulledAt) throw new ApiError(400, 'A comp record needs the time it was pulled (pulled_at).');
+    const data = JSON.stringify(rec);
+    if (data.length > 200000) throw new ApiError(400, 'That comp record is too big.');
+    const arv = rec.arv || {};
+    const n = (x) => Math.round(Number(x) || 0);
+    // The same pull sent twice only refreshes its numbers: a correction you made to it is never lost.
+    await run(env, `INSERT INTO deal_comps (deal_id, deal_code, pulled_at, engine, arv_low, arv_high, arv_estimate, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(deal_id, pulled_at) DO UPDATE SET engine = excluded.engine, arv_low = excluded.arv_low, arv_high = excluded.arv_high, arv_estimate = excluded.arv_estimate`,
+    id, String(rec.deal_code || '').slice(0, 60), pulledAt, String(rec.engine || '').slice(0, 20), n(arv.low), n(arv.high), n(arv.estimate), data, Date.now());
+    const row = await first(env, 'SELECT id, adjusted_arv FROM deal_comps WHERE deal_id = ? AND pulled_at = ?', id, pulledAt);
+    return { ok: true, id: row.id, adjusted: !!row.adjusted_arv };
+  }],
+  // Your correction on one pull: your own ARV (0 clears it), a note, comps to strike out or bring back (1-based, as listed). The original numbers stay.
+  ['PUT', /^\/deals\/(\d+)\/comps\/(\d+)\/adjust$/, async ({ env, args, body }) => {
+    const row = need(await first(env, 'SELECT * FROM deal_comps WHERE id = ? AND deal_id = ?', Number(args[1]), Number(args[0])), 'Comp record not found');
+    const rec = JSON.parse(row.data || '{}');
+    const list = Array.isArray(rec.comps) ? rec.comps : [];
+    for (const [key, flag] of [['exclude', true], ['include', false]]) {
+      for (const k of Array.isArray(body[key]) ? body[key] : []) { const i = Number(k); if (i >= 1 && i <= list.length) list[i - 1].excluded = flag; }
+    }
+    const arv = body.arv === undefined || body.arv === null ? row.adjusted_arv : Math.max(0, Math.round(Number(body.arv) || 0));
+    const note = body.note ? (row.adjusted_note ? row.adjusted_note + ' | ' : '') + String(body.note).slice(0, 500) : row.adjusted_note;
+    rec.adjusted = { arv: arv || null, note, at: new Date().toISOString().slice(0, 19).replace('T', ' ') };
+    await run(env, 'UPDATE deal_comps SET adjusted_arv = ?, adjusted_note = ?, adjusted_at = ?, data = ? WHERE id = ?', arv, note, Date.now(), JSON.stringify(rec), row.id);
+    return { ok: true, arv_used: arv || row.arv_estimate };
+  }],
   ['DELETE', /^\/deals\/(\d+)$/, async ({ env, args }) => {
-    await env.DB.batch([prep(env, 'DELETE FROM deal_buyers WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_nudges WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deals WHERE id = ?', Number(args[0]))]);
+    await env.DB.batch([prep(env, 'DELETE FROM deal_buyers WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_nudges WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_comps WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deals WHERE id = ?', Number(args[0]))]);
     return { ok: true };
   }],
   // Add buyers to a deal: by id, or everyone on a list (e.g. all "Buyer Interested").

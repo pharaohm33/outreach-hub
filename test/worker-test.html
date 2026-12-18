@@ -1973,6 +1973,46 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   t('email page: it only reads the status and the draft list, it has no way to send', /get\('\/email\/status'\)/.test(emailJs) && /get\('\/email\/drafts'\)/.test(emailJs) && !/post\(|put\(|del\(|sendMail|smtp/i.test(emailJs), '');
   t('email page: it opens the mailbox for you to read and send yourself, and never shows a password', /Open mailbox to read and send/.test(emailJs) && !/<input|type="password"/i.test(emailJs), '');
 }
+// Comp records (H42): the comps behind an ARV, kept for record keeping, admin only, adjustable without losing the original
+{
+  const D = (await call('POST', '/deals', { name: 'Comps deal' })).data;
+  const rec = (at, est) => ({ deal_id: 'abc', deal_code: 'FL-1 (SFH)', pulled_at: at, engine: 'deepseek', arv: { low: est - 10000, high: est + 10000, estimate: est }, subject: { beds: 3, sqft: 1100 },
+    comps: [{ kind: 'sold', address: '1 Main St', price: 320000, sqft: 1152, ppsf: 277.78, ppa: 0, distance_mi: 0.87, date_sold: 'Nov 2026' },
+            { kind: 'sold', address: '2 Oak St', price: 325000, sqft: 1065, ppsf: 305.16, ppa: 0, distance_mi: 0.5, date_sold: 'Oct 2026' },
+            { kind: 'active', address: '3 Elm St', price: 350000, sqft: 1200, ppsf: 291.67, ppa: 0, distance_mi: 0.9, days_on_market: '45 days' }] });
+  let r = await call('POST', `/deals/${D.id}/comps`, { pulled_at: '2026-12-18 10:00:00', comps: 'nope' });
+  t('comp records: a record without a comps list is refused', r.status === 400, r);
+  r = await call('POST', `/deals/${D.id}/comps`, { comps: [] });
+  t('comp records: a record without its pull time is refused', r.status === 400, r);
+  r = await call('POST', '/deals/999999/comps', rec('2026-12-18 10:00:00', 411000));
+  t('comp records: a deal that is not in the hub is refused', r.status === 404, r);
+  r = await call('POST', `/deals/${D.id}/comps`, rec('2026-12-18 10:00:00', 411000));
+  const first = r.data;
+  t('comp records: a pull is kept with every comp, its date sold, price per sqft and distance', r.status === 200 && first.ok === true, r);
+  let g = (await call('GET', `/deals/${D.id}/comps`)).data;
+  const c0 = g.latest && g.latest.record.comps[0];
+  t('comp records: the comps come back with date sold, price per sqft and distance from the subject', g.latest.arv_estimate === 411000 && g.latest.engine === 'deepseek' && c0.date_sold === 'Nov 2026' && c0.ppsf === 277.78 && c0.distance_mi === 0.87 && g.latest.record.comps[2].days_on_market === '45 days', g);
+  await call('POST', `/deals/${D.id}/comps`, rec('2026-12-19 10:00:00', 420000));
+  g = (await call('GET', `/deals/${D.id}/comps`)).data;
+  t('comp records: every pull is kept as history, newest first', g.history.length === 2 && g.latest.pulled_at === '2026-12-19 10:00:00' && g.history[1].arv_estimate === 411000, g.history);
+  r = await call('PUT', `/deals/${D.id}/comps/${g.latest.id}/adjust`, { arv: 395000, note: 'comp 2 is a duplex', exclude: [2, 9] });
+  g = (await call('GET', `/deals/${D.id}/comps`)).data;
+  t('comp records: your adjustment sits beside the original numbers, which are not overwritten', r.data.arv_used === 395000 && g.latest.arv_estimate === 420000 && g.latest.adjusted_arv === 395000 && g.latest.arv_used === 395000 && /duplex/.test(g.latest.adjusted_note), g.latest);
+  t('comp records: a comp you strike out is marked, the others stay', g.latest.record.comps[1].excluded === true && !g.latest.record.comps[0].excluded && g.latest.record.comps.length === 3, g.latest.record.comps);
+  await call('POST', `/deals/${D.id}/comps`, rec('2026-12-19 10:00:00', 425000));
+  g = (await call('GET', `/deals/${D.id}/comps`)).data;
+  t('comp records: the same pull sent again refreshes its numbers but keeps your adjustment', g.latest.arv_estimate === 425000 && g.latest.adjusted_arv === 395000 && g.history.length === 2, g.latest);
+  await call('PUT', `/deals/${D.id}/comps/${g.latest.id}/adjust`, { arv: 0, include: [2] });
+  g = (await call('GET', `/deals/${D.id}/comps`)).data;
+  t('comp records: clearing the adjustment goes back to the comps own ARV', g.latest.adjusted_arv === 0 && g.latest.arv_used === 425000 && !g.latest.record.comps[1].excluded, g.latest);
+  r = await call('PUT', `/deals/${D.id}/comps/99999/adjust`, { arv: 1 });
+  t('comp records: adjusting a record that does not exist is refused', r.status === 404, r);
+  const noPw = await fetch(WORKER_ORIGIN + `/api/deals/${D.id}/comps`), badPw = await fetch(WORKER_ORIGIN + `/api/deals/${D.id}/comps`, { headers: { Authorization: 'Bearer wrong' } });
+  const noPost = await fetch(WORKER_ORIGIN + `/api/deals/${D.id}/comps`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(rec('2026-12-20 10:00:00', 1)) });
+  t('comp records: they sit behind the hub password like every other route (admin only)', noPw.status === 401 && badPw.status === 401 && noPost.status === 401, [noPw.status, badPw.status, noPost.status]);
+  await call('DELETE', `/deals/${D.id}`);
+  { const q = be.sdb.exec(`SELECT count(*) FROM deal_comps WHERE deal_id = ${D.id}`)[0]; t('comp records: deleting a deal deletes its comp records', q.values[0][0] === 0, q.values); }
+}
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
