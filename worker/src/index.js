@@ -1381,8 +1381,8 @@ function audienceWhere(q) {
   const base = "c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number'";
   let where = f.where ? `WHERE ${base} AND ${f.where.replace(/^WHERE /, '').replace(/\b(tags|status|id)\b/g, 'c.$1')}` : `WHERE ${base}`;
   const b = [...f.b];
-  // optionally leave out buyers who already got a text about this deal (from any campaign but the one being queued)
-  if (q.skipTexted && q.deal) {
+  // H41: a buyer who already got a text about this deal (from any campaign but the one being queued) is never texted again for it by a new campaign. Only a deliberate re-text (allowRetext, never set by the page) skips this.
+  if (q.deal && !q.allowRetext) {
     where += ` AND c.id NOT IN (SELECT m.contact_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = ? AND ca.id != ? AND m.direction = 'out' AND m.status IN ('queued', 'sending', 'sent', 'delivered'))`;
     b.push(Number(q.deal), Number(q.exceptCampaign) || 0);
   }
@@ -2824,7 +2824,7 @@ const ROUTES = [
     const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
       name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`, dealId && `deal:${dealId}`].filter(Boolean).join(' ') || 'all', 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now, fromNum, dealId);
     const id = created.meta.last_row_id;
-    const { where, b: whereB } = audienceWhere({ tag: body.tag, status: body.status, deal: dealId, skipTexted: !!body.skip_texted, exceptCampaign: id });
+    const { where, b: whereB } = audienceWhere({ tag: body.tag, status: body.status, deal: dealId, allowRetext: body.allow_retext === true, exceptCampaign: id });
     const f = { b: whereB };
     if (replyMode !== 'off') await run(env, 'UPDATE campaigns SET reply_mode = ?, reply_body = ? WHERE id = ?', replyMode, replyBody, id);
     const sendAt =drip ? `${now} + (ROW_NUMBER() OVER (ORDER BY c.id) - 1) * ${drip * 1000}` : `${now}`;
@@ -2850,7 +2850,7 @@ const ROUTES = [
     const s = await getSettings(env);
     let text = String(body.body || '').trim();
     const deal = body.deal ? need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(body.deal)), 'Deal not found') : null;
-    const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined, skipTexted: !!body.skip_texted });
+    const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined, allowRetext: body.allow_retext === true });
     const total = (await first(env, `SELECT count(*) AS n FROM contacts c ${where}`, ...b)).n;
     if (!text) return { total, previews: [], warnings: [], reply_preview: '' }; // just the audience size
     const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal, s) : [];
