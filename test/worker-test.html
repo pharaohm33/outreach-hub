@@ -1831,6 +1831,63 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   t('acquisitions text: a blank stays visible as (label) and a missing name shows (Realtor First Name)', /^Hi \(Realtor First Name\),/.test(acquisitionsText({}, '')) && /found \(Property address\) and/.test(acquisitionsText({}, 'Pat')), acquisitionsText({}, ''));
   t('acquisitions text: never mentions the double escrow or 0 down from the end buyer', !/double escrow|0 down|zero down/i.test(x + acquisitionsText({}, '')), 'internal');
 }
+// Email drafts (PrivateEmail over IMAP): the hub only drafts, never sends
+{
+  be.env.TELEGRAM_BOT_TOKEN = 'SECRET-TOKEN-123'; be.env.TELEGRAM_CHAT_ID = '555';
+  const imapLog = [], conns = [], saved = [];
+  const fakeServer = (mode) => (addr, opts) => {
+    conns.push({ ...addr, ...opts });
+    const enc = new TextEncoder(), dec = new TextDecoder();
+    let out, left = 0, lit = '';
+    const readable = new ReadableStream({ start(c) { out = c; c.enqueue(enc.encode('* OK IMAP ready\r\n')); } });
+    const writable = new WritableStream({ write(chunk) {
+      const txt = dec.decode(chunk);
+      if (left > 0) { lit += txt; left -= chunk.length; if (left <= 0) { saved.push(lit); out.enqueue(enc.encode('a2 OK APPEND completed\r\n')); } return; }
+      if (txt === '\r\n') return;
+      imapLog.push(txt.replace(/\r\n$/, '').replace(/LOGIN .*/, 'LOGIN <hidden>'));
+      if (/^a1 LOGIN/.test(txt)) out.enqueue(enc.encode(mode === 'badlogin' ? 'a1 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n' : 'a1 OK LOGIN done\r\n'));
+      else if (/^a2 APPEND/.test(txt)) { left = Number(txt.match(/\{(\d+)\}/)[1]); lit = ''; out.enqueue(enc.encode('+ Ready for literal data\r\n')); }
+      else if (/^a3 LOGOUT/.test(txt)) out.enqueue(enc.encode('* BYE\r\na3 OK\r\n'));
+    }, close() { try { out.close(); } catch { /* closed */ } } });
+    return { readable, writable, close() {} };
+  };
+  const draft = { to: 'ben@broadstreetcre.com', subject: 'Aynor, SC: 88 homesites', body: 'Hi {{first_name}}, here is the overview.\nThanks, Emmanuel' };
+  let r = await call('POST', '/contacts', { phone: '415-555-0188', first_name: 'Benjamin', last_name: 'Harris' });
+  const cid = r.data.id || r.data.contact?.id;
+  r = await call('POST', '/email/draft', { ...draft, contact_id: cid });
+  t('email not set up: the hub says which secrets to add and does nothing', r.status === 400 && /EMAIL_USER/.test(r.data.error) && /EMAIL_PASSWORD/.test(r.data.error), r);
+  r = await call('GET', '/email/status');
+  t('email status says not ready and never sends', r.data.ready === false && r.data.sends_email === false, r.data);
+  be.env.EMAIL_USER = 'deals@mydomain.com'; be.env.EMAIL_PASSWORD = 'PASS-SECRET-9'; be.env.__connect = fakeServer('ok');
+  r = await call('GET', '/status');
+  t('email secrets stay on the Worker: the status shows ready and never the address or password', r.data.email_ready === true && !JSON.stringify(r.data).includes('PASS-SECRET-9') && !JSON.stringify(r.data).includes('deals@mydomain.com'), r.data);
+  r = await call('GET', '/email/status');
+  t('email secrets stay on the Worker: the mailbox shows masked', r.data.ready === true && r.data.mailbox === 'de***@mydomain.com' && !JSON.stringify(r.data).includes('PASS-SECRET-9'), r.data);
+  const tg0 = be.tgLog.length;
+  r = await call('POST', '/email/draft', { ...draft, contact_id: cid });
+  const raw = saved[0] || '';
+  const bodyB64 = (raw.split('\r\n\r\n')[1] || '').replace(/\s+/g, '');
+  t('emails are only ever drafted: LOGIN, APPEND into Drafts as a draft, LOGOUT and nothing else', r.status === 200 && r.data.sent === false && imapLog.length === 3 && imapLog[0] === 'a1 LOGIN <hidden>' && /^a2 APPEND "Drafts" \(\\Draft \\Seen\) \{\d+\}$/.test(imapLog[1]) && imapLog[2] === 'a3 LOGOUT', { r, imapLog });
+  t('emails are only ever drafted: only the secure IMAP port is used, never a mail-sending port', conns.length === 1 && conns[0].port === 993 && conns[0].hostname === 'mail.privateemail.com' && conns[0].secureTransport === 'on', conns);
+  t('the email draft is addressed to the buyer, carries the subject and fills in the first name', /To: <ben@broadstreetcre\.com>/.test(raw) && /Subject: Aynor, SC: 88 homesites/.test(raw) && /From: .*<deals@mydomain\.com>/.test(raw) && new TextDecoder().decode(Uint8Array.from(atob(bodyB64), (c) => c.charCodeAt(0))).startsWith('Hi Benjamin, here is the overview.'), raw);
+  t('telegram tells you when an email draft is ready and says you press Send yourself', be.tgLog.length === tg0 + 1 && /Email draft ready for Benjamin Harris/.test(be.tgLog.at(-1).text) && /never sends email/.test(be.tgLog.at(-1).text) && !be.tgLog.at(-1).text.includes('PASS-SECRET-9'), be.tgLog.at(-1));
+  r = await call('POST', '/email/draft', { ...draft, contact_id: cid });
+  t('the same email draft twice is refused', r.status === 409 && imapLog.length === 3, r);
+  r = await call('GET', '/email/drafts');
+  t('every email draft is listed with who it was for', r.data.length === 1 && r.data[0].to_addr === 'ben@broadstreetcre.com' && r.data[0].first_name === 'Benjamin', r.data);
+  be.env.__connect = fakeServer('badlogin');
+  r = await call('POST', '/email/draft', { ...draft, subject: 'Another one', contact_id: cid });
+  t('a refused mailbox login is explained and the password is never shown', r.status === 400 && /refused the login/.test(r.data.error) && !JSON.stringify(r).includes('PASS-SECRET-9'), r);
+  r = await call('POST', '/email/draft', { ...draft, to: 'not an email', subject: 'x2' });
+  t('an email draft needs a real address', r.status === 400 && /email address/.test(r.data.error), r);
+  const injected = worker.__test.buildEmail({ from: 'deals@mydomain.com', fromName: 'Em"m\r\nBcc: x@y.com', to: 'ben@x.com\r\nBcc: z@y.com', subject: 'Hi\r\nBcc: x@y.com', body: 'ok' });
+  t('email header injection: line breaks in the address, name or subject never add a header', !/\r\nBcc:/i.test(injected) && injected.split('\r\n\r\n')[0].split('\r\n').length === 9, injected);
+  t('email subject with accents is encoded for the mail server', /Subject: =\?UTF-8\?B\?/.test(worker.__test.buildEmail({ from: 'a@b.com', to: 'c@d.com', subject: 'Terreno en Aynor ñ', body: 'x' })), '');
+  be.env.__connect = fakeServer('ok');
+  const n1 = be.tgLog.length;
+  const hook = await be.webhook('/hook/sms', { From: '+14155550188', Body: 'Sure. Send to ben@broadstreetcre.com', MessageSid: 'SMem1' });
+  t('telegram says when a buyer gives an email address and that the email is only drafted', hook.status === 200 && be.tgLog.length === n1 + 1 && /They gave an email address \(ben@broadstreetcre\.com\)/.test(be.tgLog.at(-1).text) && /never sent for you/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+}
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

@@ -91,6 +91,10 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS deal_proposals (
     id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, contact_id INTEGER NOT NULL, nudge_id INTEGER NOT NULL DEFAULT 0, intent TEXT NOT NULL, reply TEXT NOT NULL DEFAULT '', draft TEXT NOT NULL DEFAULT '',
     hold_until INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL DEFAULT 0)`,
+  // every email the hub put in your mailbox's Drafts folder (it only drafts: nothing here was ever sent by the hub)
+  `CREATE TABLE IF NOT EXISTS email_drafts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL DEFAULT 0, deal_id INTEGER NOT NULL DEFAULT 0, to_addr TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL)`,
   // one row per DeepSeek call (tokens it reported), so the Usage page can show what it really cost
   `CREATE TABLE IF NOT EXISTS ai_usage (
     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, model TEXT NOT NULL DEFAULT '', prompt_tokens INTEGER NOT NULL DEFAULT 0, completion_tokens INTEGER NOT NULL DEFAULT 0)`,
@@ -393,6 +397,55 @@ async function sw(env, method, path, params) {
   }
   return data;
 }
+
+/* ---------- Email drafts (PrivateEmail or any IMAP mailbox): DRAFTS ONLY, the hub never sends an email ---------- */
+// Secrets on the Worker (you add them in Cloudflare, nobody types them in the hub): EMAIL_USER (the full address) and EMAIL_PASSWORD. Optional variables: EMAIL_IMAP_HOST (default mail.privateemail.com), EMAIL_DRAFTS_FOLDER (default Drafts).
+// There is no SMTP code anywhere: the only mail-server commands are LOGIN, APPEND (into Drafts) and LOGOUT, on the secure IMAP port 993. You read the draft in your mailbox and press Send yourself.
+const emailReady = (env) => !!(env.EMAIL_USER && env.EMAIL_PASSWORD);
+const EMAIL_FIND = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/;
+const findEmail = (text) => (String(text || '').match(EMAIL_FIND) || [''])[0];
+const EMAIL_OK = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+const toB64 = (u8) => { let bin = ''; for (let i = 0; i < u8.length; i += 0x8000) bin += String.fromCharCode(...u8.subarray(i, i + 0x8000)); return btoa(bin); };
+const mimeHeader = (v) => (/^[\x20-\x7e]*$/.test(v) ? v : `=?UTF-8?B?${toB64(new TextEncoder().encode(v))}?=`);
+/** The email as the mail server wants it (CRLF lines, UTF-8 body in base64). Line breaks in the address, name or subject are removed so nothing can add a header. */
+function buildEmail({ from, fromName, to, subject, body, now = Date.now() }) {
+  const clean = (v) => String(v || '').replace(/[\r\n]+/g, ' ').trim();
+  const text = String(body || '').replace(/\r?\n/g, '\r\n');
+  const b64 = toB64(new TextEncoder().encode(text)).replace(/(.{76})/g, '$1\r\n');
+  const name = clean(fromName).replace(/["\\]/g, '');
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (x) => x.toString(16).padStart(2, '0')).join('');
+  return [`From: ${name ? `"${mimeHeader(name)}" ` : ''}<${clean(from)}>`, `To: <${clean(to)}>`, `Subject: ${mimeHeader(clean(subject))}`, `Date: ${new Date(now).toUTCString().replace('GMT', '+0000')}`,
+    `Message-ID: <${id}@${clean(from).split('@')[1] || 'outreach-hub'}>`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', 'X-Outreach-Hub: draft', '', b64, ''].join('\r\n');
+}
+/** Puts one message in the Drafts folder over IMAP (port 993, TLS). Never sends it. env.__connect is only for the tests. Errors never contain the password. */
+async function imapAppendDraft(env, raw) {
+  const q = (v) => { if (/[^\x20-\x7e]/.test(v)) throw new ApiError(400, 'The mailbox name or password has a character the mail server cannot take here. Use plain letters, numbers and symbols.'); return '"' + v.replace(/(["\\])/g, '\\$1') + '"'; };
+  const connect = env.__connect || (await import('cloudflare:sockets')).connect;
+  const sock = connect({ hostname: env.EMAIL_IMAP_HOST || 'mail.privateemail.com', port: 993 }, { secureTransport: 'on', allowHalfOpen: false });
+  const reader = sock.readable.getReader(), writer = sock.writable.getWriter(), dec = new TextDecoder(), enc = new TextEncoder();
+  let buf = '';
+  const wait = (ok) => Promise.race([(async () => { while (!ok(buf)) { const { value, done } = await reader.read(); if (done) throw new ApiError(502, 'The mail server closed the connection.'); buf += dec.decode(value, { stream: true }); } const got = buf; buf = ''; return got; })(),
+    new Promise((_, no) => setTimeout(() => no(new ApiError(504, 'The mail server did not answer in time.')), 15000))]);
+  const tagged = (tag) => (b) => new RegExp(`(^|\\r\\n)${tag} (OK|NO|BAD)`).test(b);
+  const send = (x) => writer.write(typeof x === 'string' ? enc.encode(x) : x);
+  const folder = env.EMAIL_DRAFTS_FOLDER || 'Drafts', bytes = enc.encode(raw);
+  try {
+    await wait((b) => /\r\n/.test(b));                                               // the greeting
+    await send(`a1 LOGIN ${q(env.EMAIL_USER)} ${q(env.EMAIL_PASSWORD)}\r\n`);
+    if (!/(^|\r\n)a1 OK/.test(await wait(tagged('a1')))) throw new ApiError(400, 'The mail server refused the login. Check the EMAIL_USER and EMAIL_PASSWORD secrets on your Worker.');
+    await send(`a2 APPEND ${q(folder)} (\\Draft \\Seen) {${bytes.length}}\r\n`);
+    const go = await wait((b) => /^\+/m.test(b) || tagged('a2')(b));
+    if (!/^\+/m.test(go)) throw new ApiError(400, `The mail server would not take a draft in the folder "${folder}". Set EMAIL_DRAFTS_FOLDER to the exact name of your Drafts folder.`);
+    await send(bytes); await send('\r\n');
+    if (!/(^|\r\n)a2 OK/.test(await wait(tagged('a2')))) throw new ApiError(502, 'The mail server did not save the draft.');
+    await send('a3 LOGOUT\r\n').catch(() => {});
+    return { ok: true, folder };
+  } finally {
+    try { await writer.close(); } catch { /* already closed */ }
+    try { sock.close?.(); } catch { /* already closed */ }
+  }
+}
+const maskEmail = (e) => { const [u, d] = String(e || '').split('@'); return u ? `${u.slice(0, 2)}${'*'.repeat(Math.max(1, Math.min(6, u.length - 2)))}@${d || ''}` : ''; };
 
 /* ---------- Telegram alerts ---------- */
 const telegramReady = (env) => !!(env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID);
@@ -911,7 +964,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate },
+  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1092,6 +1145,8 @@ async function webhook(request, env, url, ctx) {
       if (Number(res[3]?.meta?.changes || 0)) { const tp = await proposeTouchReply(env, c, body, s).catch((e) => { console.error('proposal', e?.message); return null; }); if (tp) { touchItem = tp; acts.push('Read their reply to the follow-up and sent you a message about it.'); } }
     }
     deal ||= await lastDealOf(env, c.id).catch(() => null);
+    const askedEmail = emailReady(env) ? findEmail(body) : '';
+    if (askedEmail) acts.push(`They gave an email address (${askedEmail}). Ask Claude to prepare the email: it goes into your Drafts folder and is never sent for you.`);
     if (!acts.length) acts.push('Nothing automatic. It is unread in your Inbox for you to answer.');
     const items = [];
     if (s.tg_texts) {
@@ -2178,8 +2233,31 @@ const ROUTES = [
       sms_ready: !!(s.from_number || s.messaging_service_sid),
       voice_ready: !!(s.from_number && s.agent_phone),
       telegram_ready: telegramReady(env),
+      email_ready: emailReady(env),
       origin, settings: publicSettings(s),
     };
+  }],
+
+  // Email drafts: the hub saves an email in your mailbox's Drafts folder and tells you on Telegram. It never sends one.
+  ['GET', /^\/email\/status$/, async ({ env }) => ({ ready: emailReady(env), mailbox: maskEmail(env.EMAIL_USER), host: env.EMAIL_IMAP_HOST || 'mail.privateemail.com', folder: env.EMAIL_DRAFTS_FOLDER || 'Drafts', sends_email: false,
+    recent: (await first(env, 'SELECT count(*) AS n FROM email_drafts WHERE created_at > ?', Date.now() - 7 * 86400000)).n })],
+  ['GET', /^\/email\/drafts$/, async ({ env }) => all(env, 'SELECT d.id, d.contact_id, d.deal_id, d.to_addr, d.subject, d.created_at, c.first_name, c.last_name FROM email_drafts d LEFT JOIN contacts c ON c.id = d.contact_id ORDER BY d.id DESC LIMIT 50')],
+  ['POST', /^\/email\/draft$/, async ({ env, body }) => {
+    if (!emailReady(env)) throw new ApiError(400, 'Add EMAIL_USER and EMAIL_PASSWORD as secrets on your Worker first (Cloudflare, your Worker, Settings, Variables and Secrets).');
+    const c = body.contact_id ? need(await first(env, 'SELECT * FROM contacts WHERE id = ?', Number(body.contact_id)), 'Contact not found') : null;
+    const deal = body.deal ? need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(body.deal)), 'Deal not found') : null;
+    const to = String(body.to || c?.email || '').trim();
+    if (!EMAIL_OK.test(to)) throw new ApiError(400, 'Give the email address the buyer asked us to use.');
+    const subject = String(body.subject || '').trim().slice(0, 200), text = String(body.body || '').trim();
+    if (!subject || !text) throw new ApiError(400, 'The draft needs a subject and a message.');
+    if (await first(env, 'SELECT 1 AS x FROM email_drafts WHERE to_addr = ? AND subject = ? AND created_at > ?', to.toLowerCase(), subject, Date.now() - 600000)) throw new ApiError(409, 'This draft is already in your Drafts folder.');
+    const s = await getSettings(env);
+    const filled = text.replace(/\{\{first_name\}\}/g, c?.first_name || 'there');
+    const done = await imapAppendDraft(env, buildEmail({ from: env.EMAIL_USER, fromName: [s.sender_name, s.company_name && `(${s.company_name})`].filter(Boolean).join(' '), to, subject, body: filled }));
+    await run(env, 'INSERT INTO email_drafts(contact_id, deal_id, to_addr, subject, created_at) VALUES(?, ?, ?, ?, ?)', c?.id || 0, deal?.id || 0, to.toLowerCase(), subject, Date.now());
+    const who = c ? whoIs(c, c.phone) : to;
+    const tg = await sendTelegram(env, `\u2709\uFE0F Email draft ready for ${who} <${to}>${deal ? `\n\u{1F4C1} About: ${dealShort(deal)}` : ''}\nSubject: ${subject}\n\nIt is in the ${done.folder} folder of ${maskEmail(env.EMAIL_USER)}. The hub never sends email: open it, read it and press Send yourself.`, undefined, c ? `inbox?c=${c.id}` : 'inbox');
+    return { ok: true, folder: done.folder, to, subject, sent: false, telegram: tg.ok };
   }],
 
   ['GET', /^\/registration$/, async ({ env }) => registrationStatus(env, await getSettings(env))],

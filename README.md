@@ -253,3 +253,13 @@ Every rule the hub follows is in [RULEBOOK.md](RULEBOOK.md). The test page check
 **Acquisitions button (Inbox).** In a conversation, the **Acquisitions** button next to Snippets opens your text to a listing agent about a property you found. It fills in the realtor's first name from the contact and asks for the buyer entity, generalized buy box, property address, deal structure and buyer credentials (all but the address are remembered on this device). It shows how the text will read, then puts it in the text box. Nothing is sent until you press Send. On the Contacts page each row has an **Acquisitions** button (opens that person's conversation with this text ready to fill in) and a **Dispositions** button (opens it with your saved deal messages, which fill in the deal's address, numbers and link for a buyer). Neither sends anything.
 
 Every Telegram message from the hub ends with a link that opens Outreach Hub (to that person's conversation when the message is about one).
+
+## Email drafts (PrivateEmail)
+
+For a buyer who asks us to email them deal info. The hub **only drafts**: it saves the email in your mailbox's Drafts folder, tells you on Telegram, and you press Send in PrivateEmail yourself. It has no way to send an email and is not for blasts (rule H35).
+
+1. In Cloudflare, open your Worker, Settings, Variables and Secrets, and add two **secrets**: `EMAIL_USER` (the full address) and `EMAIL_PASSWORD`. Nobody types them in the hub or in chat. Optional variables: `EMAIL_IMAP_HOST` (default `mail.privateemail.com`) and `EMAIL_DRAFTS_FOLDER` (default `Drafts`).
+2. Paste the new `worker/src/index.js` and press Deploy (see RULEBOOK.md, Deploying).
+3. `GET /api/email/status` says whether it is ready (the address is shown masked). `POST /api/email/draft` with `{contact_id, deal, to, subject, body}` makes a draft; `GET /api/email/drafts` lists them.
+4. When a buyer's text contains an email address, the Telegram alert says so, so you can ask Claude for the draft.
+
