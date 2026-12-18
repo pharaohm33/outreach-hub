@@ -263,3 +263,17 @@ For a buyer who asks us to email them deal info. The hub **only drafts**: it sav
 3. `GET /api/email/status` says whether it is ready (the address is shown masked). `POST /api/email/draft` with `{contact_id, deal, to, subject, body}` makes a draft; `GET /api/email/drafts` lists them.
 4. When a buyer's text contains an email address, the Telegram alert says so, so you can ask Claude for the draft.
 
+
+## Email page
+
+**Email** in the menu (under More on a phone) shows whether the PrivateEmail mailbox is connected (address masked), the drafts the hub saved, and a button that opens the mailbox. The hub never sends email: you read the draft in the mailbox and press Send (rulebook H35, H40).
+
+## Daily deal check
+
+When a deal's texts are about to go out and today's check is missing, the hub asks the browser agent on your Mac to open the deal's InvestorLift source link (read-only) and waits up to 10 minutes. The agent checks in with the hub about once a minute (`POST /api/agent/ping`) and reports each deal (`POST /api/deals/<id>/check`).
+
+- Still available: that day's texts go out.
+- Gone: the deal's running campaigns are paused, its follow-ups held, and Telegram tells you. **It is still available** on the deal page lifts the hold after you looked yourself.
+- Your Mac is off, or the agent cannot read the listing: the texts go on **with caution** and Telegram tells you once a day per deal that it was not checked today.
+
+Rulebook H39. The Worker needs to be redeployed for this to apply.

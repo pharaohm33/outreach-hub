@@ -162,6 +162,7 @@ const COLUMNS = [
   ['deals', 'city', "TEXT NOT NULL DEFAULT ''"], ['deals', 'state', "TEXT NOT NULL DEFAULT ''"], ['deals', 'county', "TEXT NOT NULL DEFAULT ''"],
   ['deals', 'arv', 'REAL NOT NULL DEFAULT 0'], ['deals', 'rehab', 'REAL NOT NULL DEFAULT 0'], ['deals', 'photos', 'INTEGER NOT NULL DEFAULT 0'], // after-repair value, rehab estimate, how many photos the site has
   ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"], ['deals', 'offer_deadline', "TEXT NOT NULL DEFAULT ''"], ['deals', 'closed_at', 'INTEGER NOT NULL DEFAULT 0'], // when the deal went dead (closed or off the market); 0 while it is live
+  ['deals', 'available', 'INTEGER NOT NULL DEFAULT 1'], ['deals', 'checked_on', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_note', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_alert_on', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_asked_at', 'INTEGER NOT NULL DEFAULT 0'], ['deals', 'tried_on', "TEXT NOT NULL DEFAULT ''"],   // the daily deal check (H39): 0 = reported gone, the day (where the deal is) it was last verified, what the check said, the day we last warned that it was missing, when we last asked the browser agent, the day the agent last tried
    // offer deadline as yyyy-mm-dd, from the deal page
   
   // the last property a buyer bought (from a skip-traced list): where, what and for how much
@@ -174,7 +175,7 @@ const COLUMNS = [
 const OLD_FOLLOWUP_TEMPLATE = 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{extras}}\nFull details: {{link}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested.';
 
 const DEFAULTS = {
-  from_number: '', messaging_service_sid: '', agent_phone: '',
+  from_number: '', messaging_service_sid: '', agent_phone: '', agent_seen_at: 0,   // agent_seen_at: when the browser agent on your Mac last checked in (H39)
   // No time restriction until you turn it on in Settings.
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
   deal_hours: true, deal_window_start: 420, deal_window_end: 1230, // deal texts only go out 7:00am-8:30pm in the deal's own local time (minutes after midnight); the rest wait for the next morning. Turn off with deal_hours
@@ -202,7 +203,7 @@ const DEFAULTS = {
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
 const SETTING_TYPES = {
-  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
+  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', agent_seen_at: 'int', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
   sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
@@ -295,6 +296,44 @@ function closedStates(s, now = new Date()) {
   if (s.deal_hours === false || s.deal_hours === 0) return [];
   return Object.keys(STATE_TZ).filter((st) => { const w = dealWindow(s, { state: st }, now); return w.known && !w.open; });
 }
+
+/** The calendar day (yyyy-mm-dd) where the deal is (Eastern when we cannot place its state). */
+function dayIn(tz, now = new Date()) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz || 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now).map((x) => [x.type, x.value]));
+  return `${p.year}-${p.month}-${p.day}`;
+}
+/** The daily deal check (H39). Before a deal's texts go out for the day, the hub asks the browser agent on your Mac to check the deal's source listing. The agent checks in with the hub about once a minute
+ *  (POST /agent/ping), so the hub knows if your Mac is on. Returns the ids of deals whose texts must wait now:
+ *   - a deal reported gone waits for good (until you say it is still available);
+ *   - a deal not checked today waits while the agent is on and still working on it (up to 10 minutes);
+ *   - a deal the agent cannot check (Mac off, agent not answering, page unreadable) does NOT wait: the texts go on "with caution" and you are told in Telegram, once a day per deal. */
+const AGENT_ALIVE_MS = 3 * 60000, CHECK_WAIT_MS = 10 * 60000;
+const askedToday = (d, now) => !!d.check_asked_at && dayIn(dealTz(d), new Date(d.check_asked_at)) === dayIn(dealTz(d), now);
+async function checkGate(env, ids, now = new Date()) {
+  const hold = [];
+  if (!ids.length) return hold;
+  const s = await getSettings(env), t = now.getTime(), alive = t - Number(s.agent_seen_at || 0) < AGENT_ALIVE_MS;
+  for (const d of await all(env, `SELECT * FROM deals WHERE id IN (${ids.map(() => '?').join(',')})`, ...ids)) {
+    const day = dayIn(dealTz(d), now);
+    if (Number(d.available) === 0) { hold.push(d.id); continue; }
+    if (d.checked_on === day) continue;
+    const asked = askedToday(d, now);
+    if (alive && d.tried_on !== day && (!asked || t - d.check_asked_at < CHECK_WAIT_MS)) {
+      if (!asked) await run(env, 'UPDATE deals SET check_asked_at = ? WHERE id = ?', t, d.id);
+      hold.push(d.id);
+      continue;
+    }
+    if (d.check_alert_on !== day && telegramReady(env)) {
+      await run(env, 'UPDATE deals SET check_alert_on = ? WHERE id = ?', day, d.id);
+      const why = !alive ? 'Your Mac looks off: the browser agent has not checked in, so' : d.tried_on === day ? `The browser agent could not read its listing (${d.check_note || 'no reason given'}), so` : 'The browser agent is on but did not finish in time, so';
+      await sendTelegram(env, `\u{1F4BB} ${why} I could not check today that ${dealShort(d)} is still available. Its texts are going out anyway: proceed with caution.\n\nWhen your Mac is on, run ./run.sh hub check to check it now. If the deal is gone, the hub pauses it then.`, undefined, 'deals');
+    }
+  }
+  return hold;
+}
+/** Deals whose texts are due right now (a running campaign's queued text, or a due follow-up). */
+const dealsDueNow = async (env, t) => (await all(env, `SELECT DISTINCT ca.deal_id AS id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.status = 'queued' AND m.send_at <= ? AND ca.status = 'running' AND ca.deal_id IS NOT NULL
+  UNION SELECT DISTINCT deal_id FROM deal_nudges WHERE status = 'active' AND due_at <= ?`, t, t)).map((r) => r.id);
 
 /** The time where a deal is, for showing next to it: { local_now: '9:19pm', tz_name: 'Eastern', open, window_text, opens } or null when the deal has no state we can place. Present even when you turned the texting-hours rule off (then `rule` is false). */
 function dealTime(s, deal, now = new Date()) {
@@ -772,14 +811,17 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
   // A deal's texts only go out inside the deal's own hours (its state's local time); outside them they stay queued and go out the next morning.
   const closed = closedStates(s);
   await respaceLate(env, now, closed);
-  const holdDeal = closed.length ? ` AND NOT EXISTS (SELECT 1 FROM deals dd WHERE dd.id = ca.deal_id AND UPPER(TRIM(dd.state)) IN (${closed.map(() => '?').join(',')}))` : '';
+  let holdDeal = closed.length ? ` AND NOT EXISTS (SELECT 1 FROM deals dd WHERE dd.id = ca.deal_id AND UPPER(TRIM(dd.state)) IN (${closed.map(() => '?').join(',')}))` : '';
+  const unchecked = await checkGate(env, await dealsDueNow(env, now), new Date(now));   // the daily deal check (H39): a deal that is gone, or being checked right now, texts nobody
+  for (const g of await all(env, 'SELECT id FROM deals WHERE available = 0')) if (!unchecked.includes(g.id)) unchecked.push(g.id);
+  if (unchecked.length) holdDeal += ` AND (ca.deal_id IS NULL OR ca.deal_id NOT IN (${unchecked.map(() => '?').join(',')}))`;
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
       LEFT JOIN campaigns ca ON ca.id = m.campaign_id
       WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number' AND (ca.id IS NULL OR ca.status = 'running')${holdDeal}
         AND NOT (m.step > 0 AND EXISTS (SELECT 1 FROM messages p WHERE p.campaign_id = m.campaign_id AND p.contact_id = m.contact_id AND p.step < m.step AND p.status IN ('failed', 'undelivered', 'cancelled')))
       ORDER BY m.send_at, m.id LIMIT ?)
-      RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, n).all()).results;
+      RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, ...unchecked, n).all()).results;
   let sent = 0, failed = 0;
   if (claimed.length) {
     claimed.sort((a, b) => a.send_at - b.send_at || a.id - b.id);
@@ -964,7 +1006,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail },
+  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1803,12 +1845,14 @@ async function runNudges(env, ctx, limit = 3) {
   const now = Date.now(), out = { queued: 0, drafted: 0, stopped: 0, waiting: 0 };
   const due = await all(env, `SELECT n.* FROM deal_nudges n JOIN deals d ON d.id = n.deal_id WHERE n.status = 'active' AND n.due_at <= ? AND d.status = 'active' ORDER BY n.due_at, n.id LIMIT 40`, now);
   if (!due.length) return out;
-  const s = await getSettings(env), items = [], total = nudgeSteps(s).length, deals = new Map();
+  const s = await getSettings(env), items = [], total = nudgeSteps(s).length, deals = new Map(), gate = new Map();
   for (const n of due) {
     if (out.queued + out.drafted >= limit) { out.waiting++; continue; }
     if (!deals.has(n.deal_id)) deals.set(n.deal_id, await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id));
     const deal = deals.get(n.deal_id), mode = dealMode(deal, s), w = dealWindow(s, deal);
     if (mode === 'off') continue;
+    if (!gate.has(deal.id)) gate.set(deal.id, (await checkGate(env, [deal.id])).length > 0);
+    if (gate.get(deal.id)) { out.waiting++; continue; }      // the daily deal check (H39): gone, or being checked right now
     if (!inWindow(s) || (w.on && w.known && !w.open)) { out.waiting++; continue; }      // outside texting hours: it waits for the next morning
     if (/^\d{4}-\d{2}-\d{2}$/.test(deal.offer_deadline || '') && now > Date.parse(deal.offer_deadline + 'T23:59:00Z')) { await run(env, "UPDATE deal_nudges SET status = 'done', note = 'The offer deadline passed.' WHERE id = ?", n.id); out.stopped++; continue; }
     const chk = await nudgeCheck(env, n);
@@ -1875,6 +1919,7 @@ async function nudgeActionInner(env, n, id, action, text, how) {
   if (action === 'skip') return { done: await advanceNudge(env, n, deal, s) };
   if (n.status !== 'draft') return { done: false };   // only a waiting draft can be approved: a stale button must not send the next text
   if (/^\d{4}-\d{2}-\d{2}$/.test(deal.offer_deadline || '') && !deadlineInfo(deal, s)) { await run(env, "UPDATE deal_nudges SET status = 'done', draft = '', note = 'The offer deadline passed.' WHERE id = ?", id); throw new ApiError(400, 'The offer deadline has passed. Nothing was sent.'); }
+  if (Number(deal.available) === 0) throw new ApiError(400, 'The deal was reported as no longer available. Nothing was sent.');   // H39
   const chk = await nudgeCheck(env, n);
   if (chk.stop) { await stopNudge(env, id, chk.stop); throw new ApiError(400, chk.stop + ' Nothing was sent.'); }
   // The draft may be hours old ("tomorrow" is no longer tomorrow): unless you edited it, it is written again from today's facts.
@@ -2560,6 +2605,37 @@ const ROUTES = [
     return first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0]));
   }],
   // The follow-up schedule for interested buyers on one deal: its mode, texts, who is on it, and who would start if you turn it on.
+  // The daily deal check (H39). The browser agent on your Mac checks in here about once a minute; the answer lists the deals it is asked to check now (their texts are due and today's check is missing).
+  ['POST', /^\/agent\/ping$/, async ({ env }) => {
+    const now = Date.now();
+    await saveSettings(env, { agent_seen_at: now });
+    const pending = (await all(env, "SELECT * FROM deals WHERE status = 'active' AND available != 0 AND check_asked_at > ?", now - 30 * 60000))
+      .filter((d) => d.checked_on !== dayIn(dealTz(d)) && d.tried_on !== dayIn(dealTz(d)) && askedToday(d, new Date()))
+      .map((d) => ({ id: d.id, name: d.name, smb_id: d.smb_id }));
+    return { ok: true, pending };
+  }],
+  // The agent's report on one deal: true = still available, false = gone (running campaigns are paused, follow-ups held, you are told), null = it could not tell (nothing is paused; the deal's texts go on with caution and you are told).
+  ['POST', /^\/deals\/(\d+)\/check$/, async ({ env, args, body }) => {
+    const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
+    const avail = body.available;
+    if (avail !== true && avail !== false && avail !== null) throw new ApiError(400, 'Say true (still available), false (gone) or null (could not tell).');
+    const note = String(body.note || '').trim().slice(0, 300), day = dayIn(dealTz(deal));
+    const paused = [];
+    if (avail === true) await run(env, 'UPDATE deals SET available = 1, checked_on = ?, tried_on = ?, check_note = ? WHERE id = ?', day, day, note, deal.id);
+    else if (avail === null) await run(env, 'UPDATE deals SET tried_on = ?, check_note = ? WHERE id = ?', day, note, deal.id);
+    else {
+      for (const c of await all(env, "SELECT id, name FROM campaigns WHERE deal_id = ? AND status = 'running'", deal.id)) {
+        await run(env, "UPDATE campaigns SET status = 'paused' WHERE id = ? AND status = 'running'", c.id);
+        paused.push(c.name);
+      }
+      await run(env, 'UPDATE deals SET available = 0, checked_on = ?, tried_on = ?, check_note = ? WHERE id = ?', day, day, note, deal.id);
+    }
+    let tg = null;
+    if (avail === false && (Number(deal.available) !== 0 || paused.length)) {
+      tg = (await sendTelegram(env, `\u{1F6D1} ${dealShort(deal)} is no longer available on its source listing${note ? ` (${note})` : ''}.\n\n${paused.length ? `Paused: ${paused.join(', ')}.` : 'No campaign was running.'} Follow-up texts for it are on hold. Nothing more goes out for this deal.\nIf it is still available, open the deal in the hub and press "It is still available".`, undefined, 'deals')).ok;
+    }
+    return { ok: true, available: avail, checked_on: day, paused, telegram: tg };
+  }],
   ['GET', /^\/deals\/(\d+)\/nudges$/, async ({ env, args }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'), s = await getSettings(env), steps = nudgeSteps(s);
     const rows = await all(env, `SELECT n.id, n.contact_id, n.step, n.due_at, n.status, n.draft, n.note, n.last_sent_at, n.sent_how, n.sent_n, c.first_name, c.last_name, c.phone FROM deal_nudges n JOIN contacts c ON c.id = n.contact_id

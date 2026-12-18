@@ -57,6 +57,17 @@ async function openDeal(id) {
   renderDeal();
 }
 
+/** The daily deal check (rulebook H39): the browser agent opens the deal's source listing once a day. A deal reported gone is on hold until you say it is still available. */
+function availabilityHtml(d) {
+  if (Number(d.available) === 0) {
+    return `<div class="alert bad" style="margin-top:10px"><strong>No longer available</strong>${d.check_note ? ': ' + esc(d.check_note) : ''}. Its campaigns are paused and its follow-ups are on hold.
+      <button class="btn sm" data-act="avail" style="margin-left:8px">It is still available</button></div>`;
+  }
+  if (d.tried_on && d.tried_on === d.checked_on) return `<div class="muted small" style="margin-top:6px">Availability checked ${esc(d.checked_on)} (once a day, before texts go out).</div>`;
+  return d.tried_on ? `<div class="muted small" style="margin-top:6px">The daily availability check could not read this listing on ${esc(d.tried_on)}${d.check_note ? ' (' + esc(d.check_note) + ')' : ''}. Texts continue: proceed with caution.</div>`
+    : d.checked_on ? `<div class="muted small" style="margin-top:6px">Last verified available ${esc(d.checked_on)}.</div>` : '';
+}
+
 /** Where each buyer stands on one deal, in the order a buyer moves through it. */
 const STAGES = { not_texted: 'Not texted yet', texted: 'Texted', replied: 'Replied', waiting: 'Needs your OK', details_sent: 'Details sent', said_no: 'Said no', no_texts: 'No texts' };
 function renderDeal() {
@@ -73,6 +84,7 @@ function renderDeal() {
     <div class="card" style="margin-bottom:12px"><h2 style="margin:0">${esc(d.name)} ${d.status === 'active' ? '' : '<span class="badge">Closed</span>'}</h2>
       ${d.notes ? `<div class="muted" style="margin-top:6px;white-space:pre-wrap">${esc(d.notes)}</div>` : ''}${numbersHtml(d)}
       <div class="small" style="margin-top:8px">${propertyLine(d)}</div>
+      ${availabilityHtml(d)}
       <div class="muted small" style="margin-top:8px">${all.length} buyer${all.length === 1 ? '' : 's'}${summary ? ' &middot; ' + summary : ''}</div>
       <div class="row" style="margin-top:8px;flex-wrap:wrap;gap:6px"><span class="muted small">Track:</span>${Object.keys(STAGES).filter((k) => st.funnel[k]).map((k) => `<button class="btn sm ${st.stage === k ? 'primary' : ''}" data-act="stage" data-stage="${k}">${STAGES[k]} ${st.funnel[k]}</button>`).join('')}${st.stage ? '<button class="btn sm" data-act="stage" data-stage="">Show all</button>' : ''}</div>
       <div class="row" style="margin-top:12px"><button class="btn primary sm" data-act="matches">Find likely buyers</button><button class="btn sm" data-act="details">Property details</button>
@@ -169,6 +181,12 @@ async function onClick(e) {
       } }] });
     } else if (act === 'matches') await showMatches();
     else if (act === 'text-all') ctx.go(`#/campaigns?deal=${st.deal.id}`);
+    else if (act === 'avail') {
+      if (await confirmDialog('Is this deal still available?', 'Only press this if you checked the source listing yourself. Its texts can go out again after today\'s check; campaigns that were paused stay paused until you resume them.', 'It is still available')) {
+        await post(`/deals/${st.deal.id}/check`, { available: true, note: 'You confirmed it is still available.' });
+        await openDeal(st.deal.id); toast('Marked available. Resume its campaign when you are ready.');
+      }
+    }
     else if (act === 'toggle') { await put(`/deals/${st.deal.id}`, { status: st.deal.status === 'active' ? 'closed' : 'active' }); await openDeal(st.deal.id); }
     else if (act === 'delete') {
       if (await confirmDialog('Delete this deal?', 'The buyers stay in your contacts. Only the deal and its roster are removed.', 'Delete', true)) {

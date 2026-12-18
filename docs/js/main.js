@@ -10,6 +10,7 @@ const VIEWS = {
   campaigns: { label: 'SMS Campaigns', load: () => import('./views/campaigns.js') },
   dialer: { label: 'Dialer', load: () => import('./views/dialer.js') },
   voicemails: { label: 'Recordings', load: () => import('./views/voicemails.js') },
+  email: { label: 'Email', load: () => import('./views/email.js') },
   settings: { label: 'Settings', load: () => import('./views/settings.js') },
 };
 
@@ -77,7 +78,7 @@ const ICONS = {
   more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
 };
 const TABS = ['inbox', 'voicemail', 'contacts', 'dialer'];
-const MORE = ['dashboard', 'deals', 'campaigns', 'voicemails', 'settings'];
+const MORE = ['dashboard', 'deals', 'campaigns', 'email', 'voicemails', 'settings'];
 
 function renderTabbar(active) {
   const tab = (k) => `<a href="#/${k}" class="${k === active ? 'active' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg><span>${esc(VIEWS[k].label)}</span>${badge(k, 'b')}</a>`;
