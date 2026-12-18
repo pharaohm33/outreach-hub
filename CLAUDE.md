@@ -20,4 +20,6 @@ Then open http://127.0.0.1:8791/test/worker-test.html. The title must say ALL PA
 - Never commit, push, deploy or restart without the user's OK for that batch. A yes to one batch does not cover the next.
 - Never type or ask for passwords, API keys or tokens. The user adds secrets themselves.
 - Never send texts to buyers without the user confirming.
+- A campaign stays off until the user approves the exact text: the hub starts texting the moment a campaign is created, so show the text, offer to improve it, and create it only after the yes.
+- The start-to-finish buyer outreach steps (Xleads pull, review sheet, text draft, send) are in `~/browser-agent/docs/SOP_BUYER_OUTREACH.md`. A hook in `~/.claude` (installer: `~/browser-agent/claude_setup/`) puts these rules in front of every chat.
 - Deploying the Worker: paste `worker/src/index.js` into the Cloudflare editor and press Deploy (see the Deploying section of RULEBOOK.md). The page goes live on push.
