@@ -158,6 +158,7 @@ const COLUMNS = [
   ['messages', 'tg_told', 'INTEGER NOT NULL DEFAULT 0'],   // a follow-up text whose outcome (sent or failed) Telegram has been told
   ['messages', 'nudge_deal_id', 'INTEGER NOT NULL DEFAULT 0'],   // a touch-point follow-up text: the deal it was about (0 = any other text); kept apart from campaign counts
   ['messages', 'media', "TEXT NOT NULL DEFAULT ''"],        // pictures/videos a buyer texted us (MMS): JSON [{k: token, u: where SignalWire keeps it, t: type}]
+  ['campaigns', 'start_at', 'INTEGER NOT NULL DEFAULT 0'],   // H53: a paused campaign with a start time (epoch ms) is SCHEDULED: the minute job starts it when the time comes
   ['campaigns', 'deal_id', 'INTEGER'], // the deal whose buyers a campaign texts, if any
   ['campaigns', 'from_number', "TEXT NOT NULL DEFAULT ''"], // which of your numbers a campaign sends from ('' = the default number)
   ['contacts', 'sender', "TEXT NOT NULL DEFAULT ''"], // the number of yours this person last texted or was texted from, so replies come from the same number
@@ -1100,6 +1101,7 @@ export default {
     ctx.waitUntil((async () => {
       await ensureSchema(env);
       const tenth = new Date().getUTCMinutes() % 10 === 0;
+      await startDueCampaigns(env, ctx).catch((e) => console.error('scheduled campaigns:', e));   // H53: scheduled campaigns whose time has come start now
       await (tenth ? sweepNudges(env) : Promise.resolve()).catch((e) => console.error('follow-up schedule (sweep):', e));
       await runNudges(env, ctx).catch((e) => console.error('follow-up schedule:', e));   // follow-up schedule texts that are due
       await announceNudgeSends(env, ctx).catch((e) => console.error('follow-up schedule (announce):', e));   // tell you which ones went out, and how they were approved
@@ -1112,6 +1114,20 @@ export default {
   },
 };
 
+/** H53: start every scheduled (paused, with a start time) campaign whose time has come. Its waiting texts are re-spaced by its drip from now, like a manual resume, and you are told on Telegram. */
+async function startDueCampaigns(env, ctx) {
+  const due = await all(env, "SELECT id, name, drip_seconds FROM campaigns WHERE status = 'paused' AND start_at > 0 AND start_at <= ?", Date.now());
+  let started = 0;
+  for (const c of due) {
+    const r = await run(env, "UPDATE campaigns SET status = 'running', start_at = 0 WHERE id = ? AND status = 'paused' AND start_at > 0", c.id);
+    if (!r.meta.changes) continue;
+    started++;
+    if (c.drip_seconds) await run(env, `UPDATE messages SET send_at = ? + (SELECT count(*) FROM messages m2 WHERE m2.campaign_id = messages.campaign_id AND m2.step = 0 AND m2.status = 'queued' AND m2.id < messages.id) * ?
+      WHERE campaign_id = ? AND status = 'queued' AND step = 0`, Date.now(), c.drip_seconds * 1000, c.id);
+    await notify(env, ctx, `▶️ Scheduled campaign started: ${c.name}`, undefined, 'campaigns');
+  }
+  return started;
+}
 async function keepHolidays(env) {
   const s = await getSettings(env), year = Number(dayIn('America/New_York').slice(0, 4));
   let c = null; try { c = s.holiday_dates ? JSON.parse(s.holiday_dates) : null; } catch { c = null; }
@@ -2979,6 +2995,9 @@ const ROUTES = [
       fromNum = want;
     }
     const now = Date.now();
+    const startAt = Number(body.start_at) > 0 ? Math.round(Number(body.start_at)) : 0;   // H53: a start time makes the campaign scheduled (created paused)
+    if (startAt && startAt < now + 60000) throw new ApiError(400, 'Pick a start time in the future.');
+    if (startAt && startAt > now + 365 * 86400000) throw new ApiError(400, 'Pick a start time within the next year.');
     const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400)); // 0 = no drip, send in fast batches
     const withFooter = (b) => addFooter(deal ? fillDeal(b, deal, s, 'follow', { noAddress: true }) : b, s, body.append_footer ?? s.append_footer);   // H46: a touch point goes to buyers who have not answered, so it never gives the street address away
     const followups = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => ({
@@ -2988,8 +3007,8 @@ const ROUTES = [
       if (!fu.body) throw new ApiError(400, 'Every follow-up needs a message.');
       if (!(fu.delay_ms >= 60000) || fu.delay_ms > 90 * 86400000) throw new ApiError(400, 'Follow-up delays must be between 1 minute and 90 days.');
     }
-    const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)',
-      name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`, dealId && `deal:${dealId}`].filter(Boolean).join(' ') || 'all', 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now, fromNum, dealId);
+    const created = await run(env, 'INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id, start_at) VALUES(?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)',
+      name, text, [body.tag && `tag:${body.tag}`, body.status && `status:${body.status}`, dealId && `deal:${dealId}`].filter(Boolean).join(' ') || 'all', startAt ? 'paused' : 'running', drip, followups.length, body.stop_on_reply === false ? 0 : 1, now, fromNum, dealId, startAt);
     const id = created.meta.last_row_id;
     const { where, b: whereB } = audienceWhere({ tag: body.tag, status: body.status, deal: dealId, allowRetext: body.allow_retext === true, exceptCampaign: id });
     const f = { b: whereB };
@@ -3153,15 +3172,26 @@ const ROUTES = [
     if (sets.length) await run(env, `UPDATE campaigns SET ${sets.join(', ')} WHERE id = ?`, ...b, id);
     return { ok: true, queued_texts_updated: requeued };
   }],
+  /* H53: schedule a campaign (pause it until a time you pick) or clear the schedule; body { start_at: epoch ms | 0 } */
+  ['POST', /^\/campaigns\/(\d+)\/schedule$/, async ({ env, args, body }) => {
+    const id = Number(args[0]), c = need(await first(env, 'SELECT id, status FROM campaigns WHERE id = ?', id), 'Campaign not found');
+    if (!['running', 'paused'].includes(c.status)) throw new ApiError(400, 'Only a running or paused campaign can be scheduled.');
+    const at = Math.round(Number(body?.start_at)) || 0, now = Date.now();
+    if (!at) { await run(env, 'UPDATE campaigns SET start_at = 0 WHERE id = ?', id); return { ok: true, start_at: 0, status: c.status }; }   // the schedule is cleared; the campaign stays paused until you resume it
+    if (at < now + 60000) throw new ApiError(400, 'Pick a start time in the future.');
+    if (at > now + 365 * 86400000) throw new ApiError(400, 'Pick a start time within the next year.');
+    await run(env, "UPDATE campaigns SET status = 'paused', start_at = ? WHERE id = ?", at, id);
+    return { ok: true, start_at: at, status: 'paused' };
+  }],
   ['POST', /^\/campaigns\/(\d+)\/(pause|resume|cancel)$/, async ({ env, args }) => {
     const id = Number(args[0]);
     if (args[1] === 'cancel') {
       await env.DB.batch([
         prep(env, "UPDATE messages SET status = 'cancelled' WHERE campaign_id = ? AND status = 'queued'", id),
-        prep(env, "UPDATE campaigns SET status = 'cancelled' WHERE id = ?", id),
+        prep(env, "UPDATE campaigns SET status = 'cancelled', start_at = 0 WHERE id = ?", id),
       ]);
     } else {
-      await run(env, 'UPDATE campaigns SET status = ? WHERE id = ? AND status IN (\'running\', \'paused\')', args[1] === 'pause' ? 'paused' : 'running', id);
+      await run(env, 'UPDATE campaigns SET status = ?, start_at = 0 WHERE id = ? AND status IN (\'running\', \'paused\')', args[1] === 'pause' ? 'paused' : 'running', id);   // pausing or resuming by hand drops a schedule
       if (args[1] === 'resume') {
         // A drip that sat paused is re-spaced from now so the next texts do not all fire at once.
         const ca = await first(env, 'SELECT drip_seconds FROM campaigns WHERE id = ?', id);

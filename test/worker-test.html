@@ -2048,6 +2048,32 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
     const ok = await prev(200000, 300000, 40000), no = await prev(200000, 300000, 50000);   // 240k = 80% shows, 250k = 83% does not
     await call('PUT', `/deals/${phd.id}`, { price: was.price, arv: was.arv, rehab: was.rehab });
     t('ARV 80% rule: the ARV shows only when asking + rehab is at most 80% of it', /ARV: \$300,000/.test(ok.previews[0].text) && /ARV: \$300,000/.test(ok.reply_preview) && !/ARV:/.test(no.previews[0].text) && !/ARV:/.test(no.reply_preview) && /Asking: \$200,000/.test(no.previews[0].text) && no.warnings.some((w) => /ARV is left out/.test(w)) && /at most 80%/.test(row47), { ok, no }); }
+  { const row53 = (book.split('\n').find((l) => /^\| H53 \|/.test(l)) || '');
+    const runCron = async () => { const ps = []; await worker.scheduled({}, be.env, { waitUntil: (p) => ps.push(p) }); await Promise.all(ps); };
+    const camp = async (id) => (await call('GET', '/campaigns')).data.find((c) => c.id === id);
+    const soon = Date.now() + 3 * 86400000;
+    const mk = await call('POST', '/campaigns', { name: 'Scheduled test', body: 'Hi {{first_name}}.', append_footer: false, start_at: soon, drip_seconds: 60 });
+    const c1 = await camp(mk.data.id);
+    const past = await call('POST', '/campaigns', { name: 'Past', body: 'Hi.', start_at: Date.now() - 1000 });
+    const msgs = (id) => be.sdb.exec(`SELECT status, count(*) FROM messages WHERE campaign_id = ${id} GROUP BY status`)[0]?.values || [];
+    const sent0 = (await call('POST', '/sms/process')).data;
+    const still = await camp(mk.data.id);
+    be.sdb.run('UPDATE campaigns SET start_at = ? WHERE id = ?', [Date.now() - 1000, mk.data.id]);   // its time has come
+    await runCron();
+    const started = await camp(mk.data.id);
+    const sch = await call('POST', `/campaigns/${mk.data.id}/schedule`, { start_at: Date.now() + 5 * 86400000 });
+    const again = await camp(mk.data.id);
+    const bad = await call('POST', `/campaigns/${mk.data.id}/schedule`, { start_at: Date.now() - 60000 });
+    await call('POST', `/campaigns/${mk.data.id}/schedule`, { start_at: 0 });
+    const cleared = await camp(mk.data.id);
+    await call('POST', `/campaigns/${mk.data.id}/resume`);
+    await call('POST', `/campaigns/${mk.data.id}/schedule`, { start_at: Date.now() + 86400000 });
+    await call('POST', `/campaigns/${mk.data.id}/resume`);
+    const resumed = await camp(mk.data.id);
+    await call('POST', `/campaigns/${mk.data.id}/cancel`);
+    t('scheduled campaigns: a start time creates the campaign paused with that time, a past time is refused, and nothing is sent before then', mk.status === 200 && c1.status === 'paused' && c1.start_at === Math.round(soon) && past.status === 400 && still.status === 'paused' && /future/.test(JSON.stringify(past.data)), { c1, past: past.status, still });
+    t('scheduled campaigns: when the time comes the minute job starts it, and a time in the past or one in the future is handled by the schedule route', started.status === 'running' && started.start_at === 0 && sch.data.status === 'paused' && again.status === 'paused' && again.start_at > Date.now() && bad.status === 400, { started, sch: sch.data, again, bad: bad.status });
+    t('scheduled campaigns: clearing the schedule leaves it paused, and resuming or cancelling by hand drops a schedule', cleared.status === 'paused' && cleared.start_at === 0 && resumed.status === 'running' && resumed.start_at === 0 && /SCHEDULED|scheduled/.test(row53) && /Active, Scheduled, Paused/.test(row53), { cleared, resumed, row: row53.slice(0, 80) }); }
   { const row49 = (book.split('\n').find((l) => /^\| H49 \|/.test(l)) || ''), row50 = (book.split('\n').find((l) => /^\| H50 \|/.test(l)) || '');
     const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
     const was = (await call('GET', `/deals/${phd.id}`)).data.deal;

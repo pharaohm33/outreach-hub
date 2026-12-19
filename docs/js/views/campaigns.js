@@ -68,13 +68,21 @@ async function openSettings(id) {
         if (Object.keys(gl).length) await put('/settings', gl);
         if (Object.keys(body).length) r = await put(`/campaigns/${id}`, body);
         toast(Object.keys(body).length || Object.keys(gl).length ? `Saved${r && 'body' in body ? `. ${r.queued_texts_updated} waiting texts updated` : ''}` : 'Nothing changed', 'success');
-        await loadList();
+        await loadList(true);
       } catch (err) { toast(err.message, 'error'); return false; }
     } }, { label: 'Close' }],
   });
 }
 
-const STATUS_BADGE = { running: 'green', paused: '', done: '', cancelled: 'red' };
+const STATUS_BADGE = { running: 'green', paused: '', scheduled: 'blue', done: '', cancelled: 'red' };
+/** H53: the group a campaign belongs to: running = active; paused with a start time = scheduled; paused without one = paused. */
+const groupOf = (c) => (c.status === 'running' ? 'active' : c.status === 'paused' ? (c.start_at > 0 ? 'scheduled' : 'paused') : c.status);
+const GROUPS = [['all', 'All'], ['active', 'Active'], ['scheduled', 'Scheduled'], ['paused', 'Paused'], ['done', 'Done'], ['cancelled', 'Cancelled']];
+const GROUP_RANK = { active: 0, scheduled: 1, paused: 2, done: 3, cancelled: 4 };
+let campFilter = (() => { try { return localStorage.getItem('campFilter') || 'all'; } catch { return 'all'; } })();
+const inWords = (ms) => { const m = Math.round(ms / 60000); return m < 90 ? `${m} min` : m < 2880 ? `${Math.round(m / 60)} hours` : `${Math.round(m / 1440)} days`; };
+/** The value a datetime-local box wants (your own time zone), for a time in ms. */
+const localInput = (ms) => { const d = new Date(ms - new Date(ms).getTimezoneOffset() * 60000); return d.toISOString().slice(0, 16); };
 
 /** What the reply box says to do, as the Worker wants it. Replies only make sense for a deal. */
 function replyPayload() {
@@ -202,15 +210,22 @@ async function loadNumbers(announce) {
   }
 }
 
-async function loadList() {
-  const list = await get('/campaigns');
+async function loadList(force = false) {
+  const all = await get('/campaigns');
   const el = $('#list', root);
   if (!el) return;
+  if (!force && el.querySelector('.sched-panel:not([hidden])')) { clearTimeout(timer); timer = setTimeout(() => loadList().catch(() => {}), 10000); return; }   // do not redraw under a start time you are typing
+  const counts = Object.fromEntries(GROUPS.map(([k]) => [k, k === 'all' ? all.length : all.filter((c) => groupOf(c) === k).length]));
+  if (campFilter !== 'all' && !counts[campFilter]) campFilter = 'all';
+  const list = (campFilter === 'all' ? all : all.filter((c) => groupOf(c) === campFilter))
+    .slice().sort((a, b) => (campFilter === 'all' ? GROUP_RANK[groupOf(a)] - GROUP_RANK[groupOf(b)] : 0) || (groupOf(a) === 'scheduled' && groupOf(b) === 'scheduled' ? a.start_at - b.start_at : b.id - a.id));
+  const bar = `<div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:12px" id="camp-filters">${GROUPS.map(([k, l]) => `<button class="btn sm${campFilter === k ? ' primary' : ''}" data-act="filter" data-f="${k}"${k !== 'all' && !counts[k] ? ' disabled' : ''}>${l} (${counts[k]})</button>`).join('')}</div>`;
   const openNudges = new Set([...el.querySelectorAll('details[data-nudge-deal][open]')].map((x) => x.dataset.nudgeDeal)), shownDeals = new Set();
-  el.innerHTML = list.length ? list.map((c) => {
+  el.innerHTML = bar + (list.length ? list.map((c) => {
     const pct = (n) => (c.total ? (n / c.total) * 100 : 0);
     return `<div class="card" style="margin-bottom:12px">
-      <div class="row"><strong>${esc(c.name)}</strong><span class="badge ${STATUS_BADGE[c.status] ?? ''}">${esc(c.status)}</span><span class="spacer"></span><span class="muted small">${fmtDateTime(c.created_at)}</span></div>
+      <div class="row"><strong>${esc(c.name)}</strong><span class="badge ${STATUS_BADGE[groupOf(c)] ?? ''}">${esc(groupOf(c) === 'active' ? 'running' : groupOf(c))}</span><span class="spacer"></span><span class="muted small">${fmtDateTime(c.created_at)}</span></div>
+      ${groupOf(c) === 'scheduled' ? `<div class="small" style="margin:4px 0">\u{1F4C5} <strong>Starts ${esc(new Date(c.start_at).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</strong> <span class="muted">(in ${inWords(c.start_at - Date.now())}, your time)</span></div>` : ''}
       <div class="muted small" style="margin:4px 0 8px">${c.from_number ? `From ${c.from_number === 'rotate' ? 'auto-rotate' : c.from_number === 'deal' ? "the deal's number" : c.from_number.includes(',') ? `${c.from_number.split(',').length} numbers, spread evenly` : esc(fmtPhone(c.from_number))} &middot; ` : ''}Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
       ${c.deal_time ? `<div class="small" style="margin-bottom:6px">\u{1F552} <strong>${esc(c.deal_time.local_now)} ${esc(c.deal_time.tz_name)}</strong> where the deal is (${esc(new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(' ', '').toLowerCase())} for you)${c.deal_time.rule ? (c.deal_time.open ? ` &middot; inside texting hours (${esc(c.deal_time.window_text)})` : ` &middot; outside texting hours, texts wait until ${esc(c.deal_time.opens)} (${esc(c.deal_time.window_text)})`) : ' &middot; texting-hours rule is off'}</div>` : ''}
       <div class="progress" title="${c.sent} sent, ${c.queued} queued, ${c.failed} failed"><i style="width:${pct(c.sent)}%"></i><i class="f" style="width:${pct(c.failed)}%"></i><i class="q" style="width:${pct(c.queued)}%"></i></div>
@@ -218,19 +233,21 @@ async function loadList() {
         <span class="spacer"></span>
         ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm" data-act="settings" data-id="${c.id}">Settings in use</button>` : ''}
         ${c.status === 'running' ? `<button class="btn sm" data-act="pause" data-id="${c.id}">Pause</button>` : ''}
-        ${c.status === 'paused' ? `<button class="btn sm" data-act="resume" data-id="${c.id}">Resume</button>` : ''}
+        ${c.status === 'paused' ? `<button class="btn sm" data-act="resume" data-id="${c.id}">${c.start_at > 0 ? 'Start now' : 'Resume'}</button>` : ''}
+        ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm" data-act="sched-open" data-id="${c.id}">${c.start_at > 0 ? 'Change start' : 'Schedule'}</button>` : ''}
         ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm danger" data-act="cancel" data-id="${c.id}">Cancel</button>` : ''}</div>
+      ${c.status === 'running' || c.status === 'paused' ? `<div class="sched-panel row" data-sched="${c.id}" hidden style="gap:8px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;background:var(--panel-2);border-radius:6px"><label style="margin:0">Start sending at <input type="datetime-local" class="sched-at" value="${c.start_at > 0 ? localInput(c.start_at) : ''}" min="${localInput(Date.now() + 120000)}"></label><span class="muted small">your time; the deal's own texting hours still apply${c.status === 'running' ? '. Scheduling pauses this running campaign until then' : ''}</span><span class="spacer"></span><button class="btn sm primary" data-act="sched-save" data-id="${c.id}">Save</button>${c.start_at > 0 ? `<button class="btn sm" data-act="sched-clear" data-id="${c.id}">Clear schedule</button>` : ''}<button class="btn sm" data-act="sched-open" data-id="${c.id}">Close</button></div>` : ''}
       ${c.touch ? `<div class="small" style="margin-top:10px;padding:8px 10px;border-left:3px solid var(--accent, #7c8cf8);background:var(--panel-2);border-radius:6px"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;padding:10px 12px;border-radius:8px;border:2px solid ${c.touch.mode === 'off' ? '#f59e0b' : '#22c55e'};background:${c.touch.mode === 'off' ? 'rgba(245,158,11,.16)' : 'rgba(34,197,94,.16)'}"><div style="flex:1;min-width:150px"><div style="font-size:15px;font-weight:700">${c.touch.mode === 'off' ? '\u23F8 Touch-point follow-ups are OFF' : '\u2705 Touch-point follow-ups are ON'}</div><div class="muted small">${c.touch.mode === 'off' ? 'Nothing goes out. Waiting buyers are paused.' : c.touch.mode === 'auto' ? 'They send by themselves.' : 'Each one asks you in Telegram first.'}</div></div><button class="btn ${c.touch.mode === 'off' ? 'primary' : ''}" data-act="touch-toggle" data-deal="${c.deal_id}" data-mode="${c.touch.mode}">${c.touch.mode === 'off' ? 'Turn ON' : 'Turn OFF'}</button></div><strong>Follow-ups sent: ${c.touch.sent}</strong><span class="muted"> &middot; ${c.touch.delivered} delivered &middot; ${c.touch.waiting} waiting to go out &middot; ${c.touch.failed} failed &middot; ${c.touch.on_schedule} buyer${c.touch.on_schedule === 1 ? '' : 's'} on the schedule${c.touch.needs_ok ? ` &middot; <strong>${c.touch.needs_ok} need${c.touch.needs_ok === 1 ? 's' : ''} your OK</strong>` : ''}</span><div class="muted small">Separate from the ${c.total} above: these are the touch-point texts to interested buyers who went quiet.</div></div>` : ''}
       <details style="margin-top:8px"><summary class="small muted">Message</summary><div class="bubble-preview" style="margin-top:6px">${esc(c.body)}</div></details>
       ${c.deal_id && !shownDeals.has(c.deal_id) && shownDeals.add(c.deal_id) ? `<details data-nudge-deal="${c.deal_id}" ${openNudges.has(String(c.deal_id)) ? 'open' : ''} style="margin-top:8px"><summary class="small muted">Touch-point follow-ups for interested buyers</summary><div class="nudge-slot" style="margin-top:6px"></div></details>` : ''}
     </div>`;
-  }).join('') : '<div class="card empty">No campaigns yet.</div>';
+  }).join('') : '<div class="card empty">' + (all.length ? 'No campaigns in this group.' : 'No campaigns yet.') + '</div>');
   for (const d of el.querySelectorAll('details[data-nudge-deal]')) {
     const slot = d.querySelector('.nudge-slot'), mount = () => { if (!slot.dataset.on) { slot.dataset.on = '1'; mountNudges(slot, Number(d.dataset.nudgeDeal)); } };
     if (d.open) mount(); else d.addEventListener('toggle', () => { if (d.open) mount(); });
   }
   await loadReplies();
-  const running = list.some((c) => c.status === 'running');
+  const running = all.some((c) => c.status === 'running' || (c.start_at > 0 && c.start_at - Date.now() < 3600000));
   clearTimeout(timer);
   timer = setTimeout(() => { if (document.hidden) { timer = setTimeout(() => loadList().catch(() => {}), 30000); return; } loadList().catch(() => {}); }, running ? 10000 : 60000);
 }
@@ -252,17 +269,19 @@ async function launch() {
   const fuText = followups.length
     ? ` Then ${followups.length} follow-up${followups.length === 1 ? '' : 's'}: ${followups.map((f) => `${f.label} later`).join(', ')}${$('#stop-reply', root).checked ? '. Anyone who replies stops getting follow-ups' : ''}.`
     : '';
+  const startVal = $('#start-at', root).value, startAt = startVal ? new Date(startVal).getTime() : 0;
+  if (startVal && !(startAt > Date.now() + 60000)) return toast('Pick a start time in the future, or clear it to start now.', 'error');
   const hours = s.enforce_hours && s.timezone ? ` Sending only happens between ${s.window_start}:00 and ${s.window_end}:00 (${s.timezone}).` : '';
   const rp = replyPayload();
   const replyText = rp.reply_mode === 'manual' ? ' When someone answers, a follow-up is drafted and waits for your OK.' : rp.reply_mode === 'auto' ? ' When someone says yes, the follow-up goes out by itself.' : '';
   const ok = await confirmDialog('Send this campaign?',
-    `About ${n.toLocaleString()} text${n === 1 ? '' : 's'} will be queued and sent at ${pace}.${hours} ${fuText}${replyText} You can pause or cancel any time. Only send to people who agreed to receive texts from you.`,
+    `About ${n.toLocaleString()} text${n === 1 ? '' : 's'} will be queued and sent at ${pace}${startAt ? `, starting ${new Date(startAt).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} (your time); the campaign waits as Scheduled until then` : ''}.${hours} ${fuText}${replyText} You can pause or cancel any time. Only send to people who agreed to receive texts from you.`,
     'Queue and send');
   if (!ok) return;
   const btn = $('[data-act=launch]', root);
   btn.disabled = true;
   try {
-    const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip,
+    const r = await post('/campaigns', { name: $('#name', root).value.trim() || 'Campaign', body, tag, status, append_footer: $('#footer', root).checked, drip_seconds: drip, start_at: startAt || undefined,
       followups: followups.map((f) => ({ delay_minutes: f.delay_minutes, body: f.body })), stop_on_reply: $('#stop-reply', root).checked, ...senderPayload(), deal: $('#deal', root).value || undefined, skip_texted: skipTexted(), ...replyPayload() });
     const dealPicked = $('#deal', root).value, nmode = $('#nudge-mode', root);
     if (dealPicked && nmode.value !== (s.nudge_default_mode || 'manual')) await put(`/deals/${dealPicked}/nudges`, { mode: nmode.value }).catch((e) => toast(e.message, 'error'));   // only when you changed it from your default
@@ -272,7 +291,7 @@ async function launch() {
     $('#fu-list', root).innerHTML = '';
     $('#fu-stop', root).hidden = true;
     later();
-    await loadList();
+    await loadList(true);
   } catch (e) { toast(e.message, 'error'); } finally { btn.disabled = false; }
 }
 
@@ -331,6 +350,7 @@ export default {
             <div id="fu-list"></div>
             <label class="inline" id="fu-stop" hidden><input type="checkbox" id="stop-reply" checked> Stop follow-ups for anyone who replies</label>
           </div>
+          <label style="margin-bottom:10px">Start <small>(optional: leave empty to start right away; otherwise the campaign waits as Scheduled)</small><input type="datetime-local" id="start-at"></label>
           <label class="inline"><input type="checkbox" id="drip" checked> Drip: send 1 text every</label>
           <input id="drip-s" type="number" min="1" max="86400" value="${s.drip_seconds || 60}" style="width:84px;margin:0 6px"> seconds
           <div class="muted small" id="drip-note" style="margin:4px 0 12px"></div>
@@ -347,6 +367,16 @@ export default {
       const act = b.dataset.act;
       try {
         if (act === 'launch') await launch();
+        else if (act === 'filter') { campFilter = b.dataset.f; try { localStorage.setItem('campFilter', campFilter); } catch { /* private mode */ } await loadList(true); }
+        else if (act === 'sched-open') { const p = root.querySelector(`.sched-panel[data-sched="${b.dataset.id}"]`); if (p) { p.hidden = !p.hidden; if (!p.hidden) p.querySelector('.sched-at').focus(); } }
+        else if (act === 'sched-save' || act === 'sched-clear') {
+          const p = root.querySelector(`.sched-panel[data-sched="${b.dataset.id}"]`), v = act === 'sched-save' ? p.querySelector('.sched-at').value : '', at = v ? new Date(v).getTime() : 0;
+          if (act === 'sched-save' && !(at > Date.now() + 60000)) return toast('Pick a start time in the future.', 'error');
+          await post(`/campaigns/${b.dataset.id}/schedule`, { start_at: at });
+          p.hidden = true;
+          toast(at ? `Scheduled: it starts ${new Date(at).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}` : 'Schedule cleared (the campaign stays paused until you resume it)', 'success');
+          await loadList(true);
+        }
         else if (act === 'use-tpl') { $('#body', root).value = s.deal_template || ''; later(); }
         else if (act === 'save-tpl') {
           await put('/settings', { deal_template: $('#body', root).value.trim() || s.deal_template, deal_followup_template: $('#reply-body', root).value.trim() || s.deal_followup_template, reply_mode: $('#reply-mode', root).value, profit_min: parseInt($('#pmin', root).value.replace(/[^\d]/g, ''), 10) || 0, profit_min_pct: parseInt($('#ppct', root).value, 10) || 0, coc_min: parseInt($('#pcoc', root).value, 10) || 0, flip_down_pct: parseFloat($('#pfd', root).value) || 0, flip_down_tight_pct: parseFloat($('#pft', root).value) || 0, hold_down_pct: parseFloat($('#phd', root).value) || 0 });
@@ -376,18 +406,18 @@ export default {
         } else if (act === 'process') {
           const r2 = await post('/sms/process');
           toast(r2.skipped ? ({ outside_hours: 'Outside your sending hours, nothing sent', no_sender: 'Choose your SignalWire number in Settings first' }[r2.skipped]) : `${r2.sent} sent${r2.failed ? `, ${r2.failed} failed` : ''}`);
-          await loadList();
+          await loadList(true);
         } else if (act === 'touch-toggle') {
           const turnOn = b.dataset.mode === 'off', on = s.nudge_default_mode && s.nudge_default_mode !== 'off' ? s.nudge_default_mode : 'manual';
           await put(`/deals/${b.dataset.deal}/nudges`, { mode: turnOn ? on : 'off' });
           toast(turnOn ? 'Touch-point follow-ups are on' : 'Touch-point follow-ups are off (waiting ones are paused)', 'success');
-          await loadList();
+          await loadList(true);
         } else if (act === 'settings') {
           await openSettings(Number(b.dataset.id));
         } else if (['pause', 'resume', 'cancel'].includes(act)) {
           if (act === 'cancel' && !(await confirmDialog('Cancel campaign?', 'Texts that have not been sent yet will be dropped.', 'Cancel campaign', true))) return;
           await post(`/campaigns/${b.dataset.id}/${act}`);
-          await loadList();
+          await loadList(true);
         }
       } catch (err) { toast(err.message, 'error'); }
     };

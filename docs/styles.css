@@ -96,6 +96,7 @@ tbody tr.click:hover { background: var(--panel-2); }
 
 /* badges + chips */
 .badge { display: inline-block; font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--panel-2); color: var(--muted); white-space: nowrap; }
+.badge.blue { background: var(--accent-soft, var(--panel-2)); color: var(--accent, var(--text)); }
 .badge.s-interested { background: var(--good-soft); color: var(--good); }
 .badge.s-callback { background: var(--warn-soft); color: var(--warn); }
 .badge.s-not_interested, .badge.s-wrong_number, .badge.s-dnc, .badge.red { background: var(--bad-soft); color: var(--bad); }
