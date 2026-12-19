@@ -2074,6 +2074,46 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
     t('scheduled campaigns: a start time creates the campaign paused with that time, a past time is refused, and nothing is sent before then', mk.status === 200 && c1.status === 'paused' && c1.start_at === Math.round(soon) && past.status === 400 && still.status === 'paused' && /future/.test(JSON.stringify(past.data)), { c1, past: past.status, still });
     t('scheduled campaigns: when the time comes the minute job starts it, and a time in the past or one in the future is handled by the schedule route', started.status === 'running' && started.start_at === 0 && sch.data.status === 'paused' && again.status === 'paused' && again.start_at > Date.now() && bad.status === 400, { started, sch: sch.data, again, bad: bad.status });
     t('scheduled campaigns: clearing the schedule leaves it paused, and resuming or cancelling by hand drops a schedule', cleared.status === 'paused' && cleared.start_at === 0 && resumed.status === 'running' && resumed.start_at === 0 && /SCHEDULED|scheduled/.test(row53) && /Active, Scheduled, Paused/.test(row53), { cleared, resumed, row: row53.slice(0, 80) }); }
+  { const row54 = (book.split('\n').find((l) => /^\| H54 \|/.test(l)) || '');
+    const T = worker.__test;
+    const rows = T.siteRows([
+      { DealID: 'A1', DealCode: 'FL-9', City: 'Tampa', State: 'FL', County: 'Hillsborough', Status: 'Active', Address: 'Not disclosed yet', ARV: '$300,000', RehabEstimate: 40000, Price: '$150,000', AssetType: 'SFH', ArtifactPhotoPaths: 'a.jpg, b.jpg,c.jpg', ArtifactPicturesLink: '' },
+      { DealID: 'A2', DealCode: 'OH-3', City: 'Ohio', State: 'OH', Status: 'Closed', Address: '12  Main   St', ArtifactPicturesLink: 'https://pics', PublicPageUrl: 'https://sendmybuyer.com/deals/x.html',
+        BuyerNumbers: JSON.stringify({ summary: { flip_result: 'Works', flip_profit_pct: 31.5, junk: 'x' }, flip: { rows: [{ label: 'Loan, holding, closing', note: '20% down, 12% interest, 2 points, 78 days' }] }, rental: { rows: [{ label: 'Mortgage', note: '20% down, 7%, 30 years' }] }, listed: { source: 'page', text: '5 days', days: 5 } }) },
+      { Status: 'Active' }]);
+    const sum = T.siteBuyerSummary(JSON.stringify({ summary: { flip_result: 'Works' }, listed: { source: 'import', text: 'x' } }));
+    t('site sync (server): rows carry the place, ARV, photo count and page link, a placeholder address stays empty, numbers are left out when the site has none', rows.length === 2 && rows[0].id === 'A1' && rows[0].address === '' && rows[0].arv === 300000 && rows[0].price === 150000 && rows[0].photos === 3 && rows[0].link === 'https://sendmybuyer.com/deals/A1.html' && !('buyer' in rows[0]) && rows[1].address === '12 Main St' && rows[1].photos === 1 && rows[1].link === 'https://sendmybuyer.com/deals/x.html' && rows[1].status === 'Closed', { rows });
+    t('site sync (server): the buyer summary keeps the known keys with the loan rates and listing age, and reads the offer deadline from the public page', rows[1].buyer.flip_result === 'Works' && rows[1].buyer.flip_profit_pct === 31.5 && rows[1].buyer.hard_money_rate === 12 && rows[1].buyer.hard_money_points === 2 && rows[1].buyer.il_flip_down === 20 && rows[1].buyer.hold_days === 78 && rows[1].buyer.dscr_rate === 7 && rows[1].buyer.dscr_years === 30 && rows[1].buyer.listed_days === 5 && !('junk' in rows[1].buyer) && sum.flip_result === 'Works' && !('listed' in sum)
+      && T.siteOfferDeadline('<tr><th>Offer Deadline</th><td>December 31, 2026</td></tr>') === '2026-12-31' && T.siteOfferDeadline('<th>Offer Deadline </th> <td class="v">Jan. 5 2027</td>') === '2027-01-05' && T.siteOfferDeadline('<p>none</p>') === '', { b: rows[1].buyer, sum });
+    // the whole run against a fake site
+    const realF = window.fetch, siteLog = []; let siteMode = 'ok';
+    window.fetch = async (input, init) => {
+      const u = new URL(input instanceof Request ? input.url : input);
+      if (u.hostname === 'sendmybuyer.com' && u.pathname === '/config.js') return new Response('window.CONFIG = { APPS_SCRIPT_URL: "https://script.example/exec" };');
+      if (u.hostname === 'sendmybuyer.com' && u.pathname.startsWith('/deals/')) return new Response('<table><tr><th>Offer Deadline</th><td>December 30, 2026</td></tr></table>');
+      if (u.hostname === 'script.example') {
+        const b = JSON.parse(init.body); siteLog.push(b.action);
+        if (b.action === 'login') return new Response(JSON.stringify(siteMode === 'ok' && b.password === 'site-pw' ? { ok: true, token: 'tk' } : { ok: false, error: 'Wrong password' }));
+        if (b.action === 'getDeals') return new Response(JSON.stringify({ ok: true, deals: [
+          { DealID: 'S1', DealCode: 'GA-7', City: 'Atlanta', State: 'GA', Status: 'Active', Address: '5 Oak Ave', ARV: 250000, RehabEstimate: 30000, Price: 120000, AssetType: 'SFH', ArtifactPhotoPaths: 'a,b,c,d' },
+          { DealID: 'S2', DealCode: 'TX-1', City: 'Dallas', State: 'TX', Status: 'Closed', Address: '1 Elm' }] }));
+      }
+      return realF(input, init);
+    };
+    try {
+      const off = await call('POST', '/deals/site-sync');
+      be.env.SITE_USER = 'site-user'; be.env.SITE_PASSWORD = 'wrong';
+      const bad = await call('POST', '/deals/site-sync');
+      be.env.SITE_PASSWORD = 'site-pw';
+      const one = await call('POST', '/deals/site-sync');
+      const two = await call('POST', '/deals/site-sync');
+      const st = await call('GET', '/deals/site-sync');
+      const d = (await call('GET', '/deals')).data.find((x) => x.smb_id === 'S1');
+      const closedSeen = (await call('GET', '/deals')).data.some((x) => x.smb_id === 'S2');
+      t('site sync (server): without the site login secrets it says so and reads nothing, and a wrong login is reported in plain words (no password in the answer)', off.data.configured === false && off.data.ok === false && bad.data.ok === false && /login failed/.test(bad.data.error) && !/site-pw|wrong'/.test(JSON.stringify(bad.data)), { off: off.data, bad: bad.data });
+      t('site sync (server): with the login set it creates the live deal with its address, ARV, photos and offer deadline, skips a deal never seen that is closed, and a second run changes nothing', one.data.ok && one.data.result.created === 1 && one.data.result.skipped === 1 && one.data.result.deadlines === 1 && d && d.address === '5 Oak Ave' && d.arv === 250000 && d.photos === 4 && d.offer_deadline === '2026-12-30' && !closedSeen && two.data.ok && two.data.result.created === 0 && two.data.result.details === 0, { one: one.data, two: two.data, d });
+      t('site sync (server): the Deals page can ask if it is set up and when the last run was, and the rulebook records the server sync (secrets, every 30 minutes)', st.data.configured === true && st.data.last.ok === true && st.data.last.at > 0 && /SITE_USER/.test(row54) && /30 minutes/.test(row54), { st: st.data, row: row54.slice(0, 80) });
+    } finally { window.fetch = realF; delete be.env.SITE_USER; delete be.env.SITE_PASSWORD; } }
   { const row49 = (book.split('\n').find((l) => /^\| H49 \|/.test(l)) || ''), row50 = (book.split('\n').find((l) => /^\| H50 \|/.test(l)) || '');
     const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
     const was = (await call('GET', `/deals/${phd.id}`)).data.deal;

@@ -1,12 +1,16 @@
 // Asks the browser agent on this Mac to bring the deals in step with sendmybuyer.com.
 // The agent's small helper listens on this computer only; on a phone (or when the Mac is off) it simply is not there.
-import { get } from './api.js';
+import { get, post } from './api.js';
 import { toast } from './util.js';
 
 const HELPER = 'http://127.0.0.1:8799';
 
 /** One sync. Returns {ok, result, throttled} or {ok:false, error}. Never throws. */
 export async function syncNow() {
+  try {   // the server reads sendmybuyer.com itself when its login is set (works with the Mac off and on a phone)
+    const w = await post('/deals/site-sync', {});
+    if (w && w.configured) return w.ok ? { ok: true, result: w.result } : { ok: false, error: w.error };
+  } catch { /* an older Worker or no connection: fall back to the helper on this Mac */ }
   try {
     const r = await fetch(`${HELPER}/sync`, { signal: AbortSignal.timeout(90000) });
     return await r.json();

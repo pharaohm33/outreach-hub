@@ -226,7 +226,7 @@ export default {
     root = r; ctx = c;
     st = { deals: [], deal: null, buyers: [], order: savedSort(), filter: { state: '', city: '', type: '' } };
     root.innerHTML = `<div class="page-head"><div><h1>Deals</h1><div class="sub">One group of buyers per property, with where each one stands</div><div class="sub" id="synced"></div></div><div class="row"><button class="btn" data-act="sync">Sync now</button><button class="btn primary" data-act="new">New deal</button></div></div>
-      <label class="inline small" style="display:flex;margin-bottom:12px"><input type="checkbox" id="smb-auto"> Sync with SendMyBuyer when I open the hub (needs the deal helper on your Mac)</label>
+      <label class="inline small" style="display:flex;margin-bottom:12px"><input type="checkbox" id="smb-auto"> Also sync with SendMyBuyer each time I open the hub (the server already syncs every 30 minutes once its site login is set; without it this needs the deal helper on your Mac)</label>
       <label class="inline small" style="display:flex;margin-bottom:12px;gap:8px;align-items:center">Sort open deals by <select id="order" style="width:auto">${Object.entries(SORTS).map(([k, v]) => `<option value="${k}" ${k === st.order ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
       <div class="row" style="margin-bottom:12px;gap:8px;flex-wrap:wrap"><select id="f-state" style="width:auto" aria-label="State"><option value="">Any state</option></select><select id="f-city" style="width:auto" aria-label="City"><option value="">Any city</option></select><select id="f-type" style="width:auto" aria-label="Property type"><option value="">Any type</option></select></div><div id="body"></div>`;
     root.onclick = onClick;

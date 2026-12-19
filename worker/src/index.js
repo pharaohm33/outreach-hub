@@ -1007,6 +1007,138 @@ async function syncSmbDeals(env, list) {
   return out;
 }
 
+/* ---------- H54: the Worker reads sendmybuyer.com itself, so deals sync with your Mac off ----------
+ * It logs in to the site's backend with the SITE_USER and SITE_PASSWORD secrets you add to the Worker (never stored in the code), reads the deals, builds the same short rows the browser agent
+ * builds (id, code, place, status, type, price, ARV, rehab, photo count, address once the site has the real one, public page link, buyer-profit summary, offer deadline) and feeds them to syncSmbDeals.
+ * Never sent: the source link, private notes, contact details. Every 30 minutes by itself; "Sync now" on the Deals page runs it too. */
+const SITE_URL = 'https://sendmybuyer.com';
+const siteConfigured = (env) => !!(env.SITE_USER && env.SITE_PASSWORD);
+async function siteApiUrl(env) {
+  if (env.SITE_API_URL) return String(env.SITE_API_URL);
+  const r = await fetch(SITE_URL + '/config.js', { signal: AbortSignal.timeout(15000) });
+  const m = (await r.text()).match(/APPS_SCRIPT_URL:\s*"([^"]+)"/);
+  if (!m) throw new Error("could not find the site's backend address in " + SITE_URL + '/config.js');
+  return m[1];
+}
+/** Google's Apps Script now and then answers with the page meant for a GET or a non-JSON page; asking again works. */
+async function siteCall(env, payload) {
+  const url = await siteApiUrl(env);
+  let last = { ok: false, error: 'the site did not answer' };
+  for (let i = 0; i < 3; i++) {
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { 'content-type': 'text/plain;charset=utf-8' }, body: JSON.stringify(payload), signal: AbortSignal.timeout(25000) });
+      const out = await r.json();
+      if (!(out && out.error === 'Use POST for this API.')) return out;
+      last = out;
+    } catch { last = { ok: false, error: "the site's backend sent a page instead of an answer" }; }
+  }
+  return last;
+}
+const siteNum = (v) => { const n = parseFloat(String(v ?? '').replace(/[$,]/g, '').trim()); return Number.isFinite(n) ? n : 0; };
+/** The street address, or '' while the site only has its "not disclosed" placeholder. */
+function siteAddress(d) {
+  const a = String(d.Address || '').split(/\s+/).filter(Boolean).join(' ');
+  return !a || /not disclosed|pending|n\/?a\b|tbd|unknown/i.test(a) ? '' : a;
+}
+function sitePageLink(d) {
+  const u = String(d.PublicPageUrl || '').trim();
+  if (u.startsWith('https://')) return u;
+  return String(d.Status || '').toLowerCase() === 'active' ? `${SITE_URL}/deals/${d.DealID}.html` : '';
+}
+function sitePhotos(d) {
+  const n = String(d.ArtifactPhotoPaths || '').split(',').filter((p) => p.trim()).length;
+  return n || (String(d.ArtifactPicturesLink || '').trim() ? 1 : 0);
+}
+/** The loan rates the listing's Numbers tabs say they used (hard money for the flip, long-term loan for the rental). Only what the listing says. */
+function siteLoanRates(full) {
+  const out = {};
+  for (const r of ((full.flip || {}).rows || [])) {
+    const m = String(r.note || '').match(/([\d.]+)%\s*interest,\s*([\d.]+)\s*points?/i);
+    if (m && /loan/i.test(String(r.label || ''))) {
+      out.hard_money_rate = parseFloat(m[1]); out.hard_money_points = parseFloat(m[2]);
+      const d = String(r.note).match(/([\d.]+)%\s*down/i); if (d) out.il_flip_down = parseFloat(d[1]);
+      const days = String(r.note).match(/(\d+)\s*days?/i); if (days) out.hold_days = parseInt(days[1], 10);
+    }
+  }
+  for (const r of ((full.rental || {}).rows || [])) {
+    const m = String(r.note || '').match(/([\d.]+)%,\s*([\d.]+)\s*years?/i);
+    if (m && /mortgage|loan/i.test(String(r.label || ''))) {
+      out.dscr_rate = parseFloat(m[1]); out.dscr_years = parseFloat(m[2]);
+      const d = String(r.note).match(/([\d.]+)%\s*down/i); if (d) out.il_hold_down = parseFloat(d[1]);
+    }
+  }
+  return out;
+}
+/** The short buyer-profit summary of a deal (words as the listing wrote them, a few numbers); null when the site holds none. smbNumbers keeps only the known keys. */
+function siteBuyerSummary(raw) {
+  let full; try { full = (typeof raw === 'string' ? JSON.parse(raw) : raw) || {}; } catch { return null; }
+  if (!full || typeof full !== 'object' || Array.isArray(full)) return null;
+  const sm = { ...(full.summary || {}) };
+  const ls = full.listed || {};
+  if (ls.source === 'page' && ls.text) { sm.listed = ls.text; sm.listed_days = ls.days; }
+  Object.assign(sm, siteLoanRates(full));
+  const out = {};
+  for (const k of Object.keys(SMB_NUMBER_KEYS)) if (sm[k] !== undefined && sm[k] !== '' && sm[k] !== null) out[k] = sm[k];
+  return Object.keys(out).length ? out : null;
+}
+/** The rows the hub gets, from the site's raw deal rows. `buyer` is left out when the site has none, so numbers the Mac agent read from InvestorLift stay as they are. */
+function siteRows(deals) {
+  const rows = [];
+  for (const d of deals || []) {
+    if (!d || !d.DealID) continue;
+    const row = { id: String(d.DealID), code: String(d.DealCode || ''), city: String(d.City || ''), state: String(d.State || ''), county: String(d.County || ''),
+      address: siteAddress(d), link: sitePageLink(d), arv: siteNum(d.ARV), rehab: siteNum(d.RehabEstimate), photos: sitePhotos(d), status: String(d.Status || ''),
+      type: String(d.AssetType || d.AssetCategory || ''), price: siteNum(d.Price) };
+    const buyer = d.BuyerNumbers ? siteBuyerSummary(d.BuyerNumbers) : null;
+    if (buyer) row.buyer = buyer;
+    rows.push(row);
+  }
+  return rows;
+}
+const SITE_MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+/** The "Offer Deadline" row of a deal's public page as yyyy-mm-dd, or '' when it has none. */
+function siteOfferDeadline(html) {
+  const m = String(html || '').match(/Offer\s*Deadline\s*<\/th>\s*<td[^>]*>\s*([A-Za-z]+)\.?\s+(\d{1,2}),?\s+(\d{4})/i);
+  const mo = m && SITE_MONTHS[m[1].slice(0, 3).toLowerCase()];
+  return mo ? `${m[3]}-${String(mo).padStart(2, '0')}-${String(m[2]).padStart(2, '0')}` : '';
+}
+/** One full sync. Returns the counts syncSmbDeals gives (plus `deadlines`); throws a plain-words error when the site cannot be read. */
+async function syncFromSite(env, opts = {}) {
+  if (!siteConfigured(env)) throw new ApiError(400, 'The site login is not set on this Worker (add the SITE_USER and SITE_PASSWORD secrets).');
+  const login = await siteCall(env, { action: 'login', username: String(env.SITE_USER), password: String(env.SITE_PASSWORD) });
+  if (!login?.ok) throw new Error('sendmybuyer.com login failed: ' + String(login?.error || 'no answer').slice(0, 120));
+  const got = await siteCall(env, { action: 'getDeals', token: login.token });
+  if (!got?.ok || !Array.isArray(got.deals)) throw new Error('could not read the deals: ' + String(got?.error || 'no answer').slice(0, 120));
+  const rows = siteRows(got.deals).slice(0, 1000);
+  const live = rows.filter((r) => r.link && r.status.toLowerCase() === 'active').slice(0, opts.maxPages ?? 30);   // one small request per live deal (the Worker has a limit per run)
+  let deadlines = 0;
+  for (let i = 0; i < live.length; i += 5) {
+    await Promise.all(live.slice(i, i + 5).map(async (r) => {
+      try {
+        const pg = await fetch(r.link, { headers: { 'user-agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(15000) });
+        if (!pg.ok) return;
+        r.offer_deadline = siteOfferDeadline(await pg.text()); deadlines++;   // a page that cannot be read leaves the key out, so what the hub has is kept
+      } catch { /* leave it */ }
+    }));
+  }
+  return { ...(await syncSmbDeals(env, rows)), deadlines };
+}
+/** Run it and remember how it went (shown on the Deals page). A new deal or a first failure tells you on Telegram; a failure that keeps happening does not repeat. */
+async function runSiteSync(env, ctx) {
+  const before = await first(env, "SELECT value FROM settings WHERE key = 'site_sync_last'").then((r) => { try { return r ? JSON.parse(r.value) : null; } catch { return null; } });
+  try {
+    const res = await syncFromSite(env);
+    await saveSettings(env, { site_sync_last: { ok: true, at: Date.now(), result: res } });
+    if (res.created) await notify(env, ctx, `\u{1F195} ${res.created} new deal${res.created === 1 ? '' : 's'} synced from SendMyBuyer. Open Deals to pull buyers for ${res.created === 1 ? 'it' : 'them'}.`, undefined, 'deals');
+    return { ok: true, result: res };
+  } catch (e) {
+    const error = String(e?.message || e).slice(0, 200);
+    await saveSettings(env, { site_sync_last: { ok: false, at: Date.now(), error } });
+    if (before?.ok !== false) await notify(env, ctx, `\u26A0\uFE0F The deal sync from sendmybuyer.com failed: ${error}`, undefined, 'deals');
+    return { ok: false, error };
+  }
+}
+
 /** Deals: a named group of buyers (a property you are selling). A buyer can be on many deals. */
 const dealsOf = async (env, contactId) => (await all(env, 'SELECT deal_id FROM deal_buyers WHERE contact_id = ?', contactId)).map((r) => r.deal_id);
 async function setDealMember(env, dealId, contactId, on) {
@@ -1072,7 +1204,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
+  __test: { siteRows, siteOfferDeadline, siteBuyerSummary, normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1101,6 +1233,7 @@ export default {
     ctx.waitUntil((async () => {
       await ensureSchema(env);
       const tenth = new Date().getUTCMinutes() % 10 === 0;
+      if (new Date().getUTCMinutes() % 30 === 7 && siteConfigured(env)) await runSiteSync(env, ctx).catch((e) => console.error('site sync:', e));   // H54: every 30 minutes, with or without your Mac
       await startDueCampaigns(env, ctx).catch((e) => console.error('scheduled campaigns:', e));   // H53: scheduled campaigns whose time has come start now
       await (tenth ? sweepNudges(env) : Promise.resolve()).catch((e) => console.error('follow-up schedule (sweep):', e));
       await runNudges(env, ctx).catch((e) => console.error('follow-up schedule:', e));   // follow-up schedule texts that are due
@@ -2703,6 +2836,16 @@ const ROUTES = [
     if (!name) throw new ApiError(400, 'Give the deal a name, like the property address');
     const r = await run(env, 'INSERT INTO deals(name, notes, created_at) VALUES(?, ?, ?)', name, String(body.notes || ''), Date.now());
     return first(env, 'SELECT *, 0 AS buyers, 0 AS engaged FROM deals WHERE id = ?', r.meta.last_row_id);
+  }],
+  /* H54: the Worker's own sync from sendmybuyer.com. GET = is it set up and how did the last one go; POST = run it now */
+  ['GET', /^\/deals\/site-sync$/, async ({ env }) => {
+    const r = await first(env, "SELECT value FROM settings WHERE key = 'site_sync_last'");
+    let last = null; try { last = r ? JSON.parse(r.value) : null; } catch { last = null; }
+    return { configured: siteConfigured(env), last };
+  }],
+  ['POST', /^\/deals\/site-sync$/, async ({ env }) => {
+    if (!siteConfigured(env)) return { configured: false, ok: false, error: 'The site login is not set on this Worker.' };
+    return { configured: true, ...(await runSiteSync(env)) };
   }],
   ['POST', /^\/deals\/sync$/, async ({ env, body }) => {
     if (!Array.isArray(body.deals)) throw new ApiError(400, 'Send {"deals": [...]}');
