@@ -96,6 +96,7 @@ function render() {
               <li>In Cloudflare, open your Worker, <strong>Settings, Variables and Secrets</strong>, and add two secrets: <code>TELEGRAM_BOT_TOKEN</code> (the token) and <code>TELEGRAM_CHAT_ID</code> (your Id). Deploy, then come back and press <strong>Send test alert</strong>.</li>
             </ol></details></div>`}
           <label class="inline" style="display:flex"><input type="checkbox" id="tg_texts" ${s.tg_texts ? 'checked' : ''}> Alert me when someone texts me</label>
+          <label class="inline" style="display:flex;margin-top:6px"><input type="checkbox" id="tg_optouts" ${s.tg_optouts ? 'checked' : ''}> Also alert me when someone replies STOP (off by default; they are still removed from texting). In Telegram: <code>/optouts on</code> or <code>/optouts off</code></label>
           <label class="inline" style="display:flex;margin-top:6px"><input type="checkbox" id="tg_voicemails" ${s.tg_voicemails ? 'checked' : ''}> Alert me about new voicemails</label>
           <label class="inline" style="display:flex;margin-top:6px"><input type="checkbox" id="tg_missed" ${s.tg_missed ? 'checked' : ''}> Alert me about missed calls with no message</label>
           <div class="row" style="margin-top:12px"><button class="btn" data-act="tgtest">Send test alert</button></div>
@@ -190,7 +191,7 @@ export default {
           await loadNumbers();
         } else if (act === 'save') {
           const body = {};
-          for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script', 'tg_texts', 'tg_voicemails', 'tg_missed']) body[id] = val(id);
+          for (const id of ['agent_phone', 'drip_seconds', 'enforce_hours', 'sms_per_minute', 'messaging_service_sid', 'append_footer', 'sms_footer', 'timezone', 'window_start', 'window_end', 'max_attempts', 'min_hours', 'auto_vm', 'call_script', 'tg_texts', 'tg_optouts', 'tg_voicemails', 'tg_missed']) body[id] = val(id);
           const mins = (id) => { const [h, m] = ($('#' + id, root).value || '').split(':').map(Number); return Number.isFinite(h) ? h * 60 + (m || 0) : undefined; };
           body.reply_mode = $('#reply_mode', root).value; body.touch_reply_mode = $('#touch_reply_mode', root).value; body.nudge_default_mode = $('#nudge_default_mode', root).value;
           body.deal_hours = $('#deal_hours', root).checked; body.deal_window_start = mins('deal_window_start'); body.deal_window_end = mins('deal_window_end');

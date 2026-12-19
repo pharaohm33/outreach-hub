@@ -65,7 +65,12 @@ function usageCard(u) {
   const smsRows = PERIODS.map(([k, label]) => { const p = sms.periods[k]; return `<tr><td>${label}</td><td>${p.count}</td><td>${usd(p.cost)}</td><td>${p.avg == null ? 'n/a' : usd(p.avg, 4)}${p.estimated ? ` <span class="muted small">(${p.estimated} not priced yet)</span>` : ''}</td></tr>`; }).join('');
   const numRows = sms.by_number.map((n) => `<tr><td>${esc(n.number)}</td><td>${n.count}</td><td>${usd(n.cost)}</td><td>${usd(n.avg, 4)}</td></tr>`).join('');
   const dsRows = PERIODS.map(([k, label]) => { const p = ds.periods[k]; return p.calls ? `<tr><td>${label}</td><td>${p.calls}</td><td>${p.tokens.toLocaleString('en-US')}</td><td>about ${usd(p.cost, 4)}</td><td>about ${usd(p.avg, 4)}</td></tr>` : ''; }).join('');
+  const cc = u.campaign_cost, ccRows = ((cc && cc.campaigns) || []).map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.status)}</td><td>${c.sent}</td><td>${usd(c.spent)}</td><td>${c.waiting}</td><td>${usd(c.pipeline)}</td></tr>`).join('');
+  const ccCard = cc && (cc.sent || cc.waiting) ? `<div class="alert" style="margin:12px 0 0"><strong>Campaign cost (estimated):</strong> spent so far <strong>${usd(cc.spent)}</strong> (${cc.sent} texts) &middot; in the pipeline <strong>${usd(cc.pipeline)}</strong> (${cc.waiting} texts waiting) &middot; total when all are sent <strong>${usd(cc.total)}</strong>
+      <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Campaign</th><th>Status</th><th>Sent</th><th>Spent</th><th>Waiting</th><th>Pipeline</th></tr></thead><tbody>${ccRows}</tbody></table></div>
+      <p class="muted small" style="margin:6px 0 0">At about ${usd(cc.rate, 4)} a text segment. The pipeline is the most it can cost: buyers who reply are not texted again, and a paused campaign sends nothing until you resume it.</p></div>` : '';
   return `<div class="row" style="justify-content:space-between"><h2 style="margin:0">Usage and cost</h2><span class="muted small">Also in Telegram: send <code>/usage</code></span></div>
+    ${ccCard}
     <div class="grid cols-2" style="margin-top:12px">
       <div><h3 style="margin:0 0 6px">Texts (SignalWire)</h3>
         <div class="alert" style="margin:0 0 8px"><strong>Available funds:</strong> ${balText(sms.balance, 'SignalWire', 'the SignalWire dashboard')}</div>

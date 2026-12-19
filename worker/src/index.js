@@ -208,7 +208,7 @@ const DEFAULTS = {
   inbound_screen: true, inbound_ring_seconds: 20, inbound_greeting_id: '',
   inbound_greeting_text: 'Sorry, I cannot take your call right now. Please leave a message after the beep, or send a text.',
   // Telegram alerts (needs the TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID secrets)
-  tg_texts: true, tg_voicemails: true, tg_missed: true, app_url: '', smb_sync_on_open: false,
+  tg_texts: true, tg_optouts: false, tg_voicemails: true, tg_missed: true, app_url: '', smb_sync_on_open: false,
   // internal, never sent to the browser
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
@@ -217,7 +217,7 @@ const SETTING_TYPES = {
   no_text_dates: 'str', holiday_texts: 'bool', holiday_dates: 'str', holiday_try_at: 'int', sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
-  tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
+  tg_texts: 'bool', tg_optouts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
   sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', nudge_steps: 'str', nudge_default_mode: 'str', touch_reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num', deepseek_daily_cap: 'int', deepseek_pro_model: 'str',
 };
@@ -629,7 +629,7 @@ async function settleNudgeTelegram(env, n, line) {
 /** Point Telegram at this Worker for button taps and the /usage command, and list /usage in the bot's command menu. */
 async function connectTelegram(env, origin, s) {
   const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query', 'message'], drop_pending_updates: true });
-  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }] });
+  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }, { command: 'optouts', description: 'Turn STOP reply alerts on or off' }] });
   return hook;
 }
 /** A button was tapped in Telegram. Only your own chat may do this. */
@@ -1195,6 +1195,15 @@ async function webhook(request, env, url, ctx) {
       const p = (async () => { await sendTelegram(env, usageText(await buildUsage(env, await getSettings(env))), undefined, 'dashboard'); })().catch(() => {});
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
+    if (m?.text && /^\/optouts(@\w+)?(\s|$)/i.test(m.text) && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {   // /optouts, /optouts on, /optouts off: Telegram alerts for STOP replies
+      const p = (async () => {
+        const arg = (m.text.trim().split(/\s+/)[1] || '').toLowerCase();
+        if (arg === 'on' || arg === 'off') await saveSettings(env, { tg_optouts: arg === 'on' });
+        const on = arg === 'on' ? true : arg === 'off' ? false : !!(await getSettings(env)).tg_optouts;
+        await sendTelegram(env, `🚫 Opt-out alerts are ${on ? 'ON' : 'OFF'}. ${on ? 'You get a message when someone replies STOP.' : 'STOP replies are still handled (do-not-text, waiting texts cancelled), you just are not messaged.'}\n\nSend /optouts ${on ? 'off' : 'on'} to turn them ${on ? 'off' : 'on'}.`, undefined, 'dashboard');
+      })().catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
     return new Response(null, { status: 200 });
   }
   const params = {};
@@ -1266,7 +1275,7 @@ async function webhook(request, env, url, ctx) {
     if (askedEmail) acts.push(`They gave an email address (${askedEmail}). Ask Claude to prepare the email: it goes into your Drafts folder and is never sent for you.`);
     if (!acts.length) acts.push('Nothing automatic. It is unread in your Inbox for you to answer.');
     const items = [];
-    if (s.tg_texts) {
+    if (s.tg_texts && !(stop && !s.tg_optouts)) {   // H52: an obvious STOP / QUIT / unsubscribe reply is still handled (do-not-text, waiting texts cancelled) but does not message you on Telegram unless you turn those alerts on (Settings, or /optouts on)
       const head = `${stop ? '🚫' : cursed ? '🤬' : wrong ? '❓' : react ? '👍' : '💬'} ${whoIs(c, phone)}${wrong ? ' says it is the wrong number (marked Bad number, not do-not-text)' : ''}${cursed && !stop ? ' cursed at us (added to do-not-text, no reply sent)' : ''}${!stop && react ? ' reacted to our text (not an opt-out, not an answer)' : ''}${stop ? (OPT_OUT.test(body) ? ' replied STOP (no more texts to them)' : ' asked us to stop (no more texts to them, added to do-not-text)') : ''}`;
       const text = `${head}\n${body.slice(0, 600)}${mediaLines}${toNum && toNum !== s.from_number ? `\n↳ sent to ${prettyPhone(toNum)}` : ''}${deal ? `\n📁 About: ${dealShort(deal)}` : ''}\n\nWhat was done:\n${acts.map((x) => '• ' + x).join('\n')}`;
       items.push([text, telegramReady(env) ? await alertKeyboard(env, c.id, (await getContact(env, c.id))?.status ?? c.status) : undefined, `inbox?c=${c.id}`]);
@@ -2223,6 +2232,17 @@ async function deepseekBalance(env) {
     return { configured: true, amount: b ? Number(b.total_balance) : null, currency: b?.currency || 'USD', available: d.is_available !== false };
   } catch (e) { return { configured: true, amount: null, error: 'Could not reach DeepSeek.' }; }
 }
+/** H51: what campaigns cost: texts already sent (all time) against the texts still waiting in the pipeline (queued first texts and touch points of every campaign that is not cancelled), per campaign and in total. An estimate: the texts' segments (160 characters, 153 when longer) times the estimated price of a segment. The pipeline is the most it can cost: a buyer who replies is not texted again, and a paused campaign sends nothing until it is resumed. */
+async function campaignCost(env, rate) {
+  const seg = 'CASE WHEN length(body) <= 160 THEN 1 ELSE (length(body) + 152) / 153 END';
+  const rows = await all(env, `SELECT c.id, c.name, c.status, SUM(m.is_sent) AS n_sent, SUM(m.is_sent * m.seg) AS sent_segs, SUM(m.is_wait) AS n_wait, SUM(m.is_wait * m.seg) AS waiting_segs
+    FROM (SELECT campaign_id, ${seg} AS seg, CASE WHEN status IN ('sent', 'delivered', 'undelivered') THEN 1 ELSE 0 END AS is_sent, CASE WHEN status IN ('queued', 'sending') THEN 1 ELSE 0 END AS is_wait
+          FROM messages WHERE direction = 'out' AND campaign_id IS NOT NULL) m JOIN campaigns c ON c.id = m.campaign_id
+    GROUP BY c.id HAVING n_sent > 0 OR n_wait > 0 ORDER BY c.id DESC`);
+  const list = rows.map((r) => ({ id: r.id, name: r.name, status: r.status, sent: r.n_sent, spent: (r.sent_segs || 0) * rate, waiting: r.n_wait, pipeline: (r.waiting_segs || 0) * rate }));
+  const sum = (k) => list.reduce((a, r) => a + r[k], 0);
+  return { rate, campaigns: list, sent: sum('sent'), spent: sum('spent'), waiting: sum('waiting'), pipeline: sum('pipeline'), total: sum('spent') + sum('pipeline') };
+}
 async function buildUsage(env, s) {
   const now = Date.now(), since = now - 30 * 86400000;
   const rate = Number(s.sms_rate_est ?? 0.0085), inP = Number(s.deepseek_in_per_m ?? 0.28), outP = Number(s.deepseek_out_per_m ?? 0.42);
@@ -2247,7 +2267,8 @@ async function buildUsage(env, s) {
     deepseek.periods[key] = { calls: l.length, tokens, cost, avg: l.length ? cost / l.length : null };
   }
   deepseek.used = deepseek.periods['30d'].calls > 0;
-  return { sms, deepseek, rates: { sms_estimate: rate, deepseek_in_per_m: inP, deepseek_out_per_m: outP } };
+  const campaign_cost = await campaignCost(env, rate);
+  return { sms, deepseek, campaign_cost, rates: { sms_estimate: rate, deepseek_in_per_m: inP, deepseek_out_per_m: outP } };
 }
 const balanceLine = (b, name, dashboard) => b?.amount != null ? `${name} balance: ${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : cents(b.amount)}${b.available === false ? ' (not available for use)' : ''}${b.low_threshold != null && b.amount < b.low_threshold ? ' ⚠️ below your low-balance alert' : ''}` : `${name} balance: ${b?.configured === false ? 'not set up' : b?.missing ? 'not set up' : b?.error ? b.error : b?.needs_token ? `add a Personal Access Token as the Worker secret SIGNALWIRE_PAT to show it (or check ${dashboard})` : `not shown by ${name}'s API, check ${dashboard}`}`;
 /** The Usage report as a short text (Telegram /usage). */
@@ -2261,6 +2282,8 @@ function usageText(u) {
     lines.push('', 'By number (30 days):');
     for (const n of u.sms.by_number) lines.push(`${prettyPhone(n.number)}: ${n.count} · ${cents(n.cost)} · avg ${cents(n.avg, 4)}`);
   }
+  const cc = u.campaign_cost;
+  if (cc && (cc.sent || cc.waiting)) lines.push('', '📣 Campaigns (estimated)', `Spent so far: ${cents(cc.spent)} · ${cc.sent} texts`, `In the pipeline: ${cents(cc.pipeline)} · ${cc.waiting} texts waiting`, `Total when all are sent: ${cents(cc.total)}`);
   lines.push('', balanceLine(u.sms.balance, 'SignalWire', 'the SignalWire dashboard'), '', '🤖 DeepSeek (reads unclear replies)');
   if (u.deepseek.used) {
     for (const [key, label] of USAGE_PERIODS) { const p = u.deepseek.periods[key]; if (p.calls) lines.push(`${label}: ${p.calls} repl${p.calls === 1 ? 'y' : 'ies'} read · ${p.tokens.toLocaleString('en-US')} tokens · about ${cents(p.cost, 4)} · avg about ${cents(p.avg, 4)} per reply`); }

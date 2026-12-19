@@ -691,9 +691,22 @@ try {
   t('incoming text alerts you with sender and message', hook.status === 200 && be.tgLog.length === n0 + 1 && /^💬 .*\(415\) 555-0101\)?\nYes, interested/.test(be.tgLog.at(-1).text) && (be.tgLog.at(-1).reply_markup?.inline_keyboard.flat() || []).some((b) => /^https:\/\/me\.github\.io\/outreach-hub\/#\/inbox\?c=\d+$/.test(b.url || '')), be.tgLog.at(-1));
   t('the alert says what was done (even when nothing automatic happened) and has an Open in Outreach Hub button', /What was done:\n• Nothing automatic/.test(be.tgLog.at(-1).text) && be.tgLog.at(-1).reply_markup.inline_keyboard[0][0].text.includes('Open in Outreach Hub'), be.tgLog.at(-1));
   n0 = be.tgLog.length;
+  hook = await be.webhook('/hook/sms', { From: '+14155550199', Body: 'STOP', MessageSid: 'SMtg2off' });
+  const mutedAlerts = be.tgLog.length === n0, mutedHandled = (await call('GET', '/contacts?q=5550199')).data.contacts?.some?.((c) => c.dnc || c.sms_opt_out) !== false;
+  t('opt-out alerts: an obvious STOP reply sends no Telegram message by default (it is still handled), and the rulebook records H52', mutedAlerts && mutedHandled && (await call('GET', '/settings')).data.tg_optouts === false, { n: be.tgLog.length - n0 });
+  { const was = be.tgLog.length;
+    await be.webhookJson('/hook/telegram', { update_id: 20, message: { text: '/optouts on', chat: { id: 555 }, from: { id: 555 } } });
+    const turnedOn = (await call('GET', '/settings')).data.tg_optouts === true && /Opt-out alerts are ON/.test(be.tgLog.at(-1).text) && be.tgLog.length === was + 1;
+    t('opt-out alerts: /optouts on turns them on from Telegram and says so', turnedOn, be.tgLog.at(-1)); }
+  n0 = be.tgLog.length;
   hook = await be.webhook('/hook/sms', { From: '+14155559988', Body: 'STOP', MessageSid: 'SMtg2' });
   t('a STOP reply is flagged', be.tgLog.length === n0 + 1 && /^🚫 \(415\) 555-9988 replied STOP/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
   t('a STOP alert says what was done', /What was done:\n• Marked do-not-text/.test(be.tgLog.at(-1).text), be.tgLog.at(-1).text);
+  { const was = be.tgLog.length;
+    await be.webhookJson('/hook/telegram', { update_id: 21, message: { text: '/optouts off', chat: { id: 555 }, from: { id: 555 } } });
+    t('opt-out alerts: /optouts off turns them off again, a plain /optouts shows the state', (await call('GET', '/settings')).data.tg_optouts === false && /Opt-out alerts are OFF/.test(be.tgLog.at(-1).text) && be.tgLog.length === was + 1, be.tgLog.at(-1));
+    await be.webhookJson('/hook/telegram', { update_id: 22, message: { text: '/optouts', chat: { id: 555 }, from: { id: 555 } } });
+    t('opt-out alerts: /optouts alone only reports the state and changes nothing', /Opt-out alerts are OFF/.test(be.tgLog.at(-1).text) && (await call('GET', '/settings')).data.tg_optouts === false, be.tgLog.at(-1)); }
   n0 = be.tgLog.length;
   hook = await be.webhook('/hook/sms', { From: '+14155559955', Body: 'Multi family please', MessageSid: 'SMtg3' });
   t('a buy box reply shows their words and that the buy box was saved and they moved to Responsive Buyer, in one alert', be.tgLog.length === n0 + 1 && /^💬 .*\nMulti family please/.test(be.tgLog.at(-1).text) && /Saved their buy box \(multifamily/.test(be.tgLog.at(-1).text) && /Moved to Responsive Buyer/.test(be.tgLog.at(-1).text), be.tgLog.at(-1).text);
@@ -1801,6 +1814,8 @@ try {
   be.env.SIGNALWIRE_PAT = 'swpat_test';
   const us = (await call('GET', '/usage')).data;
   const near = (x, y) => Math.abs(x - y) < 1e-9;
+  { const cc = us.campaign_cost, book = await (await fetch('../RULEBOOK.md')).text(), row51 = (book.split('\n').find((l) => /^\| H51 \|/.test(l)) || '');
+    t('campaign cost: spent so far and the pipeline are shown per campaign and in total, as an estimate', !!cc && Array.isArray(cc.campaigns) && cc.rate > 0 && near(cc.total, cc.spent + cc.pipeline) && near(cc.pipeline, cc.campaigns.reduce((a, c) => a + c.pipeline, 0)) && cc.waiting === cc.campaigns.reduce((a, c) => a + c.waiting, 0) && cc.campaigns.every((c) => c.waiting >= 0 && c.sent >= 0) && /pipeline/.test(row51), cc); }
   t('usage: texts, cost and average per text for 24 hours, 7 days and 30 days (failed and received texts left out, an unpriced one estimated)', us.sms.source === 'signalwire' && us.sms.periods['24h'].count === 2 && near(us.sms.periods['24h'].cost, 0.0165) && us.sms.periods['24h'].estimated === 1 && near(us.sms.periods['24h'].avg, 0.00825) && us.sms.periods['7d'].count === 3 && near(us.sms.periods['7d'].cost, 0.0325) && us.sms.periods['30d'].count === 4 && near(us.sms.periods['30d'].avg, 0.010625), us.sms.periods);
   t('usage: average cost per text for each of your numbers', us.sms.by_number.length === 2 && near(us.sms.by_number.find((n) => n.number === '+14155550001').avg, 0.012) && near(us.sms.by_number.find((n) => n.number === '+14155550002').avg, 0.00925), us.sms.by_number);
   t('usage: SignalWire and DeepSeek available funds', us.sms.balance.amount === 41.27 && us.sms.balance.auto_topup === false && us.deepseek.balance.amount === 7.5 && us.deepseek.balance.configured, [us.sms.balance, us.deepseek.balance]);
