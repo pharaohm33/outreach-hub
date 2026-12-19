@@ -58,6 +58,19 @@ function failedCard(r, ui = { open: true, camp: '', page: 0 }) {
       <span class="row" style="gap:6px"><button class="btn sm" id="failed-prev"${page === 0 ? ' disabled' : ''}>Previous ${FAILED_PAGE}</button><span class="muted small">Page ${page + 1} of ${pages}</span><button class="btn sm" id="failed-next"${page >= pages - 1 ? ' disabled' : ''}>Next ${FAILED_PAGE}</button></span></div>` : ''}
 `;
 }
+/** H51: what campaigns cost: spent so far against what is still in the pipeline, as three figures and a row per campaign (an estimate; the pipeline is the most it can cost). */
+function costCard(u) {
+  if (!u) return '<h2>Campaign cost</h2><p class="muted">Loading&hellip;</p>';
+  const cc = u.campaign_cost;
+  if (u.error || !cc) return `<h2>Campaign cost</h2><p class="muted">${esc(u.error || 'The hub did not send the campaign cost yet: deploy the newest Worker.')}</p>`;
+  if (!cc.sent && !cc.waiting) return '<h2>Campaign cost</h2><p class="muted">No campaign has sent or queued any texts yet.</p>';
+  const big = (label, value, sub) => `<div class="card stat" style="margin:0"><div class="num">${value}</div><div class="lbl">${label}</div><div class="muted small">${sub}</div></div>`;
+  const rows = cc.campaigns.map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.status)}</td><td>${c.sent}</td><td>${usd(c.spent)}</td><td>${c.waiting}</td><td>${usd(c.pipeline)}</td><td>${usd(c.spent + c.pipeline)}</td></tr>`).join('');
+  return `<h2 style="margin:0 0 10px">Campaign cost</h2>
+    <div class="grid cols-3">${big('Spent so far', usd(cc.spent), `${cc.sent} texts sent`)}${big('In the pipeline', usd(cc.pipeline), `${cc.waiting} texts waiting`)}${big('Total when all are sent', usd(cc.total), 'spent + pipeline')}</div>
+    <div class="table-wrap" style="margin-top:10px"><table><thead><tr><th>Campaign</th><th>Status</th><th>Sent</th><th>Spent</th><th>Waiting</th><th>Pipeline</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table></div>
+    <p class="muted small" style="margin:6px 0 0">Estimated at about ${usd(cc.rate, 4)} a text segment. The pipeline counts every queued first text and follow-up, so it is the most it can cost: buyers who reply are not texted again, and a paused campaign sends nothing until you resume it.</p>`;
+}
 function usageCard(u) {
   if (!u) return '<h2>Usage and cost</h2><p class="muted">Loading&hellip;</p>';
   if (u.error) return `<h2>Usage and cost</h2><p class="muted">${esc(u.error)}</p>`;
@@ -65,12 +78,7 @@ function usageCard(u) {
   const smsRows = PERIODS.map(([k, label]) => { const p = sms.periods[k]; return `<tr><td>${label}</td><td>${p.count}</td><td>${usd(p.cost)}</td><td>${p.avg == null ? 'n/a' : usd(p.avg, 4)}${p.estimated ? ` <span class="muted small">(${p.estimated} not priced yet)</span>` : ''}</td></tr>`; }).join('');
   const numRows = sms.by_number.map((n) => `<tr><td>${esc(n.number)}</td><td>${n.count}</td><td>${usd(n.cost)}</td><td>${usd(n.avg, 4)}</td></tr>`).join('');
   const dsRows = PERIODS.map(([k, label]) => { const p = ds.periods[k]; return p.calls ? `<tr><td>${label}</td><td>${p.calls}</td><td>${p.tokens.toLocaleString('en-US')}</td><td>about ${usd(p.cost, 4)}</td><td>about ${usd(p.avg, 4)}</td></tr>` : ''; }).join('');
-  const cc = u.campaign_cost, ccRows = ((cc && cc.campaigns) || []).map((c) => `<tr><td>${esc(c.name)}</td><td>${esc(c.status)}</td><td>${c.sent}</td><td>${usd(c.spent)}</td><td>${c.waiting}</td><td>${usd(c.pipeline)}</td></tr>`).join('');
-  const ccCard = cc && (cc.sent || cc.waiting) ? `<div class="alert" style="margin:12px 0 0"><strong>Campaign cost (estimated):</strong> spent so far <strong>${usd(cc.spent)}</strong> (${cc.sent} texts) &middot; in the pipeline <strong>${usd(cc.pipeline)}</strong> (${cc.waiting} texts waiting) &middot; total when all are sent <strong>${usd(cc.total)}</strong>
-      <div class="table-wrap" style="margin-top:8px"><table><thead><tr><th>Campaign</th><th>Status</th><th>Sent</th><th>Spent</th><th>Waiting</th><th>Pipeline</th></tr></thead><tbody>${ccRows}</tbody></table></div>
-      <p class="muted small" style="margin:6px 0 0">At about ${usd(cc.rate, 4)} a text segment. The pipeline is the most it can cost: buyers who reply are not texted again, and a paused campaign sends nothing until you resume it.</p></div>` : '';
   return `<div class="row" style="justify-content:space-between"><h2 style="margin:0">Usage and cost</h2><span class="muted small">Also in Telegram: send <code>/usage</code></span></div>
-    ${ccCard}
     <div class="grid cols-2" style="margin-top:12px">
       <div><h3 style="margin:0 0 6px">Texts (SignalWire)</h3>
         <div class="alert" style="margin:0 0 8px"><strong>Available funds:</strong> ${balText(sms.balance, 'SignalWire', 'the SignalWire dashboard')}</div>
@@ -115,6 +123,7 @@ export default {
     root.innerHTML = `
       <div class="page-head"><div><h1>Dashboard</h1><div class="sub">Last 24 hours</div></div></div>
       ${s.configured ? `<div class="card" id="reg-card" style="margin-bottom:14px">${regCard(ctx.registration)}</div>` : ''}
+      <div class="card" id="cost-card" style="margin-bottom:14px">${costCard(null)}</div>
       <div class="card" id="usage-card" style="margin-bottom:14px">${usageCard(null)}</div>
       <div class="card" id="score-card" style="margin-bottom:14px">${scoreCard(null)}</div>
       <div class="card" id="failed-card" style="margin-bottom:14px">${failedCard(null)}</div>
@@ -144,7 +153,7 @@ export default {
         <p class="muted" style="margin:0">Only text people who agreed to hear from you, honour STOP replies (this app does it automatically), and keep calls inside the hours set in Settings.
         Prerecorded voicemail drops count as calls under US rules (TCPA): only use them on numbers you have the right to contact, and scrub against the Do Not Call registry yourself.</p>
       </div>`;
-    const uc = root.querySelector('#usage-card');
+    const uc = root.querySelector('#usage-card'), cost = root.querySelector('#cost-card');
     const sc = root.querySelector('#score-card');
     const fc = root.querySelector('#failed-card');
     let fui = { open: true, camp: '', page: 0 };
@@ -165,7 +174,7 @@ export default {
       };
     };
     if (sc || fc) get('/score-report').then((r) => { if (sc) sc.innerHTML = scoreCard(r); if (fc) showFailed(r); }).catch((e) => { if (sc) sc.innerHTML = scoreCard({ error: e.message }); if (fc) fc.innerHTML = failedCard({ error: e.message }); });
-    if (uc) get('/usage').then((u) => { uc.innerHTML = usageCard(u); }).catch((e) => { uc.innerHTML = usageCard({ error: e.message }); });
+    if (uc || cost) get('/usage').then((u) => { if (uc) uc.innerHTML = usageCard(u); if (cost) cost.innerHTML = costCard(u); }).catch((e) => { if (uc) uc.innerHTML = usageCard({ error: e.message }); if (cost) cost.innerHTML = costCard({ error: e.message }); });
     const card = root.querySelector('#reg-card');
     if (card) {
       const refresh = async () => { card.innerHTML = regCard(null); card.innerHTML = regCard(await ctx.refreshRegistration()); };
