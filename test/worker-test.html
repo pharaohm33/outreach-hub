@@ -2019,6 +2019,9 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   const row = (book.split('\n').find((l) => /^\| H43 \|/.test(l)) || '');
   t("xleads search ladder: the hub's rulebook records the city, 3 nearest cities, then state order and the 50% AVM and/or price history match", /own city first/.test(row) && /3 nearest cities/.test(row) && /whole state only as the last resort/.test(row) && /within 50%/.test(row) && /AVM of their property and\/or what they paid/.test(row), row.slice(0, 120));
   t('xleads search ladder: a deal that falls short is reported, never loosened quietly', /Nothing is loosened quietly/.test(row) && /never loosened quietly/.test(claude) && /search ladder/.test(claude), claude.slice(-200));
+  const row44 = (book.split('\n').find((l) => /^\| H44 \|/.test(l)) || ''), row45 = (book.split('\n').find((l) => /^\| H45 \|/.test(l)) || '');
+  t("no duplicate phone numbers: the hub's rulebook records the layers and the 1,500 row export cap", /No duplicate phone numbers, ever/.test(row44) && /matches contacts by number/.test(row44) && /1,500 rows/.test(row44) && /No duplicate phone numbers/.test(claude) && /1,500 rows/.test(claude), row44.slice(0, 120));
+  t("list settings: the hub's rulebook records what each saved list keeps", /search places, value basis/.test(row45) && /export option/.test(row45) && /list keeps the settings/.test(claude), row45.slice(0, 120));
 }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
