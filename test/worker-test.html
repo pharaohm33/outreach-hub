@@ -2013,10 +2013,17 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   await call('DELETE', `/deals/${D.id}`);
   { const q = be.sdb.exec(`SELECT count(*) FROM deal_comps WHERE deal_id = ${D.id}`)[0]; t('comp records: deleting a deal deletes its comp records', q.values[0][0] === 0, q.values); }
 }
+// Xleads search ladder (H43): the hub only records it (the browser agent enforces it), so check it is written where the working agreements and the rulebook are read
+{
+  const book = await (await fetch('../RULEBOOK.md')).text(), claude = await (await fetch('../CLAUDE.md')).text();
+  const row = (book.split('\n').find((l) => /^\| H43 \|/.test(l)) || '');
+  t("xleads search ladder: the hub's rulebook records the city, 3 nearest cities, then state order and the 50% AVM and/or price history match", /own city first/.test(row) && /3 nearest cities/.test(row) && /whole state only as the last resort/.test(row) && /within 50%/.test(row) && /AVM of their property and\/or what they paid/.test(row), row.slice(0, 120));
+  t('xleads search ladder: a deal that falls short is reported, never loosened quietly', /Nothing is loosened quietly/.test(row) && /never loosened quietly/.test(claude) && /search ladder/.test(claude), claude.slice(-200));
+}
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
-  const files = ['../worker/src/index.js', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js'];
+  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js'];
   const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
   const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
   t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);
