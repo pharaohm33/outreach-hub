@@ -1534,8 +1534,11 @@ function dealBreakdown(deal, s = {}) {
   ].filter(Boolean).join('\n');
 }
 /** One figure per line ("Asking: $225,000", "ARV: $300,000", "Est. rehab: $40,000"), only the figures the deal has. */
+/** H47: the ARV is shown in a text only when asking + rehab is at most 80% of it; otherwise every text (first, touch points, replies) leaves the ARV out. */
+const ARV_SHOW_MAX = 0.8;
+const arvShown = (deal) => Number(deal?.arv) > 0 && (Number(deal.price) || 0) + (Number(deal.rehab) || 0) <= Number(deal.arv) * ARV_SHOW_MAX;
 function dealNumbers(deal) {
-  return [Number(deal.price) > 0 && `Asking: ${money(deal.price)}`, Number(deal.arv) > 0 && `ARV: ${money(deal.arv)}`, Number(deal.rehab) > 0 && `Est. rehab: ${money(deal.rehab)}`].filter(Boolean).join('\n');
+  return [Number(deal.price) > 0 && `Asking: ${money(deal.price)}`, arvShown(deal) && `ARV: ${money(deal.arv)}`, Number(deal.rehab) > 0 && `Est. rehab: ${money(deal.rehab)}`].filter(Boolean).join('\n');
 }
 /** When InvestorLift says the deal works for flippers AND for landlords, and the buy-and-hold cash-on-cash return is above coc_min percent (8% by default), the first text says so. */
 function dealFit(deal, s = {}) {
@@ -1571,7 +1574,7 @@ function dealTokens(deal, s, kind = 'first') {
   return {
     full_address: dealFullAddress(deal) || place || deal.name,
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', zip: dealZip(deal), county: deal.county || '',
-    price: money(deal.price) || 'price on request', arv: money(deal.arv), rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
+    price: money(deal.price) || 'price on request', arv: arvShown(deal) ? money(deal.arv) : '', rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
     type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '', pictures: deal.pictures_note || (Number(deal.photos) > 0 ? 'Pictures: the photos are in that link.' : ''),
   };
@@ -1593,7 +1596,7 @@ function deadlineLine(deal, s, kind) {
   if (!d) return '';
   return `Offers are due ${d.when} (${d.n === 0 ? 'today' : d.n === 1 ? '1 day left' : `${d.n} days left`}).` + (kind === 'first' ? ' Reply "More Info" for more details.' : '');
 }
-function fillDeal(text, deal, s, kind = 'first') {
+function fillDeal(text, deal, s, kind = 'first', opts = {}) {
   // RULE: a deal with an offer deadline says so. First text: the call to action ends the text (it replaces "Want more details?"), right before the opt-out line. Follow-up: before "Let us know if you are interested".
   const dl = deadlineLine(deal, s, kind);
   if (dl && !/Offers are due/i.test(text)) {
@@ -1607,7 +1610,7 @@ function fillDeal(text, deal, s, kind = 'first') {
   if (zip && !/\{\{zip\}\}/.test(text) && !text.includes(zip)) text = String(text).replace(/\{\{city\}\},\s*\{\{state\}\}/, '$& {{zip}}');
   // RULE: the follow-up always gives the deal's full street address when the source has one, even in a template without {{extras}}, {{address}} or {{full_address}}. It goes right under the greeting, at the top, with the deal link and the note about pictures.
   const fa = dealFullAddress(deal);
-  if (kind === 'follow' && fa && !/\{\{(extras|address|full_address)\}\}/.test(text) && !String(text).includes(deal.address)) {
+  if (kind === 'follow' && !opts.noAddress && fa && !/\{\{(extras|address|full_address)\}\}/.test(text) && !String(text).includes(deal.address)) {
     const t = String(text), i = t.indexOf('\n\n');
     text = i >= 0 ? t.slice(0, i) + '\n\nAddress: ' + fa + t.slice(i) : t.trimEnd() + '\n\nAddress: ' + fa;
   }
@@ -1631,6 +1634,7 @@ function dealWarnings(text, deal, s) {
   if (/\{\{numbers\}\}/.test(text)) {
     const miss = [!(Number(deal.price) > 0) && 'price', !(Number(deal.arv) > 0) && 'ARV', !(Number(deal.rehab) > 0) && 'rehab estimate'].filter(Boolean);
     if (miss.length) w.push(`This deal has no ${miss.join(', ')} yet, so the text leaves ${miss.length === 1 ? 'it' : 'them'} out.`);
+    if (Number(deal.arv) > 0 && !arvShown(deal)) w.push(`The ARV is left out: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / Number(deal.arv)) * 100)}% of the ARV and the text shows an ARV only up to ${Math.round(ARV_SHOW_MAX * 100)}%.`);
   }
   if (/\{\{extras\}\}/.test(text) && !dealExtras(deal)) w.push('This deal has no street address or photos yet, so the text will not mention them.');
   if (/\{\{breakdown\}\}/.test(text) && !dealBreakdown(deal, s)) {
@@ -2001,7 +2005,7 @@ function picturesReplyTemplate(deal) {
   const lit = (x) => String(x || '').replace(/[{}]/g, '').trim();
   const level = lit(deal?.rehab_level), range = lit(deal?.repair_range);
   // the numbers that show there is room in it: asking price, ARV and the repair range (each only when the deal has it), with the due-diligence line that always goes with figures
-  const nums = [Number(deal?.price) > 0 ? 'Asking price: {{price}}' : '', Number(deal?.arv) > 0 ? 'ARV: {{arv}}' : '', range ? `Estimated repair range: ${range}` : ''].filter(Boolean).join('\n');
+  const nums = [Number(deal?.price) > 0 ? 'Asking price: {{price}}' : '', arvShown(deal) ? 'ARV: {{arv}}' : '', range ? `Estimated repair range: ${range}` : ''].filter(Boolean).join('\n');
   return `Hi {{first_name}}, ${level ? `this is a ${level} deal. ` : ''}We don't currently have additional pictures, which we know would be very helpful, but if you'd please let us know some availability for a walkthrough we could work with you to set it up.${nums ? `\n\n${nums}\n\n{{disclaimer}}` : ''}\n\n{{deadline_sentence}}`;
 }
 const PROPOSAL_DRAFTS = {
@@ -2862,7 +2866,7 @@ const ROUTES = [
     }
     const now = Date.now();
     const drip = Math.max(0, Math.min(parseInt(body.drip_seconds, 10) || 0, 86400)); // 0 = no drip, send in fast batches
-    const withFooter = (b) => addFooter(deal ? fillDeal(b, deal, s, 'follow') : b, s, body.append_footer ?? s.append_footer);
+    const withFooter = (b) => addFooter(deal ? fillDeal(b, deal, s, 'follow', { noAddress: true }) : b, s, body.append_footer ?? s.append_footer);   // H46: a touch point goes to buyers who have not answered, so it never gives the street address away
     const followups = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => ({
       body: String(f?.body || '').trim(), delay_ms: Math.round(Number(f?.delay_minutes) * 60000),
     }));
@@ -2909,7 +2913,9 @@ const ROUTES = [
     const previews = rows.map((c) => ({ contact_id: c.id, name: [c.first_name, c.last_name].filter(Boolean).join(' ') || c.company || '', phone: c.phone, text: mergeContact(text, c) }));
     if (!previews.length) previews.push({ contact_id: 0, name: 'Example (nobody matches yet)', phone: '', text: mergeContact(text, { first_name: 'Alex', last_name: 'Smith', company: 'Acme' }) });
     const fu = String(body.reply_body || '').trim();
-    return { total, previews, warnings, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '', schedule: deal ? dealSchedule(s, deal, total, body.drip_seconds) : null };
+    const touches = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => String(f?.body || '').trim()).filter(Boolean)   // the touch points exactly as a campaign queues them (H46: no street address)
+      .map((x) => mergeContact(addFooter(deal ? fillDeal(x, deal, s, 'follow', { noAddress: true }) : x, s, body.append_footer ?? s.append_footer), rows[0] || { first_name: 'Alex' }));
+    return { total, previews, warnings, touch_previews: touches, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '', schedule: deal ? dealSchedule(s, deal, total, body.drip_seconds) : null };
   }],
   /* buyer answers to deal texts: follow-ups waiting for your OK */
   ['GET', /^\/replies$/, async ({ env }) => all(env, `SELECT r.id, r.reply, r.verdict, r.draft, r.created_at, c.first_name, c.last_name, c.phone, c.company, d.name AS deal_name

@@ -985,10 +985,10 @@ try {
   t('dates: any spelling becomes yyyy-mm-dd', isoDate('1/7/2026') === '2026-01-07' && isoDate('2025-09-14') === '2025-09-14' && isoDate('nonsense') === '' && isoDate('') === '', [isoDate('1/7/2026')]);
 
   /* ---------- deal details come from the site (address, link, county, price) ---------- */
-  const ph = { id: 'uuid-ph', code: 'NC-7', city: 'Point Harbor', state: 'NC', county: 'Currituck', status: 'Active', type: 'Single Family', price: 225000, arv: 310000, rehab: 45000, photos: 12, address: '', link: 'https://sendmybuyer.com/deals/uuid-ph.html' };
+  const ph = { id: 'uuid-ph', code: 'NC-7', city: 'Point Harbor', state: 'NC', county: 'Currituck', status: 'Active', type: 'Single Family', price: 225000, arv: 350000, rehab: 45000, photos: 12, address: '', link: 'https://sendmybuyer.com/deals/uuid-ph.html' };
   r = await call('POST', '/deals/sync', { deals: [ph] });
   let phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
-  t('sync brings county, price, ARV, rehab, photo count, type and the page link; no address yet', r.data.created === 1 && phd.county === 'Currituck' && phd.price === 225000 && phd.arv === 310000 && phd.rehab === 45000 && phd.photos === 12 && phd.asset_type === 'Single Family' && phd.link === ph.link && phd.address === '', phd);
+  t('sync brings county, price, ARV, rehab, photo count, type and the page link; no address yet', r.data.created === 1 && phd.county === 'Currituck' && phd.price === 225000 && phd.arv === 350000 && phd.rehab === 45000 && phd.photos === 12 && phd.asset_type === 'Single Family' && phd.link === ph.link && phd.address === '', phd);
   await call('PUT', `/deals/${phd.id}`, { address: '105 Beachcomber Ct' });
   r = await call('POST', '/deals/sync', { deals: [ph] });
   phd = (await call('GET', `/deals/${phd.id}`)).data.deal;
@@ -1047,11 +1047,11 @@ try {
     t('an old-style follow-up without an address line gets the address right under its greeting', /^Thanks [^\n]+!\n\nAddress: [^\n]+\n\nAsking/.test(pvo), pvo);
     const pvf = (await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', reply_body: 'Thanks!\n\nAddress: {{full_address}}\n\nLet us know if you are interested.', deal: phd.id, append_footer: false, limit: 1 })).data.reply_preview;
     t('{{full_address}} gives the street, city and state once', /Address: [^\n]*\n/.test(pvf) && (pvf.match(/Point Harbor|Harbor/g) || []).length <= 1, pvf); }
-  t('preview: shows what a yes will get (price, ARV, rehab, address, link, pictures line, interested question, opt-out; the follow-up gives the full street address)', /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details: https:\/\/[^\s]+uuid-ph\.html\nPictures: the photos are in that link\.\n\nAsking:/.test(pv.reply_preview) && /Let us know/.test(pv.reply_preview) && /Address: 105 Beachcomber Ct[^\n]*\nFull details:/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
-  t('intro text: has the basic numbers, the due-diligence line, no "looks like what you have been buying", and the quit line last', pv.previews.every((p) => /Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\. Please verify everything with your own due diligence\.\n\nWant more details\?/.test(p.text) && !/looks like/.test(p.text)), pv.previews[0]);
+  t('preview: shows what a yes will get (price, ARV, rehab, address, link, pictures line, interested question, opt-out; the follow-up gives the full street address)', /Asking: \$225,000\nARV: \$350,000\nEst\. rehab: \$45,000/.test(pv.reply_preview) && /Full details: https:\/\/[^\s]+uuid-ph\.html\nPictures: the photos are in that link\.\n\nAsking:/.test(pv.reply_preview) && /Let us know/.test(pv.reply_preview) && /Address: 105 Beachcomber Ct[^\n]*\nFull details:/.test(pv.reply_preview) && /uuid-ph\.html/.test(pv.reply_preview) && /interested/.test(pv.reply_preview) && /QUIT/.test(pv.reply_preview) && !/\{\{/.test(pv.reply_preview), pv.reply_preview);
+  t('intro text: has the basic numbers, the due-diligence line, no "looks like what you have been buying", and the quit line last', pv.previews.every((p) => /Asking: \$225,000\nARV: \$350,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\. Please verify everything with your own due diligence\.\n\nWant more details\?/.test(p.text) && !/looks like/.test(p.text)), pv.previews[0]);
   t('follow-up: the profit numbers come with the due-diligence line, once', /Flip profit/.test(pv.reply_preview) ? (pv.reply_preview.match(/due diligence/g) || []).length === 1 : true, pv.reply_preview);
   r = await call('POST', '/campaigns/preview', { body: 'Deal numbers: {{numbers}}', deal: phd.id, append_footer: false, limit: 1 });
-  t('a text that shows the figures always gets the due-diligence line, even when you leave out {{disclaimer}}', /^Deal numbers: Asking: \$225,000\nARV: \$310,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\./.test(r.data.previews[0].text), r.data.previews[0]);
+  t('a text that shows the figures always gets the due-diligence line, even when you leave out {{disclaimer}}', /^Deal numbers: Asking: \$225,000\nARV: \$350,000\nEst\. rehab: \$45,000\n\nAll numbers are estimates\./.test(r.data.previews[0].text), r.data.previews[0]);
   r = await call('POST', '/campaigns/preview', { body: 'Hi {{first_name}}, a deal in {{city}}.', deal: phd.id, append_footer: false, limit: 1 });
   t('a text with no figures is left alone (no due-diligence line)', r.data.previews[0].text === 'Hi Greta, a deal in Point Harbor.' || !/due diligence/.test(r.data.previews[0].text), r.data.previews[0]);
   r = await call('POST', '/campaigns', { name: 'No deal', body: 'Hi {{first_name}}, {{numbers}}', tag: 'kh-deal' });
@@ -1095,7 +1095,7 @@ try {
   t('manual: a clear yes has no Interested / Not interested buttons (they are already moved to Interested)', !draftBtns.some((b) => /^R[IN]\|/.test(b.callback_data)), draftBtns);
   t('manual: nothing was sent to the buyer yet', (await call('GET', `/contacts/${greta.id}/messages`)).data.messages.filter((m) => m.direction === 'out').length === 1);
   r = await call('GET', '/replies');
-  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /ARV: \$310,000/.test(r.data[0].draft), r.data);
+  t('manual: the draft also waits in the hub', r.data.length === 1 && r.data[0].first_name === 'Greta' && /ARV: \$350,000/.test(r.data[0].draft), r.data);
   const tap2 = (data) => be.webhookJson('/hook/telegram', { update_id: 2, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 11 } } });
   await tap2(draftBtns.find((b) => /^RA/.test(b.callback_data)).callback_data);
   await call('POST', '/sms/process');
@@ -2021,6 +2021,18 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   t('xleads search ladder: a deal that falls short is reported, never loosened quietly', /Nothing is loosened quietly/.test(row) && /never loosened quietly/.test(claude) && /search ladder/.test(claude), claude.slice(-200));
   const row44 = (book.split('\n').find((l) => /^\| H44 \|/.test(l)) || ''), row45 = (book.split('\n').find((l) => /^\| H45 \|/.test(l)) || '');
   t("no duplicate phone numbers: the hub's rulebook records the layers and the 1,500 row export cap", /No duplicate phone numbers, ever/.test(row44) && /matches contacts by number/.test(row44) && /1,500 rows/.test(row44) && /No duplicate phone numbers/.test(claude) && /1,500 rows/.test(claude), row44.slice(0, 120));
+  { const row46 = (book.split('\n').find((l) => /^\| H46 \|/.test(l)) || '');
+    const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
+    const tp = (await call('POST', '/campaigns/preview', { body: 'Hi.\n\nWant more details?', deal: phd.id, append_footer: false, limit: 1, followups: [{ delay_minutes: 4320, body: 'Hi {{first_name}}, still have the {{type}} in {{city}}.\n\n{{numbers}}\n\nWant the address and photos?' }] })).data;
+    t('touch points: a campaign follow-up leaves the street address out, keeps the numbers, and the preview shows it', tp.touch_previews.length === 1 && !/Address:/.test(tp.touch_previews[0]) && !/Harbor Rd|\d+ [A-Z][a-z]+ (St|Rd|Dr|Ave)/.test(tp.touch_previews[0]) && /Asking:/.test(tp.touch_previews[0]) && /^Hi (Greta|Hal|Ivy|Alex)/.test(tp.touch_previews[0]), tp);
+    t('touch points: the reply to a yes still gives the address, and the rulebook records the touch point rule', /Address:/.test((await call('POST', '/campaigns/preview', { body: 'Hi.', deal: phd.id, append_footer: false, reply_body: 'Thanks {{first_name}}!\n\n{{numbers}}\n\nLet us know if you are interested.', limit: 1 })).data.reply_preview) && /never gives the deal's street address/.test(row46) && /At most 2 touch points/.test(row46), row46.slice(0, 120)); }
+  { const row47 = (book.split('\n').find((l) => /^\| H47 \|/.test(l)) || '');
+    const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
+    const was = (await call('GET', `/deals/${phd.id}`)).data.deal;
+    const prev = async (price, arv, rehab) => { await call('PUT', `/deals/${phd.id}`, { price, arv, rehab }); return (await call('POST', '/campaigns/preview', { body: 'Hi.\n\n{{numbers}}', deal: phd.id, append_footer: false, limit: 1, reply_body: 'Thanks.\n\n{{numbers}}' })).data; };
+    const ok = await prev(200000, 300000, 40000), no = await prev(200000, 300000, 50000);   // 240k = 80% shows, 250k = 83% does not
+    await call('PUT', `/deals/${phd.id}`, { price: was.price, arv: was.arv, rehab: was.rehab });
+    t('ARV 80% rule: the ARV shows only when asking + rehab is at most 80% of it', /ARV: \$300,000/.test(ok.previews[0].text) && /ARV: \$300,000/.test(ok.reply_preview) && !/ARV:/.test(no.previews[0].text) && !/ARV:/.test(no.reply_preview) && /Asking: \$200,000/.test(no.previews[0].text) && no.warnings.some((w) => /ARV is left out/.test(w)) && /at most 80%/.test(row47), { ok, no }); }
   t("list settings: the hub's rulebook records what each saved list keeps", /search places, value basis/.test(row45) && /export option/.test(row45) && /list keeps the settings/.test(claude), row45.slice(0, 120));
 }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
