@@ -149,6 +149,7 @@ const COLUMNS = [
   ['deal_nudges', 'stage', "TEXT NOT NULL DEFAULT ''"],   // where this buyer stands on this deal after a reply: declined, paused, objecting, engaged ('' = just following the schedule)
   ['deal_nudges', 'ok_at', 'INTEGER NOT NULL DEFAULT 0'],   // when you said "they have what they need, keep going": a reply from before then no longer stops the schedule
   ['deals', 'rehab_level', "TEXT NOT NULL DEFAULT ''"], ['deals', 'repair_range', "TEXT NOT NULL DEFAULT ''"],   // for the reply to a buyer who asks for pictures: what kind of rehab it is ("major/full rehab") and the estimated repair range
+  ['deals', 'arv_text', "TEXT NOT NULL DEFAULT ''"],   // H49: what texts say in place of the ARV figure (for example "$320,000-$350,000"); set on purpose by you, and it is shown even when the 80% rule would hide the ARV
   ['deals', 'pictures_note', "TEXT NOT NULL DEFAULT ''"],   // what a text says about pictures for this deal ({{pictures}}); empty = nothing
   ['contacts', 'phone_score', 'INTEGER'], // the skip-trace file's activity score for the main number (0 to 100), to learn which scores actually reach people
   ['messages', 'from_number', "TEXT NOT NULL DEFAULT ''"], // the number of yours that actually sent it
@@ -1602,9 +1603,12 @@ function dealBreakdown(deal, s = {}) {
 /** One figure per line ("Asking: $225,000", "ARV: $300,000", "Est. rehab: $40,000"), only the figures the deal has. */
 /** H47: the ARV is shown in a text only when asking + rehab is at most 80% of it; otherwise every text (first, touch points, replies) leaves the ARV out. */
 const ARV_SHOW_MAX = 0.8;
-const arvShown = (deal) => Number(deal?.arv) > 0 && (Number(deal.price) || 0) + (Number(deal.rehab) || 0) <= Number(deal.arv) * ARV_SHOW_MAX;
+const arvShown = (deal) => Number(deal?.arv) > 0 && (!!String(deal.arv_text || '').trim() || (Number(deal.price) || 0) + (Number(deal.rehab) || 0) <= Number(deal.arv) * ARV_SHOW_MAX);
+/** H49: for vacant land the line says "Post development value of the land" (what a finished home on it is worth), never "ARV"; arv_text (your own wording, like "$320,000-$350,000") replaces the figure. */
+const arvWord = (deal) => (propKind(deal?.asset_type) === 'land' ? 'Post development value of the land' : 'ARV');
+const arvFigure = (deal) => String(deal?.arv_text || '').trim() || money(deal.arv);
 function dealNumbers(deal) {
-  return [Number(deal.price) > 0 && `Asking: ${money(deal.price)}`, arvShown(deal) && `ARV: ${money(deal.arv)}`, Number(deal.rehab) > 0 && `Est. rehab: ${money(deal.rehab)}`].filter(Boolean).join('\n');
+  return [Number(deal.price) > 0 && `Asking: ${money(deal.price)}`, arvShown(deal) && `${arvWord(deal)}: ${arvFigure(deal)}`, Number(deal.rehab) > 0 && `Est. rehab: ${money(deal.rehab)}`].filter(Boolean).join('\n');
 }
 /** When InvestorLift says the deal works for flippers AND for landlords, and the buy-and-hold cash-on-cash return is above coc_min percent (8% by default), the first text says so. */
 function dealFit(deal, s = {}) {
@@ -1640,7 +1644,7 @@ function dealTokens(deal, s, kind = 'first') {
   return {
     full_address: dealFullAddress(deal) || place || deal.name,
     address: [deal.address, place].filter(Boolean).join(', ') || deal.name, city: deal.city || '', state: deal.state || '', zip: dealZip(deal), county: deal.county || '',
-    price: money(deal.price) || 'price on request', arv: arvShown(deal) ? money(deal.arv) : '', rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
+    price: money(deal.price) || 'price on request', arv: arvShown(deal) ? arvFigure(deal) : '', rehab: money(deal.rehab), numbers: dealNumbers(deal), extras: dealExtras(deal, kind),
     type: deal.asset_type || 'investment property', link: deal.link || '', breakdown: dealBreakdown(deal, s), disclaimer: hasFigures(deal, s) ? DISCLAIMER : '', fit: dealFit(deal, s),
     deal: deal.name, sender_name: s.sender_name || '', company_name: s.company_name || '', pictures: deal.pictures_note || (Number(deal.photos) > 0 ? 'Pictures: the photos are in that link.' : ''),
   };
@@ -1692,6 +1696,10 @@ const addFooter = (text, s, on) => (on && s.sms_footer && !/stop|quit/i.test(tex
 /** Problems worth showing before sending: tokens the deal has nothing for. */
 function dealWarnings(text, deal, s) {
   const w = [];
+  // H50: a deal with no street address, no pictures, or 2 or fewer pictures is flagged for you to look at before its campaign starts
+  if (!dealFullAddress(deal)) w.push('REVIEW FIRST: this deal has no street address.');
+  const ph = Number(deal?.photos) || 0;
+  if (ph === 0) w.push('REVIEW FIRST: this deal has no pictures.'); else if (ph <= 2) w.push(`REVIEW FIRST: this deal has only ${ph} picture${ph === 1 ? '' : 's'} (3 or more is the minimum).`);
   if (/\{\{zip\}\}/.test(text) && !dealZip(deal)) w.push('This deal has no zip code yet (type it at the end of its address, like "12 Main St, Duck, NC 27949"), so texts leave it out.');
   if (/\{\{full_address\}\}/.test(text) && !dealFullAddress(deal)) w.push('This deal has no street address yet, so {{full_address}} shows only the city and state. Add it on the deal.');
   if (/\{\{address\}\}/.test(text) && !deal.address) w.push('This deal has no street address yet, so texts show only the city and state. Add it on the deal.');
@@ -1700,6 +1708,7 @@ function dealWarnings(text, deal, s) {
   if (/\{\{numbers\}\}/.test(text)) {
     const miss = [!(Number(deal.price) > 0) && 'price', !(Number(deal.arv) > 0) && 'ARV', !(Number(deal.rehab) > 0) && 'rehab estimate'].filter(Boolean);
     if (miss.length) w.push(`This deal has no ${miss.join(', ')} yet, so the text leaves ${miss.length === 1 ? 'it' : 'them'} out.`);
+    if (String(deal.arv_text || '').trim() && (Number(deal.price) || 0) + (Number(deal.rehab) || 0) > Number(deal.arv) * ARV_SHOW_MAX) w.push(`The ARV shows as "${String(deal.arv_text).trim()}" on purpose: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / Number(deal.arv)) * 100)}% of the ARV, an exception you set.`);
     if (Number(deal.arv) > 0 && !arvShown(deal)) w.push(`The ARV is left out: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / Number(deal.arv)) * 100)}% of the ARV and the text shows an ARV only up to ${Math.round(ARV_SHOW_MAX * 100)}%.`);
   }
   if (/\{\{extras\}\}/.test(text) && !dealExtras(deal)) w.push('This deal has no street address or photos yet, so the text will not mention them.');
@@ -2071,7 +2080,7 @@ function picturesReplyTemplate(deal) {
   const lit = (x) => String(x || '').replace(/[{}]/g, '').trim();
   const level = lit(deal?.rehab_level), range = lit(deal?.repair_range);
   // the numbers that show there is room in it: asking price, ARV and the repair range (each only when the deal has it), with the due-diligence line that always goes with figures
-  const nums = [Number(deal?.price) > 0 ? 'Asking price: {{price}}' : '', arvShown(deal) ? 'ARV: {{arv}}' : '', range ? `Estimated repair range: ${range}` : ''].filter(Boolean).join('\n');
+  const nums = [Number(deal?.price) > 0 ? 'Asking price: {{price}}' : '', arvShown(deal) ? `${arvWord(deal)}: {{arv}}` : '', range ? `Estimated repair range: ${range}` : ''].filter(Boolean).join('\n');
   return `Hi {{first_name}}, ${level ? `this is a ${level} deal. ` : ''}We don't currently have additional pictures, which we know would be very helpful, but if you'd please let us know some availability for a walkthrough we could work with you to set it up.${nums ? `\n\n${nums}\n\n{{disclaimer}}` : ''}\n\n{{deadline_sentence}}`;
 }
 const PROPOSAL_DRAFTS = {
@@ -2691,7 +2700,7 @@ const ROUTES = [
       const was = await first(env, 'SELECT status FROM deals WHERE id = ?', Number(args[0]));
       if (was && was.status !== body.status) { sets.push('closed_at = ?'); b.push(body.status === 'closed' ? Date.now() : 0); }   // remember when it went dead
     }
-    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300], ['pictures_note', 240], ['rehab_level', 60], ['repair_range', 60]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
+    for (const [k, n] of [['city', 60], ['state', 20], ['county', 60], ['asset_type', 60], ['address', 160], ['link', 300], ['pictures_note', 240], ['arv_text', 60], ['rehab_level', 60], ['repair_range', 60]]) if (k in body) { sets.push(`${k} = ?`); b.push(k === 'state' ? String(body[k] ?? '').trim().slice(0, 2).toUpperCase() : String(body[k] ?? '').trim().slice(0, n)); }
     for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
     if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }
     if ('offer_deadline' in body) { const v = String(body.offer_deadline ?? '').trim(); if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new ApiError(400, 'The offer deadline must look like 2026-12-18'); sets.push('offer_deadline = ?'); b.push(v); }

@@ -2033,6 +2033,18 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
     const ok = await prev(200000, 300000, 40000), no = await prev(200000, 300000, 50000);   // 240k = 80% shows, 250k = 83% does not
     await call('PUT', `/deals/${phd.id}`, { price: was.price, arv: was.arv, rehab: was.rehab });
     t('ARV 80% rule: the ARV shows only when asking + rehab is at most 80% of it', /ARV: \$300,000/.test(ok.previews[0].text) && /ARV: \$300,000/.test(ok.reply_preview) && !/ARV:/.test(no.previews[0].text) && !/ARV:/.test(no.reply_preview) && /Asking: \$200,000/.test(no.previews[0].text) && no.warnings.some((w) => /ARV is left out/.test(w)) && /at most 80%/.test(row47), { ok, no }); }
+  { const row49 = (book.split('\n').find((l) => /^\| H49 \|/.test(l)) || ''), row50 = (book.split('\n').find((l) => /^\| H50 \|/.test(l)) || '');
+    const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
+    const was = (await call('GET', `/deals/${phd.id}`)).data.deal;
+    const prev = async (patch) => { await call('PUT', `/deals/${phd.id}`, patch); return (await call('POST', '/campaigns/preview', { body: 'Hi.\n\n{{numbers}}', deal: phd.id, append_footer: false, limit: 1, reply_body: 'Thanks.\n\n{{numbers}}' })).data; };
+    const land = await prev({ asset_type: 'Land', price: 200000, arv: 600000, rehab: 0, arv_text: '' });                                   // land: the line is not called ARV
+    const exc = await prev({ asset_type: 'Single Family', price: 217000, arv: 350000, rehab: 70000, arv_text: '$320,000-$350,000' });    // 82%: hidden by the 80% rule unless you set your own wording
+    const hid = await prev({ arv_text: '' });
+    const few = await prev({ photos: 2, address: '12 Main St' }), none = await prev({ photos: 0, address: '' }), good = await prev({ photos: 5, address: '12 Main St, Duck, NC 27949' });
+    await call('PUT', `/deals/${phd.id}`, { asset_type: was.asset_type, price: was.price, arv: was.arv, rehab: was.rehab, arv_text: was.arv_text || '', photos: was.photos, address: was.address });
+    t('land: the line says post development value of the land, never ARV', /Post development value of the land: \$600,000/.test(land.previews[0].text) && /Post development value of the land: \$600,000/.test(land.reply_preview) && !/ARV:/.test(land.previews[0].text) && /Post development value of the land/.test(row49), land);
+    t('ARV exception: your own wording ($320,000-$350,000) shows even above 80%, the preview says it is on purpose, and clearing it hides the ARV again', /ARV: \$320,000-\$350,000/.test(exc.previews[0].text) && /ARV: \$320,000-\$350,000/.test(exc.reply_preview) && exc.warnings.some((w) => /on purpose/.test(w)) && !/ARV:/.test(hid.previews[0].text) && /arv_text/.test(row49), { exc, hid });
+    t('review flags: no address, no pictures, or 2 or fewer pictures is flagged before the campaign starts; 3 or more with an address is not', none.warnings.some((w) => /REVIEW FIRST: this deal has no street address/.test(w)) && none.warnings.some((w) => /REVIEW FIRST: this deal has no pictures/.test(w)) && few.warnings.some((w) => /only 2 pictures/.test(w)) && !few.warnings.some((w) => /no street address/.test(w)) && !good.warnings.some((w) => /REVIEW FIRST/.test(w)) && /2 or fewer pictures/.test(row50), { none: none.warnings, few: few.warnings, good: good.warnings }); }
   { const row48 = (book.split('\n').find((l) => /^\| H48 \|/.test(l)) || '');
     const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
     const cur = (await call('GET', '/settings')).data;
