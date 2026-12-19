@@ -49,6 +49,14 @@ function render() {
         </div>
 
         <div class="card">
+          <h2>Holidays</h2>
+          <p class="muted small">By default <strong>no deal texts go out on major US holidays</strong> (federal holidays and Easter Sunday), on the calendar day where the deal is; the texts wait and go out the next day. The list comes from DeepSeek once a year and is checked against a built-in calendar. Texts you write by hand are never blocked.</p>
+          <div class="row" style="flex-wrap:wrap;gap:8px;align-items:center"><button class="btn ${s.holiday_texts === true ? '' : 'primary'}" data-act="holiday-toggle" id="holiday-toggle">Texts on holidays: ${s.holiday_texts === true ? 'ON' : 'OFF (holidays skipped)'}</button>
+            <button class="btn sm" data-act="holiday-refresh">Ask DeepSeek for this year's holidays</button></div>
+          <div id="holiday-info" class="muted small" style="margin-top:10px">Checking today's date…</div>
+        </div>
+
+        <div class="card">
           <h2>New deal defaults</h2>
           <p class="muted small">How every new deal campaign starts, set up the way the PA deal ran. You can change either one on the campaign or on the deal.</p>
           <label>When a buyer answers a deal text<select id="reply_mode"><option value="auto" ${s.reply_mode === 'auto' ? 'selected' : ''}>Send the follow-up by itself to a clear yes</option><option value="manual" ${s.reply_mode === 'manual' ? 'selected' : ''}>I approve each follow-up (drafted for me, Telegram and here)</option><option value="off" ${s.reply_mode === 'off' ? 'selected' : ''}>Nothing, I answer in the Inbox</option></select></label>
@@ -109,6 +117,19 @@ Calls in:  ${esc(st.origin)}/hook/inbound-call?k=(secret, set for you)</pre></de
 
 const val = (id) => { const el = $('#' + id, root); return el.type === 'checkbox' ? el.checked : el.value; };
 
+
+async function loadHolidays() {
+  const box = $('#holiday-info', root);
+  if (!box) return;
+  try {
+    const h = await get('/holidays');
+    const c = h.check;
+    box.innerHTML = `${c.blocked ? `<strong>Today (${esc(c.date)}) is ${esc(c.holiday || 'a no-texting day')}: deal texts are on hold until tomorrow.</strong>` : `Today (${esc(c.date)}) is not a holiday, texts go out as usual.`}`
+      + `<br>Next: ${h.upcoming.map((x) => `${esc(x.name)} ${esc(x.date)}`).join(' · ')}`
+      + `<br>Source: ${esc(h.source)}${h.asked_at ? `, asked ${new Date(h.asked_at).toLocaleDateString()}` : ''}. Holiday texts are <strong>${h.holiday_texts ? 'ON' : 'OFF'}</strong>.`;
+  } catch (err) { box.textContent = err.message; }
+}
+
 async function loadNumbers() {
   const box = $('#numbers', root);
   box.textContent = 'Scanning your SignalWire account…';
@@ -134,6 +155,7 @@ export default {
     root = r; ctx = c;
     await ctx.refreshStatus();
     render();
+    loadHolidays();
     root.onchange = async (e) => {
       if (e.target.matches('select[data-act=rule]')) {
         const [mode, dealId] = e.target.value.split(':');
@@ -175,6 +197,21 @@ export default {
           ctx.status.settings = await put('/settings', body);
           toast('Settings saved', 'success');
           await ctx.refreshStatus();
+        } else if (act === 'holiday-toggle') {
+          b.disabled = true;
+          const on = !(ctx.status.settings.holiday_texts === true);
+          ctx.status.settings = await put('/settings', { holiday_texts: on });
+          toast(on ? 'Holiday texts are ON: texts will also go out on holidays.' : 'Holiday texts are OFF: no deal texts on major holidays.', 'success');
+          await ctx.refreshStatus();
+          render();
+          await loadHolidays();
+          await loadNumbers();
+        } else if (act === 'holiday-refresh') {
+          b.disabled = true;
+          const r = await post('/holidays/refresh', {});
+          toast(`DeepSeek gave ${r.count} holidays for ${r.year}.`, 'success');
+          await loadHolidays();
+          b.disabled = false;
         } else if (act === 'tgtest') {
           b.disabled = true;
           const tg = await post('/telegram/test', { app_url: location.origin + location.pathname });

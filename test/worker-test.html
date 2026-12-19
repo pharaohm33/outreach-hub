@@ -2033,6 +2033,27 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
     const ok = await prev(200000, 300000, 40000), no = await prev(200000, 300000, 50000);   // 240k = 80% shows, 250k = 83% does not
     await call('PUT', `/deals/${phd.id}`, { price: was.price, arv: was.arv, rehab: was.rehab });
     t('ARV 80% rule: the ARV shows only when asking + rehab is at most 80% of it', /ARV: \$300,000/.test(ok.previews[0].text) && /ARV: \$300,000/.test(ok.reply_preview) && !/ARV:/.test(no.previews[0].text) && !/ARV:/.test(no.reply_preview) && /Asking: \$200,000/.test(no.previews[0].text) && no.warnings.some((w) => /ARV is left out/.test(w)) && /at most 80%/.test(row47), { ok, no }); }
+  { const row48 = (book.split('\n').find((l) => /^\| H48 \|/.test(l)) || '');
+    const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');
+    const cur = (await call('GET', '/settings')).data;
+    const today = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/New_York' }).format(new Date());
+    const q = (b) => call('POST', '/campaigns/preview', Object.assign({ body: 'Hi.', deal: phd.id, append_footer: false, limit: 1 }, b || {}));
+    // the calendar: the rules give the right days, and holidays are skipped by default
+    const h27 = (await call('GET', '/holidays?year=2027')).data, h26 = (await call('GET', '/holidays?year=2026')).data;
+    const on = (h, name) => (h.dates.find((x) => x.name === name) || {}).date;
+    const calendar = on(h27, 'Easter Sunday') === '2027-03-28' && on(h27, 'Thanksgiving') === '2027-11-25' && on(h27, 'Martin Luther King Jr. Day') === '2027-01-18' && on(h27, 'Memorial Day') === '2027-05-31' && on(h27, 'Labor Day') === '2027-09-06' && on(h27, 'Columbus Day') === '2027-10-11' && on(h26, 'Christmas Day') === '2026-12-25' && on(h27, "New Year's Day") === '2027-01-01' && on(h26, 'Thanksgiving') === '2026-11-26';
+    const chk = async (d) => (await call('GET', `/holidays?date=${d}`)).data.check;
+    const xmas = await chk('2026-12-25'), ny = await chk('2027-01-01'), normal = await chk('2026-12-22');
+    // an ordinary day is blocked by an extra date; the preview says why
+    await call('PUT', '/settings', { deal_hours: true, no_text_dates: today });
+    const blocked = (await q()).data.schedule;
+    await call('PUT', '/settings', { no_text_dates: '' });
+    const other = (await q()).data.schedule;
+    // holiday texts ON turns the holiday skip off
+    await call('PUT', '/settings', { holiday_texts: true });
+    const xmasOn = await chk('2026-12-25');
+    await call('PUT', '/settings', { deal_hours: !!cur.deal_hours, no_text_dates: cur.no_text_dates || '', holiday_texts: !!cur.holiday_texts });
+    t('holiday texts: off by default, the list checks today and the preview says so', cur.holiday_texts === false && calendar && xmas.blocked && xmas.holiday === 'Christmas Day' && ny.blocked && ny.holiday === "New Year's Day" && !normal.blocked && xmasOn.blocked === false && blocked.open === false && /no-texting day/.test(blocked.text) && !/no-texting day/.test(other.text) && /by default no deal texts/i.test(row48), { calendar, xmas, ny, normal, xmasOn, blocked, other }); }
   t("list settings: the hub's rulebook records what each saved list keeps", /search places, value basis/.test(row45) && /export option/.test(row45) && /list keeps the settings/.test(claude), row45.slice(0, 120));
 }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).

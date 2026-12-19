@@ -188,6 +188,7 @@ const DEFAULTS = {
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
   deal_hours: true, deal_window_start: 420, deal_window_end: 1230, // deal texts only go out 7:00am-8:30pm in the deal's own local time (minutes after midnight); the rest wait for the next morning. Turn off with deal_hours
   sms_per_minute: 20, drip_seconds: 60, sms_footer: 'Reply QUIT to opt out.', append_footer: true,
+  holiday_texts: false, holiday_dates: '', no_text_dates: '', // H48: by default NO deal texts on major US holidays (federal holidays + Easter Sunday), counted on the calendar day where the deal is; the texts wait for the next day. holiday_texts = true turns that off. holiday_dates caches DeepSeek's list for the year; no_text_dates = extra days (yyyy-mm-dd) with no texts.
   // who a deal text says it is from, and the message to start from
   sender_name: 'Emmanuel', company_name: 'Suede Buffalo',
   deal_template: 'Hi {{first_name}}, this is {{sender_name}} with {{company_name}}.\n\nWe have a {{type}} deal in {{city}}, {{state}}. {{fit}}\n\n{{numbers}}\n\n{{disclaimer}}\n\nWant more details?',
@@ -212,7 +213,7 @@ const DEFAULTS = {
 };
 const SETTING_TYPES = {
   from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', agent_seen_at: 'int', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
-  sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
+  no_text_dates: 'str', holiday_texts: 'bool', holiday_dates: 'str', holiday_try_at: 'int', sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   tg_texts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
@@ -290,14 +291,61 @@ const dealTz = (deal) => STATE_TZ[String(deal?.state || '').trim().toUpperCase()
 const minutesIn = (tz, now) => { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(now).map((x) => [x.type, x.value])); return Number(p.hour) * 60 + Number(p.minute); };
 const clock = (m) => { const h = Math.floor(m / 60) % 24, mm = m % 60; return `${h % 12 || 12}${mm ? ':' + String(mm).padStart(2, '0') : ':00'}${h < 12 ? 'am' : 'pm'}`; };
 /** Is it inside the deal's texting hours where the deal is? { on: false } when you turned the rule off. known = false when the deal has no state we can place. */
+/** H48: the major US holidays of a year (federal holidays + Easter Sunday), worked out by the rules, not asked: the check for DeepSeek's list and the fallback when it is not there. */
+const ymd = (y, m, d) => `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+const nthWeekday = (y, m, wd, n) => 1 + ((wd - new Date(Date.UTC(y, m - 1, 1)).getUTCDay() + 7) % 7) + (n - 1) * 7;
+const lastWeekday = (y, m, wd) => { const e = new Date(Date.UTC(y, m, 0)); return e.getUTCDate() - ((e.getUTCDay() - wd + 7) % 7); };
+function easterOf(y) {
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100, d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3), h = (19 * a + b - d - g + 15) % 30, i = Math.floor(c / 4), k = c % 4, l = (32 + 2 * e + 2 * i - h - k) % 7, m = Math.floor((a + 11 * h + 22 * l) / 451);
+  return [Math.floor((h + l - 7 * m + 114) / 31), ((h + l - 7 * m + 114) % 31) + 1];
+}
+function builtinHolidays(y) {
+  const [em, ed] = easterOf(y);
+  return [[ymd(y, 1, 1), "New Year's Day"], [ymd(y, 1, nthWeekday(y, 1, 1, 3)), 'Martin Luther King Jr. Day'], [ymd(y, 2, nthWeekday(y, 2, 1, 3)), "Presidents' Day"], [ymd(y, em, ed), 'Easter Sunday'],
+    [ymd(y, 5, lastWeekday(y, 5, 1)), 'Memorial Day'], [ymd(y, 6, 19), 'Juneteenth'], [ymd(y, 7, 4), 'Independence Day'], [ymd(y, 9, nthWeekday(y, 9, 1, 1)), 'Labor Day'],
+    [ymd(y, 10, nthWeekday(y, 10, 1, 2)), 'Columbus Day'], [ymd(y, 11, 11), 'Veterans Day'], [ymd(y, 11, nthWeekday(y, 11, 4, 4)), 'Thanksgiving'], [ymd(y, 12, 25), 'Christmas Day']].map(([date, name]) => ({ date, name }));
+}
+const dayShift = (date, n) => new Date(Date.parse(date + 'T12:00:00Z') + n * 86400000).toISOString().slice(0, 10);
+/** The holidays of a year the hub skips: the built-in ones, plus the dates DeepSeek gave that are within a day of a built-in one (an observed day). Anything else DeepSeek says is shown but never blocks a day. */
+function holidayList(s, y) {
+  const base = builtinHolidays(y);
+  let cache = null; try { cache = s.holiday_dates ? JSON.parse(s.holiday_dates) : null; } catch { cache = null; }
+  const ds = cache && cache.year === y && Array.isArray(cache.dates) ? cache.dates : [];
+  const out = base.map((h) => ({ ...h, deepseek: ds.some((x) => x.date === h.date) }));
+  for (const x of ds) if (!out.some((h) => h.date === x.date) && base.some((h) => [-1, 1].includes(Math.round((Date.parse(x.date) - Date.parse(h.date)) / 86400000)))) out.push({ date: x.date, name: `${x.name} (observed)`, deepseek: true });
+  return { list: out.sort((a, b) => a.date.localeCompare(b.date)), source: ds.length ? 'DeepSeek, checked against the built-in calendar' : 'built-in calendar', asked_at: cache?.at || 0 };
+}
+/** H48: is today (the calendar day where the deal is) a no-texting day: one of your extra dates, or a major holiday while holiday texts are off? */
+function noTextDay(s, tz, now = new Date()) {
+  const day = dayIn(tz, now);
+  if (String(s.no_text_dates || '').split(/[\s,;]+/).includes(day)) return true;
+  if (s.holiday_texts === true) return false;
+  return holidayList(s, Number(day.slice(0, 4))).list.some((h) => h.date === day);
+}
+/** Ask DeepSeek for the year's holidays (one short question, a few cents at most) and keep what it says; the hub uses it only after checking it against the built-in calendar. */
+async function askHolidays(env, year) {
+  if (!env.DEEPSEEK_API_KEY) return { ok: false, error: 'DeepSeek is not set up on this Worker (no DEEPSEEK_API_KEY).' };
+  try {
+    const r = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0, messages: [{ role: 'user', content: `Give the exact calendar dates in ${year} of the major United States holidays: New Year's Day, Martin Luther King Jr. Day, Presidents' Day, Easter Sunday, Memorial Day, Juneteenth, Independence Day, Labor Day, Columbus Day, Veterans Day, Thanksgiving, Christmas Day. Answer with only a JSON array like [{"date":"${year}-01-01","name":"New Year's Day"}], nothing else.` }] }),
+    });
+    const j = await r.json();
+    const m = String(j?.choices?.[0]?.message?.content || '').match(/\[[\s\S]*\]/);
+    const dates = (m ? JSON.parse(m[0]) : []).filter((x) => /^\d{4}-\d{2}-\d{2}$/.test(String(x?.date)) && String(x.date).startsWith(String(year))).map((x) => ({ date: x.date, name: String(x.name || '').slice(0, 60) }));
+    if (!dates.length) return { ok: false, error: 'DeepSeek gave no usable dates.' };
+    await saveSettings(env, { holiday_dates: JSON.stringify({ year, at: Date.now(), dates }) });
+    return { ok: true, count: dates.length };
+  } catch (e) { return { ok: false, error: String(e?.message || e).slice(0, 160) }; }
+}
 function dealWindow(s, deal, now = new Date()) {
   const start = Number(s.deal_window_start ?? 420), end = Number(s.deal_window_end ?? 1230);
   if (s.deal_hours === false || s.deal_hours === 0) return { on: false };
   const tz = dealTz(deal);
   const base = { on: true, start, end, window_text: `${clock(start)} to ${clock(end)}` };
   if (!tz) return { ...base, known: false, open: true };
-  const m = minutesIn(tz, now), open = m >= start && m < end;
-  return { ...base, known: true, tz, tz_name: TZ_NAME[tz], local_now: clock(m), minutes_now: m, open, minutes_left: open ? end - m : 0, opens: open ? 'now' : m < start ? `today at ${clock(start)}` : `tomorrow at ${clock(start)}` };
+  const m = minutesIn(tz, now), blocked = noTextDay(s, tz, now), open = !blocked && m >= start && m < end;
+  return { ...base, known: true, tz, tz_name: TZ_NAME[tz], local_now: clock(m), minutes_now: m, open, blocked_day: blocked, minutes_left: open ? end - m : 0, opens: open ? 'now' : blocked ? `the next day at ${clock(start)}` : m < start ? `today at ${clock(start)}` : `tomorrow at ${clock(start)}` };
 }
 /** States whose deals are outside the texting hours right now (their queued texts wait). */
 function closedStates(s, now = new Date()) {
@@ -363,7 +411,8 @@ function dealSchedule(s, deal, total, dripBody, now = new Date()) {
   const dayCap = Math.max(1, Math.floor((w.end - w.start) * perMin)), days = later ? Math.ceil(later / dayCap) : 0;
   const hours = `${w.window_text} ${w.tz_name} time`;
   let text;
-  if (!total) text = `Texts to this deal go out ${hours} (where the deal is).`;
+  if (w.blocked_day) text = `Today is a no-texting day where the deal is (${s.no_text_dates}). ${total ? `All ${total} texts wait and start ${w.opens}.` : `Texts start ${w.opens}.`}`;
+  else if (!total) text = `Texts to this deal go out ${hours} (where the deal is).`;
   else if (!w.open) text = `It is ${w.local_now} ${w.tz_name} where the deal is, outside ${hours}. All ${total} texts wait and start ${w.opens}${days > 1 ? `, spread over about ${days} days` : ''}.`;
   else if (!later) text = `It is ${w.local_now} ${w.tz_name} where the deal is. All ${total} texts can go out today (texts go out ${hours}).`;
   else text = `It is ${w.local_now} ${w.tz_name} where the deal is. About ${today} can go out today, until ${clock(w.end)}; the other ${later} go out ${days > 1 ? `over the next ${days} days` : 'tomorrow'} starting ${clock(w.start)}.`;
@@ -798,6 +847,13 @@ async function respaceLate(env, now, closed) {
     await run(env, `UPDATE messages SET send_at = ? + (SELECT count(*) FROM messages m2 WHERE m2.campaign_id = messages.campaign_id AND m2.step = 0 AND m2.status = 'queued' AND m2.id < messages.id) * ?
       WHERE campaign_id = ? AND status = 'queued' AND step = 0`, now, l.drip * 1000, l.id);
   }
+  // H48: touch points (follow-ups of a campaign) that waited out a closed day or a no-texting day are spread by the drip too, never sent in one burst. Parked ones (NOT_YET) are left alone.
+  const lateTouch = await all(env, `SELECT DISTINCT m.campaign_id AS id, ca.drip_seconds AS drip FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id
+    WHERE m.status = 'queued' AND m.step > 0 AND m.send_at < ? AND ca.status = 'running' AND ca.drip_seconds > 0${hold}`, now - 120000, ...closed);
+  for (const l of lateTouch) {
+    await run(env, `UPDATE messages SET send_at = ? + (SELECT count(*) FROM messages m2 WHERE m2.campaign_id = messages.campaign_id AND m2.step > 0 AND m2.status = 'queued' AND m2.send_at < ? AND m2.id < messages.id) * ?
+      WHERE campaign_id = ? AND status = 'queued' AND step > 0 AND send_at < ?`, now, now - 120000, l.drip * 1000, l.id, now - 120000);
+  }
 }
 
 async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } = {}) {
@@ -1046,6 +1102,7 @@ export default {
       await (tenth ? sweepNudges(env) : Promise.resolve()).catch((e) => console.error('follow-up schedule (sweep):', e));
       await runNudges(env, ctx).catch((e) => console.error('follow-up schedule:', e));   // follow-up schedule texts that are due
       await announceNudgeSends(env, ctx).catch((e) => console.error('follow-up schedule (announce):', e));   // tell you which ones went out, and how they were approved
+      if (tenth) await keepHolidays(env).catch((e) => console.error('holidays:', e));   // once a year (and once a day if DeepSeek failed): ask for the new year's list
       if (tenth) await askAboutUnansweredReplies(env, ctx).catch((e) => console.error('follow-up schedule (unanswered):', e));   // a reply nobody has dealt with: ask you
       if (!(await somethingToSend(env))) return;   // idle minutes cost three tiny reads instead of a queue scan
       const s = await getSettings(env);
@@ -1053,6 +1110,15 @@ export default {
     })());
   },
 };
+
+async function keepHolidays(env) {
+  const s = await getSettings(env), year = Number(dayIn('America/New_York').slice(0, 4));
+  let c = null; try { c = s.holiday_dates ? JSON.parse(s.holiday_dates) : null; } catch { c = null; }
+  if (c?.year === year || !env.DEEPSEEK_API_KEY) return;
+  if (s.holiday_try_at && Date.now() - Number(s.holiday_try_at) < 86400000) return;
+  await saveSettings(env, { holiday_try_at: Date.now() });
+  await askHolidays(env, year);
+}
 
 async function serveAudio(env, url) {
   const id = url.pathname.slice('/audio/'.length).replace(/\.\w+$/, '');
@@ -2362,6 +2428,22 @@ const ROUTES = [
   ['GET', /^\/numbers$/, async ({ env, origin }) => {
     const rules = new Map((await all(env, 'SELECT r.phone, r.mode, r.deal_id, d.name AS deal_name FROM number_rules r LEFT JOIN deals d ON d.id = r.deal_id')).map((r) => [r.phone, r]));
     return (await listNumbers(env, await getSettings(env), origin)).map((n) => ({ ...n, mode: rules.get(n.phone_number)?.mode || 'general', deal_id: rules.get(n.phone_number)?.deal_id ?? null, deal_name: rules.get(n.phone_number)?.deal_name || '' }));
+  }],
+  // H48: the holiday button: is today a holiday, the year's list, and asking DeepSeek again
+  ['GET', /^\/holidays$/, async ({ env, url }) => {
+    const s = await getSettings(env), now = new Date();
+    const year = Number(url?.searchParams?.get('year')) || Number(dayIn('America/New_York', now).slice(0, 4));
+    const q = url?.searchParams?.get('date') || '', day = /^\d{4}-\d{2}-\d{2}$/.test(q) ? q : dayIn('America/New_York', now);
+    const h = holidayList(s, year), all = [...holidayList(s, year + 1).list];
+    const upcoming = [...h.list, ...all].filter((x) => x.date >= dayIn('America/New_York', now)).slice(0, 4);
+    return { holiday_texts: s.holiday_texts === true, year, today: dayIn('America/New_York', now), source: h.source, asked_at: h.asked_at, dates: h.list, upcoming,
+      check: { date: day, holiday: (h.list.find((x) => x.date === day) || holidayList(s, Number(day.slice(0, 4))).list.find((x) => x.date === day) || {}).name || '', blocked: String(s.no_text_dates || '').split(/[\s,;]+/).includes(day) || (s.holiday_texts !== true && holidayList(s, Number(day.slice(0, 4))).list.some((x) => x.date === day)) } };
+  }],
+  ['POST', /^\/holidays\/refresh$/, async ({ env }) => {
+    const year = Number(dayIn('America/New_York').slice(0, 4));
+    const r = await askHolidays(env, year);
+    if (!r.ok) throw new ApiError(502, r.error);
+    return { ok: true, year, count: r.count };
   }],
   // How a number is used: only when picked (general), in the auto-rotate pool, or reserved for one deal.
   ['PUT', /^\/numbers\/rule$/, async ({ env, body, origin }) => {
