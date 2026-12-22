@@ -2095,6 +2095,8 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
         const b = JSON.parse(init.body); siteLog.push(b.action);
         if (b.action === 'login') return new Response(JSON.stringify(siteMode === 'ok' && b.password === 'site-pw' ? { ok: true, token: 'tk' } : { ok: false, error: 'Wrong password' }));
         if (b.action === 'adminListRepPages') return new Response(JSON.stringify({ ok: true, repPages: repLinks }));
+        if (b.action === 'adminRepAudience') { const sam = { name: 'Sam', phone: '(415) 555-0142', consent: true }, lee = { name: 'Lee', phone: '415-555-0143', consent: false };
+          return new Response(JSON.stringify({ ok: true, reps: { fee: [sam], viewed: [sam, lee], all: [sam, lee, { name: 'Kim', phone: '', consent: false }] }[b.who] })); }
         if (b.action === 'adminApplyPrice') { applied.push(b); return new Response(JSON.stringify({ ok: true, reps: [{ name: 'Sam', fee: b.repFees === 'keep' ? 25000 : 10000, oldTotal: 130000, newTotal: b.repFees === 'keep' ? 130000 : 115000 }] })); }
         if (b.action === 'getDeals') return new Response(JSON.stringify({ ok: true, deals: [
           { DealID: 'S1', DealCode: 'GA-7', City: 'Atlanta', State: 'GA', Status: 'Active', Address: '5 Oak Ave', ARV: 250000, RehabEstimate: 30000, Price: 120000, AssetType: 'SFH', ArtifactPhotoPaths: 'a,b,c,d' },
@@ -2126,17 +2128,20 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
       const q2 = await call('POST', '/deals/price-seen', { prices: [{ id: 'S1', price: 105000 }] });
       const asked = be.tgLog.slice(before).filter((x) => /Price check/.test(x.text || ''));
       const ids = buttonsOf(asked[0]);
-      t('price question (H55): a listing price that differs asks once on Telegram, names the fee links and changes nothing by itself', q1.data.asked === 1 && q2.data.asked === 0 && asked.length === 1 && /\$120,000/.test(asked[0].text) && /Sam: \+\$10,000/.test(asked[0].text) && ['CM', 'CO', 'CT', 'CL'].every((k) => ids.some((d) => d.startsWith(k + '|'))) && applied.length === 0, { q1: q1.data, q2: q2.data, ids, text: asked[0]?.text });
+      t('price question (H55): a listing price that differs asks once on Telegram, names the fee links and changes nothing by itself', q1.data.asked === 1 && q2.data.asked === 0 && asked.length === 1 && /\$120,000/.test(asked[0].text) && /Sam: \+\$10,000/.test(asked[0].text) && ['CM', 'CO', 'CF', 'CV', 'CA', 'CL'].every((k) => ids.some((d) => d.startsWith(k + '|'))) && applied.length === 0, { q1: q1.data, q2: q2.data, ids, text: asked[0]?.text });
       const askId = String(ids[0] || '').split('|')[1];
       const nq = () => be.tgLog.length;
-      let n0 = nq(); await tap55('CT|' + askId);
-      const shownDraft = be.tgLog.slice(n0).find((x) => /not sent/.test(x.text || ''));
-      const queuedBefore = (await call('GET', '/contacts?q=4155550142')).data;
+      const draftOf = async (data) => { const n = nq(); await tap55(data); return be.tgLog.slice(n).find((x) => /not sent|Nobody new/.test(x.text || '')); };
+      const feeDraft = await draftOf('CF|' + askId);
+      const repsNow = async () => JSON.stringify((await call('GET', '/contacts?q=415555014')).data);
+      const queuedBefore = await repsNow();
       await tap55('CO|' + askId); await tap55('CM|' + askId);
-      t('price question (H55): "main page only" asks the site to keep fee link totals, once; a second price tap does nothing; the rep draft alone texts nobody', shownDraft && buttonsOf(shownDraft)[0] === 'CS|' + askId && applied.length === 1 && applied[0].repFees === 'keep' && applied[0].newPrice === 105000 && applied[0].expectedPrice === 120000 && !JSON.stringify(queuedBefore).includes('team-rep'), { applied, queuedBefore });
-      n0 = nq(); await tap55('CS|' + askId); await tap55('CS|' + askId);
-      const rep = (await call('GET', '/contacts?q=4155550142')).data;
-      t('price question (H55): "text my reps" queues the message to the rep once and tags them as a team rep', JSON.stringify(rep).includes('team-rep') && be.tgLog.slice(n0).some((x) => /Queued to Sam/.test(x.text || '')), { rep });
+      t('price question (H55): "main page only" asks the site to keep fee link totals, once; a second price tap does nothing; a draft alone texts nobody', applied.length === 1 && applied[0].repFees === 'keep' && applied[0].newPrice === 105000 && applied[0].expectedPrice === 120000 && !queuedBefore.includes('team-rep'), { applied, queuedBefore });
+      t('price question (H55): "reps with a fee" drafts to them only, with its own send button', feeDraft && /Sam/.test(feeDraft.text) && !/Lee|Kim/.test(feeDraft.text) && buttonsOf(feeDraft)[0] === 'CS|' + askId + '|F', { text: feeDraft?.text });
+      let n0 = nq(); await tap55('CS|' + askId + '|F'); await tap55('CS|' + askId + '|F');
+      const afterFee = await repsNow();
+      const allDraft = await draftOf('CA|' + askId);
+      t('price question (H55): the text goes to that audience once, and a later audience leaves out who was already texted and shows who cannot be or did not consent', afterFee.includes('team-rep') && afterFee.includes('4155550142') && !afterFee.includes('4155550143') && be.tgLog.slice(n0).some((x) => /Queued to 1 rep/.test(x.text || '')) && allDraft && /1 to text/.test(allDraft.text) && /Lee \*/.test(allDraft.text) && !/• Sam/.test(allDraft.text) && /Kim \(no phone\)/.test(allDraft.text), { afterFee, text: allDraft?.text });
     } finally { window.fetch = realF; delete be.env.SITE_USER; delete be.env.SITE_PASSWORD; } }
   { const row49 = (book.split('\n').find((l) => /^\| H49 \|/.test(l)) || ''), row50 = (book.split('\n').find((l) => /^\| H50 \|/.test(l)) || '');
     const phd = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-ph');

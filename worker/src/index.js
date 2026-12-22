@@ -145,6 +145,7 @@ const INDEXES = [
 
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
 const COLUMNS = [
+  ['price_asks', 'told', "TEXT NOT NULL DEFAULT ''"],   // phones already texted about this price
   ['messages', 'send_at', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'step', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'delay_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
@@ -643,14 +644,14 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CT', 'CS', 'CL'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
     if (kind[0] === 'C') { // H55: a price question
       const a = await first(env, 'SELECT * FROM price_asks WHERE id = ?', cid);
       if (!a) await say('Already handled');
-      else await priceTap(env, cq, kind, { ...a, status: String(a.status).replace('+told', '') });
+      else await priceTap(env, cq, kind, a, pick);
     } else if (kind === 'RA' || kind === 'RS') { // approve or skip a drafted follow-up (cid is the draft's id)
       const done = kind === 'RA' ? await sendReplyDraft(env, cid) : (await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", cid)).meta.changes;
       await say(!done ? 'Already handled' : kind === 'RA' ? 'Queued. It sends within a minute.' : 'Skipped');
@@ -1163,7 +1164,8 @@ const priceButtons = (a, reps) => ({ inline_keyboard: [
   ...(a.status === 'open' ? (reps.length
     ? [[{ text: `\u{1F4B2} ${usd(a.new_price)}: main + fee pages`, callback_data: `CM|${a.id}` }], [{ text: '\u{1F3E0} Main page only (fee totals stay)', callback_data: `CO|${a.id}` }]]
     : [[{ text: `\u{1F4B2} Change my price to ${usd(a.new_price)}`, callback_data: `CM|${a.id}` }]]) : []),
-  ...(reps.length ? [[{ text: '\u{1F4AC} Message my reps about it', callback_data: `CT|${a.id}` }]] : []),
+  ...(reps.length ? [[{ text: '\u{1F4AC} Message reps with a fee on it', callback_data: `CF|${a.id}` }]] : []),
+  [{ text: '\u{1F440} Viewed it (7 days)', callback_data: `CV|${a.id}` }, { text: '\u{1F4E3} All reps', callback_data: `CA|${a.id}` }],
   ...(a.status === 'open' ? [[{ text: 'Leave it', callback_data: `CL|${a.id}` }]] : []),
 ] });
 /** Asks once per deal and price difference. `prices` is [{id: the site's DealID, price: the listing's asking price}], sent by the daily listing check. */
@@ -1191,35 +1193,52 @@ async function askAboutPrices(env, ctx, prices) {
   }
   return { ok: true, asked };
 }
+/** Who a message about a price can go to (the site decides, at the moment you tap): only for a deal that is still Active. */
+const AUDIENCES = { F: ['fee', 'reps with their own fee on this deal'], V: ['viewed', 'reps who opened this deal in the last 7 days'], A: ['all', 'all reps'] };
 /** A tap on a price question. */
-async function priceTap(env, cq, kind, a) {
+async function priceTap(env, cq, kind, a, pick) {
   const reps = JSON.parse(a.reps || '[]');
   const say = (text) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150) });
   const stamp = (line, keys) => tgApi(env, 'editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, text: `${String(cq.message.text || '').slice(0, 3600)}\n\n${line}`, disable_web_page_preview: true, reply_markup: keys });
   const now = a.status === 'changed' ? a.new_price : a.old_price;
-  const draft = () => `Price update on ${a.code} ${a.place}: the asking price went from ${usd(a.old_price)} to ${usd(a.new_price)}.${a.status === 'changed' ? ' Your link already shows the new price.' : ' I have not changed our page yet.'} Do you have buyers for it?`;
-  if (kind === 'CT') {
-    await say('Draft below. Nothing sent yet.');
-    await sendTelegram(env, `Draft to your reps (not sent):\n\n${draft()}\n\n${reps.map((r) => `\u2022 ${r.name}: ${r.phone || r.email || 'no contact on the link'}`).join('\n')}`,
-      { inline_keyboard: [[{ text: '\u2705 Text it to my reps', callback_data: `CS|${a.id}` }]] }, false);
-    return;
-  }
-  if (kind === 'CS') {
+  const draft = (who) => `Price update on ${a.code} ${a.place}: the asking price went from ${usd(a.old_price)} to ${usd(a.new_price)}.${a.status !== 'changed' ? ' I have not changed our page yet.' : who === 'F' ? ' Your link already shows the new price.' : ' Our page shows the new price.'} Do you have buyers for it?`;
+  if (kind === 'CF' || kind === 'CV' || kind === 'CA' || kind === 'CS') {
+    const who = kind === 'CS' ? pick : kind[1];
+    if (!AUDIENCES[who]) return;
+    let people;
+    try { people = (await siteAdmin(env, 'adminRepAudience', { dealId: a.site_id, who: AUDIENCES[who][0] })).reps || []; }
+    catch (e) { await say(e.message); await sendTelegram(env, `\u26A0\uFE0F ${a.code}: nothing was sent. ${e.message}`, undefined, false); return; }
+    const told = new Set(String(a.told || '').split(',').filter(Boolean));
+    const send = [], not = [];
+    for (const r of people) {
+      const phone = normPhone(r.phone);
+      if (!phone) { not.push(`${r.name} (no phone)`); continue; }
+      if (told.has(phone)) continue;
+      const c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', phone);
+      if (c && (c.sms_opt_out || c.dnc)) { not.push(`${r.name} (opted out)`); continue; }
+      told.add(phone);
+      send.push({ ...r, phone, c });
+    }
+    if (kind !== 'CS') {
+      await say(send.length ? 'Draft below. Nothing sent yet.' : 'Nobody to text');
+      const unticked = send.filter((r) => !r.consent).length;
+      await sendTelegram(env, [`${a.code}: ${AUDIENCES[who][1]}.`, send.length ? `Draft (not sent):\n\n${draft(who)}\n\n${send.length} to text:\n${send.map((r) => `\u2022 ${r.name}${r.consent ? '' : ' *'}`).join('\n')}` : 'Nobody new to text.',
+        unticked ? `* ${unticked} did not tick the text-message consent box.` : '', not.length ? `Cannot text: ${not.join(', ')}.` : ''].filter(Boolean).join('\n\n'),
+      send.length ? { inline_keyboard: [[{ text: `\u2705 Text these ${send.length}`, callback_data: `CS|${a.id}|${who}` }]] } : undefined, false);
+      return;
+    }
     const s = await getSettings(env);
     if (!s.from_number && !s.messaging_service_sid) { await say('Choose your SignalWire number in the hub Settings first.'); return; }
-    if (!(await run(env, 'UPDATE price_asks SET status = status || ? WHERE id = ? AND status NOT LIKE ?', '+told', a.id, '%+told')).meta.changes) { await say('Already sent'); return; }
-    const sent = [], not = [];
-    for (const r of reps) {
-      const phone = normPhone(r.phone), now2 = Date.now();
-      if (!phone) { not.push(`${r.name} (no phone)`); continue; }
-      let c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', phone);
-      if (!c) { await run(env, "INSERT INTO contacts(phone, first_name, tags, created_at, updated_at) VALUES(?, ?, ',team-rep,', ?, ?)", phone, String(r.name).slice(0, 60), now2, now2); c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', phone); }
-      if (c.sms_opt_out || c.dnc) { not.push(`${r.name} (opted out)`); continue; }
-      await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, draft(), now2, now2);
-      sent.push(r.name);
+    // claim these numbers first, so two taps (or two audiences) never text the same person twice about this price
+    if (!send.length || !(await run(env, 'UPDATE price_asks SET told = ? WHERE id = ? AND told = ?', [...told].join(','), a.id, a.told || '')).meta.changes) { await say('Already sent'); return; }
+    for (const r of send) {
+      const now2 = Date.now();
+      let c = r.c;
+      if (!c) { await run(env, "INSERT INTO contacts(phone, first_name, tags, created_at, updated_at) VALUES(?, ?, ',team-rep,', ?, ?)", r.phone, String(r.name).slice(0, 60), now2, now2); c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', r.phone); }
+      await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, draft(who), now2, now2);
     }
-    await say(sent.length ? 'Queued' : 'Nothing sent');
-    await settleTelegram(env, cq, (sent.length ? `\u2705 Queued to ${sent.join(', ')}. It goes out within a minute.` : '\u2139\uFE0F Nothing was sent.') + (not.length ? ` Not texted: ${not.join(', ')}.` : ''));
+    await say('Queued');
+    await settleTelegram(env, cq, `\u2705 Queued to ${send.length} rep${send.length === 1 ? '' : 's'}. ${send.length === 1 ? 'It goes' : 'They go'} out within a few minutes.`);
     return;
   }
   if (!String(a.status).startsWith('open')) { await say('Already handled'); return; }
