@@ -1865,7 +1865,10 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
       imapLog.push(txt.replace(/\r\n$/, '').replace(/LOGIN .*/, 'LOGIN <hidden>'));
       if (/^a1 LOGIN/.test(txt)) out.enqueue(enc.encode(mode === 'badlogin' ? 'a1 NO [AUTHENTICATIONFAILED] Invalid credentials\r\n' : 'a1 OK LOGIN done\r\n'));
       else if (/^a2 APPEND/.test(txt)) { left = Number(txt.match(/\{(\d+)\}/)[1]); lit = ''; out.enqueue(enc.encode('+ Ready for literal data\r\n')); }
-      else if (/^a3 LOGOUT/.test(txt)) out.enqueue(enc.encode('* BYE\r\na3 OK\r\n'));
+      else if (/^a\d+ LOGOUT/.test(txt)) out.enqueue(enc.encode(`* BYE\r\n${txt.split(' ')[0]} OK\r\n`));
+      else if (/^a\d+ EXAMINE/.test(txt)) out.enqueue(enc.encode(`${txt.split(' ')[0]} OK [READ-ONLY] done\r\n`));
+      else if (/^a\d+ SEARCH/.test(txt)) out.enqueue(enc.encode(`* SEARCH${mode === 'sent' || mode === 'oldsent' ? ' 4' : ''}\r\n${txt.split(' ')[0]} OK done\r\n`));
+      else if (/^a\d+ FETCH/.test(txt)) { const d = new Date(Date.now() + (mode === 'oldsent' ? -3600000 : 1000)).toUTCString().split(' '); out.enqueue(enc.encode(`* 4 FETCH (INTERNALDATE "${d[1]}-${d[2]}-${d[3]} ${d[4]} +0000")\r\n${txt.split(' ')[0]} OK done\r\n`)); }
     }, close() { try { out.close(); } catch { /* closed */ } } });
     return { readable, writable, close() {} };
   };
@@ -1905,6 +1908,36 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   const n1 = be.tgLog.length;
   const hook = await be.webhook('/hook/sms', { From: '+14155550188', Body: 'Sure. Send to ben@broadstreetcre.com', MessageSid: 'SMem1' });
   t('telegram says when a buyer gives an email address and that the email is only drafted', hook.status === 200 && be.tgLog.length === n1 + 1 && /They gave an email address \(ben@broadstreetcre\.com\)/.test(be.tgLog.at(-1).text) && /never sent for you/.test(be.tgLog.at(-1).text), be.tgLog.at(-1));
+  // H59: asked to be emailed, on a deal
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const D = (await call('POST', '/deals', { name: 'EM-1 Mailville' })).data;
+  await call('PUT', `/deals/${D.id}`, { city: 'Mailville', state: 'MO', price: 100000, rehab: 10000, arv: 200000, address: '5 Draft Ln, Mailville, MO', asset_type: 'Single Family' });
+  be.sdb.run(`INSERT INTO campaigns(name, body, created_at, deal_id) VALUES('em', 'b', ${Date.now()}, ${D.id})`);
+  const camp = q('SELECT max(id) FROM campaigns')[0][0];
+  const made = await call('POST', '/contacts', { phone: '415-555-0177', first_name: 'Mira' });
+  const mid = made.data.id || made.data.contact?.id;
+  be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, sent_at) VALUES(${mid}, 'out', 'Deal text', 'delivered', ${camp}, ${Date.now() - 3600000}, ${Date.now() - 3600000})`);
+  const n0 = saved.length;
+  await be.webhook('/hook/sms', { From: '+14155550177', Body: 'Yes, email details to mira@example.com', MessageSid: 'SMem2' });
+  const row = () => q(`SELECT id, status, to_addr, sms FROM email_drafts WHERE contact_id = ${mid} ORDER BY id DESC`)[0];
+  const mail = () => new TextDecoder().decode(Uint8Array.from(atob((saved.at(-1).split('\r\n\r\n')[1] || '').replace(/\s+/g, '')), (c) => c.charCodeAt(0)));
+  t('asked to be emailed: the draft is made by itself with the deal details and no opt-out line', saved.length === n0 + 1 && row()?.[1] === 'waiting' && row()[2] === 'mira@example.com' && /Hi Mira,/.test(mail()) && /5 Draft Ln/.test(mail()) && /\$100,000/.test(mail()) && !/quit/i.test(mail()), [row(), saved.length - n0]);
+  const tap = (data) => be.webhookJson('/hook/telegram', { update_id: 9, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 12 } } });
+  const queued = () => q(`SELECT body FROM messages WHERE contact_id = ${mid} AND direction = 'out' AND status = 'queued'`);
+  be.sdb.run(`UPDATE email_drafts SET status = '' WHERE contact_id != ${mid}`);
+  be.env.__connect = fakeServer('oldsent');
+  let ck = (await call('POST', '/email/check')).data;
+  const before = row()[1];
+  be.env.__connect = fakeServer('ok'); await call('POST', '/email/check');
+  const still = row()[1], l0 = imapLog.length;
+  be.env.__connect = fakeServer('sent');
+  ck = (await call('POST', '/email/check')).data;
+  const cmds = imapLog.slice(l0).map((x) => x.replace(/^a\d+ /, '').split(' ')[0]);
+  t('asked to be emailed: the Sent folder is only asked who and when, and an older email does not count', before === 'waiting' && still === 'waiting' && ck.sent === 1 && row()[1] === 'sent_seen' && cmds.join() === 'LOGIN,EXAMINE,SEARCH,FETCH,LOGOUT' && queued().length === 0 && /emailed you the details on the Single Family in Mailville, MO from deals@mydomain\.com/.test(row()[3]) && /Text them that it is there/.test(be.tgLog.at(-1).text), { before, still, ck, cmds, row: row() });
+  await tap(`ET|${row()[0]}`); await tap(`ET|${row()[0]}`); await tap(`EI|${row()[0]}`);
+  t('asked to be emailed: one tap sends the text once', queued().length === 1 && queued()[0][0] === row()[3] && row()[1] === 'texted', queued());
+  be.env.__connect = fakeServer('ok');
+  be.sdb.run(`UPDATE messages SET status = 'cancelled' WHERE contact_id = ${mid} AND status = 'queued'`);
 }
 // The daily deal check (H39): the hub asks the browser agent; Mac off means texts go on with caution
 {
