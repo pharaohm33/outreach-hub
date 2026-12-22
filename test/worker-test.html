@@ -1132,7 +1132,7 @@ try {
   t('manual: tapping Interested moves them to the Interested list and keeps the draft waiting', await ivyNow() === 'buyer_interested' && (await call('GET', '/replies')).data.length === 1);
   const halReply = rows(`SELECT id FROM deal_replies WHERE contact_id = ${hal.id}`)[0][0];
   await tap2(`RN|${halReply}`);
-  t('manual: tapping Not interested marks them not interested', (await call('GET', '/contacts?tag=kh-deal&limit=50')).data.contacts.find((x) => x.id === hal.id).status === 'not_interested');
+  t('manual: tapping Not interested makes them a Responsive Buyer who passed on the deal, not opted out', (await call('GET', '/contacts?tag=kh-deal&limit=50')).data.contacts.find((x) => x.id === hal.id).status === 'responsive_buyer');
   r = await call('GET', '/replies');
   t('manual: an unclear answer waits for you too', r.data.length === 1 && r.data[0].first_name === 'Ivy', r.data);
   r = await call('POST', `/replies/${r.data[0].id}/approve`, { body: 'Hi Ivy, this is Emmanuel with Suede Buffalo about the Point Harbor home. Want the numbers? Reply QUIT to opt out.' });
@@ -1623,9 +1623,9 @@ try {
       await say(Pa, 'No', 'SMpa1');
       t('a plain "No" to a follow-up becomes a proposal and nothing is done: still Interested, you are asked on Telegram', prop(Pa)?.[1] === 'no' && prop(Pa)[2] === 'pending' && cst(Pa) === 'buyer_interested' && be.tgLog.slice(nT0).some((m) => /yours to decide/.test(JSON.stringify(m)) && /PN\|/.test(JSON.stringify(m))), prop(Pa));
       await tap2(`PN|${prop(Pa)[0]}`);
-      t('tapping Not interested closes them for this deal and marks them Not interested, with their words in the notes', cst(Pa) === 'not_interested' && nrow(Pa)[1] === 'declined' && prop(Pa)[2] === 'applied' && /"No"/.test(rows(`SELECT notes FROM contacts WHERE id = ${Pa.id}`)[0][0]), [cst(Pa), nrow(Pa)]);
+      t('tapping Not interested closes them for this deal and makes them a Responsive Buyer, with their words in the notes', cst(Pa) === 'responsive_buyer' && nrow(Pa)[1] === 'declined' && prop(Pa)[2] === 'applied' && /"No"/.test(rows(`SELECT notes FROM contacts WHERE id = ${Pa.id}`)[0][0]), [cst(Pa), nrow(Pa)]);
       await tap2(`PN|${prop(Pa)[0]}`);
-      t('tapping the same proposal twice does nothing more', cst(Pa) === 'not_interested' && rows(`SELECT count(*) FROM deal_proposals WHERE contact_id = ${Pa.id}`)[0][0] === 1, 'twice');
+      t('tapping the same proposal twice does nothing more', cst(Pa) === 'responsive_buyer' && rows(`SELECT count(*) FROM deal_proposals WHERE contact_id = ${Pa.id}`)[0][0] === 1, 'twice');
       await call('PUT', '/settings', { touch_reply_mode: 'obvious' });
       await say(Pb, 'Im in Los Angeles now\nComing back next week', 'SMpb1');
       t('"coming back next week" is a pause with a date, not a no', prop(Pb)?.[1] === 'pause' && prop(Pb)[4] > Date.now() && cst(Pb) === 'buyer_interested', prop(Pb));
@@ -1660,8 +1660,8 @@ try {
         const dnc = (c) => rows(`SELECT dnc, sms_opt_out FROM contacts WHERE id = ${c.id}`)[0];
         nT0 = be.tgLog.length;
         await say(Pg, 'No thank you.', 'SMpg1');
-        t('an obvious no acts by itself: Not interested in this deal, not on do-not-text, schedule closed, nothing texted back', cst(Pg) === 'not_interested' && dnc(Pg)[0] === 0 && dnc(Pg)[1] === 0 && nrow(Pg)[1] === 'declined' && nrow(Pg)[0] === 'stopped' && prop(Pg)[2] === 'auto' && rows(`SELECT count(*) FROM messages WHERE contact_id = ${Pg.id} AND direction = 'out' AND status = 'queued'`)[0][0] === 0, [cst(Pg), nrow(Pg), prop(Pg)]);
-        t('you are told after the fact, with Undo and Also do-not-text buttons', be.tgLog.slice(nT0).some((m) => /Not interested in this deal/.test(JSON.stringify(m)) && /PU\|/.test(JSON.stringify(m)) && /PX\|/.test(JSON.stringify(m))), be.tgLog.slice(nT0));
+        t('an obvious no acts by itself: passed on this deal, not on do-not-text, schedule closed, nothing texted back', cst(Pg) === 'responsive_buyer' && dnc(Pg)[0] === 0 && dnc(Pg)[1] === 0 && nrow(Pg)[1] === 'declined' && nrow(Pg)[0] === 'stopped' && prop(Pg)[2] === 'auto' && rows(`SELECT count(*) FROM messages WHERE contact_id = ${Pg.id} AND direction = 'out' AND status = 'queued'`)[0][0] === 0, [cst(Pg), nrow(Pg), prop(Pg)]);
+        t('you are told after the fact, with Undo and Also do-not-text buttons', be.tgLog.slice(nT0).some((m) => /passed on this deal/i.test(JSON.stringify(m)) && /PU\|/.test(JSON.stringify(m)) && /PX\|/.test(JSON.stringify(m))), be.tgLog.slice(nT0));
         await tap2(`PU|${prop(Pg)[0]}`);
         t('Undo puts them back on Interested and back on the schedule', cst(Pg) === 'buyer_interested' && nrow(Pg)[0] === 'active' && prop(Pg)[2] === 'undone', [cst(Pg), nrow(Pg)]);
         await say(Ph, 'Not interested', 'SMph1');
@@ -2178,6 +2178,92 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
     t('holiday texts: off by default, the list checks today and the preview says so', cur.holiday_texts === false && calendar && xmas.blocked && xmas.holiday === 'Christmas Day' && ny.blocked && ny.holiday === "New Year's Day" && !normal.blocked && xmasOn.blocked === false && blocked.open === false && /no-texting day/.test(blocked.text) && !/no-texting day/.test(other.text) && /by default no deal texts/i.test(row48), { calendar, xmas, ny, normal, xmasOn, blocked, other }); }
   t("list settings: the hub's rulebook records what each saved list keeps", /search places, value basis/.test(row45) && /export option/.test(row45) && /list keeps the settings/.test(claude), row45.slice(0, 120));
 }
+// H56-H58: passing on a deal vs opting out, and the one-tap suggested replies
+try {
+  be.env.TELEGRAM_BOT_TOKEN = 'SECRET-TOKEN-123'; be.env.TELEGRAM_CHAT_ID = '555'; be.env.DEEPSEEK_API_KEY = 'ds-test-key';
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  await call('PUT', '/settings', { suggest_replies: true, deepseek_daily_cap: 100000, from_number: '+14155550100' });
+  const D = (await call('POST', '/deals', { name: 'SG-1 Testville', city: 'Testville', state: 'MO', price: 220000, rehab: 34000, arv: 340000, address: '12 Secret Oak Dr, Testville, MO' })).data;
+  await call('PUT', `/deals/${D.id}`, { city: 'Testville', state: 'MO', price: 220000, rehab: 34000, arv: 340000, address: '12 Secret Oak Dr, Testville, MO' });
+  be.sdb.run(`INSERT INTO campaigns(name, body, created_at, deal_id, reply_mode, reply_body) VALUES('sg', 'b', ${Date.now()}, ${D.id}, 'manual', 'Thanks {{first_name}}! Want pictures?')`);
+  const camp = q('SELECT max(id) FROM campaigns')[0][0];
+  let k = 0;
+  const mk = async () => {
+    const first_name = `Sg${++k}`, phone = `41277${String(80000 + k)}`;
+    await call('POST', '/contacts/import', { tags: ['sg'], contacts: [{ first_name, phone }] });
+    const c = (await call('GET', '/contacts?tag=sg&limit=50')).data.contacts.find((x) => x.first_name === first_name);
+    be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, sent_at) VALUES(${c.id}, 'out', 'Deal text', 'delivered', ${camp}, ${Date.now() - 3600000}, ${Date.now() - 3600000})`);
+    return c;
+  };
+  const say = (c, body) => be.webhook('/hook/sms', { From: c.phone, To: '+14155550100', Body: body, MessageSid: `SMsg${c.id}-${Math.random()}` });
+  const age = (c) => be.sdb.run(`UPDATE messages SET created_at = ${Date.now() - 300000} WHERE contact_id = ${c.id} AND direction = 'in'`);
+  const row = (c) => { const [status, dnc, out] = q(`SELECT status, dnc, sms_opt_out FROM contacts WHERE id = ${c.id}`)[0]; return { status, dnc, out }; };
+  const drafts = (c) => q(`SELECT count(*) FROM deal_replies WHERE contact_id = ${c.id} AND status = 'draft'`)[0][0];
+  const tap = (data) => be.webhookJson('/hook/telegram', { update_id: 3, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 12 } } });
+  const idea = (c) => q(`SELECT id, kind, status, reply FROM reply_suggestions WHERE contact_id = ${c.id} ORDER BY id DESC`)[0];
+  const queued = (c) => q(`SELECT body FROM messages WHERE contact_id = ${c.id} AND direction = 'out' AND status = 'queued'`);
+  const run1 = async (c, answer) => { be.dsAnswer.text = typeof answer === 'string' ? answer : JSON.stringify(answer); age(c); await call('POST', '/suggestions/run'); };
+  be.sdb.run(`UPDATE messages SET created_at = created_at - 500000000 WHERE direction = 'in'`);   // older tests' texts are out of the 3 day window
+
+  const A = await mk(); await say(A, 'Passing on this one');
+  t('passing on a deal is not opting out: Responsive Buyer, note saved, not on do-not-text', row(A).status === 'responsive_buyer' && row(A).dnc === 0 && row(A).out === 0 && drafts(A) === 0 && /Passed on SG-1/.test(q(`SELECT notes FROM contacts WHERE id = ${A.id}`)[0][0]), row(A));
+  const B = await mk(); await say(B, 'Yes');
+  t('a bare Yes gets the follow-up drafted and moves them to Interested', row(B).status === 'buyer_interested' && drafts(B) === 1, [row(B), drafts(B)]);
+  const C = await mk(); await say(C, "That's not my name");
+  const C2 = await mk(); await say(C2, 'This is not Sams number,! Quit harassing me!');
+  t('not my name is a wrong number, so no pitch is drafted', row(C).status === 'bad_number' && row(C).dnc === 0 && drafts(C) === 0 && drafts(C2) === 0 && (row(C2).status === 'bad_number' || row(C2).dnc === 1), [row(C), row(C2)]);
+  const E = await mk(); await say(E, 'quit'); await say(E, '.');
+  t('passing on a deal is not opting out: quit still is, and no draft is made after it', row(E).dnc === 1 && drafts(E) === 0, [row(E), drafts(E)]);
+  const F = await mk(); await say(F, 'how many units is it?'); await call('POST', `/contacts/${F.id}/messages`, { body: 'One unit.' });
+  t('passing on a deal is not opting out: your own reply drops the draft it replaces', drafts(F) === 0, drafts(F));
+
+  const G = await mk(); await say(G, 'is the roof old?');
+  let ds0 = be.dsLog.length;
+  await run1(G, { kind: 'question', action: 'reply', reply: 'Not sure on the roof. It is asking $220,000. Want the rest of the numbers?', why: 'They asked about the roof.' });
+  await call('POST', '/suggestions/run');
+  const sent = JSON.stringify(be.dsLog.slice(ds0));
+  t('suggested reply: one call per text, stored and offered with its reason, nothing texted until you tap', be.dsLog.length === ds0 + 1 && idea(G)?.[2] === 'open' && queued(G).length === 0 && drafts(G) === 0 && be.tgLog.some((m) => /Suggested reply/.test(m.text || '') && /They asked about the roof/.test(m.text)), [be.dsLog.length - ds0, idea(G)]);
+  t('suggested reply: the street address and phone number are never sent to DeepSeek', !/Secret Oak/.test(sent) && !sent.includes(G.phone.slice(-7)) && /220000/.test(sent), sent.slice(0, 300));
+  await tap(`SY|${idea(G)[0]}`); await tap(`SY|${idea(G)[0]}`);
+  t('suggested reply: one tap sends it once', queued(G).length === 1 && /\$220,000/.test(queued(G)[0][0]) && idea(G)[2] === 'sent', queued(G));
+  const H = await mk(); await say(H, 'would they take less?');
+  await run1(H, { kind: 'offer', action: 'reply', reply: 'They would take $150,000.', why: 'Price question.' });
+  t('suggested reply: a made-up price is thrown away', idea(H)?.[3] === '' && queued(H).length === 0, idea(H));
+  const I = await mk(); await say(I, 'where exactly is it');
+  await run1(I, { kind: 'question', action: 'reply', reply: 'It is at 12 Secret Oak Dr.', why: 'Asked where.' });
+  t('suggested reply: a text with the street address is thrown away', idea(I)?.[3] === '', idea(I));
+  const J = await mk(); await say(J, 'Where did you get my info from, this is ridiculous');
+  await run1(J, { kind: 'stop', action: 'close', reply: '', why: 'Hostile.' });
+  t('suggested reply: a stop without any word about contact is asked about, never done by itself', row(J).dnc === 0 && idea(J)?.[2] === 'open' && be.tgLog.some((m) => /Nothing was done/.test(m.text || '')), [row(J), idea(J)]);
+  await tap(`SP|${idea(J)[0]}`);
+  t('suggested reply: Just passed on this deal keeps them textable', row(J).status === 'responsive_buyer' && row(J).dnc === 0, row(J));
+  const K = await mk(); await say(K, 'I keep getting these texts, I will report this number');
+  await run1(K, { kind: 'stop', action: 'close', reply: '', why: 'Threatens to report.' });
+  const was = row(K).dnc; await tap(`SU|${idea(K)?.[0]}`);
+  t('suggested reply: a clear stop goes on do-not-text by itself and Undo takes it back', was === 1 && row(K).dnc === 0, [was, row(K)]);
+  const L = await mk(); await say(L, 'That one is way out of the way for us');
+  await run1(L, { kind: 'decline', action: 'close', reply: '', why: 'Too far.' });
+  t('passing on a deal is not opting out: a worded decline is read and closed for that deal only', row(L).status === 'responsive_buyer' && row(L).dnc === 0, row(L));
+  const M = await mk(); await say(M, 'how old is the roof?');
+  await run1(M, { kind: 'question', action: 'reply', reply: 'Not sure, I will check.', why: 'Roof.' });
+  await say(M, 'and the furnace?'); await tap(`SY|${idea(M)[0]}`);
+  t('suggested reply: nothing is sent if the conversation moved on', queued(M).length === 0, queued(M));
+
+  // H58: a due follow-up in manual mode is written for the thread
+  await call('PUT', '/settings', { nudge_default_mode: 'manual', enforce_hours: false, deal_hours: false });
+  const N = await mk(); await call('PUT', `/contacts/${N.id}/list`, { list: 'buyer_interested' });
+  be.sdb.run(`UPDATE messages SET created_at = ${Date.now() - 5 * 3600000}, sent_at = ${Date.now() - 5 * 3600000} WHERE contact_id = ${N.id}`);
+  be.sdb.run(`INSERT INTO deal_nudges(deal_id, contact_id, step, due_at, status, created_at) VALUES(${D.id}, ${N.id}, 1, ${Date.now() - 1000}, 'active', ${Date.now()})`);
+  be.sdb.run(`UPDATE deal_nudges SET due_at = ${Date.now() + 86400000} WHERE contact_id != ${N.id} AND status = 'active'`);
+  be.dsAnswer.text = JSON.stringify({ kind: 'later', action: 'reply', reply: 'Hi, any thoughts on the Testville numbers?', why: 'They went quiet.' });
+  be.sdb.run("DELETE FROM settings WHERE key = 'agent_seen_at'");   // no daily deal check waiting on the Mac helper
+  await call('POST', '/nudges/run');
+  const nd = () => q(`SELECT id, status, draft, ai_why FROM deal_nudges WHERE contact_id = ${N.id}`)[0];
+  const drafted = nd();
+  await call('POST', `/deals/${D.id}/nudges/${N.id}`, { action: 'send' });
+  t('suggested follow-up: the draft is written for the thread and approving sends exactly that, with the quit line', drafted[1] === 'draft' && /any thoughts on the Testville/.test(drafted[2]) && drafted[3] === 'They went quiet.' && queued(N).some((m) => m[0] === drafted[2] && /quit/i.test(m[0])), [drafted, queued(N)]);
+  delete be.env.DEEPSEEK_API_KEY;
+} catch (e) { fail++; out.textContent += 'EXCEPTION H56 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
