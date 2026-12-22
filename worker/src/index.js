@@ -32,6 +32,28 @@ const WRONG_NUMBER = [
   /\b(?:that'?s|that\s+is|this\s+is)\s+not\s+my\s+name\b|^\W*not\s+my\s+name\b/i,
   /\b(?:this\s+is\s+not|this\s+isn'?t)\s+[a-z]+'?s\s+(?:phone\s+)?(?:number|phone|#)/i,
 ];
+/** H60: a buyer who asks for a walkthrough or names an offer gets a star. You take it off when the offer is denied or too low. */
+const MONEY = String.raw`(?:\$\s?\d[\d,.]*\s?k?|\b\d{1,3}\s?k\b|\b\d{1,3},\d{3}\b|\b\d{5,}\b)`;
+const STAR_WALK = [
+  /\b(walk[\s-]?through|showing|lock\s?box|tour)\b/i,
+  /\b(can|could|may|want|like|love|need|going|gonna|plan\w*|when)\b[^.?!\n]{0,30}\b(see|view|visit|walk|get (?:in|into|inside)|go (?:in|inside|by|see|look))\b(?:\s+at)?\s+(?:it\b|inside\b|(?:the|this|that)\s+(?:property|house|home|place|unit|building|land|lot)\b)/i,
+];
+const STAR_OFFER = [
+  /\b(my (cash )?offer|(send(ing)?|submit(ting)?|mak(e|ing)) (you )?an offer)\b/i,
+  new RegExp(String.raw`\b(offer(ing)?|i(['’]ll| will| can| would|['’]d)? (pay|do|give)|we(['’]ll| will| can| would)? (pay|do|give)|(would|will|can) (you|they|the seller) (take|accept|do))\b[^.?!\n]{0,20}${MONEY}`, 'i'),
+  new RegExp(String.raw`${MONEY}[^.?!\n]{0,12}\b(cash|offer)\b`, 'i'),
+];
+const STAR_NOT = /\b(not|no|won['’]?t|can['’]?t|cannot|don['’]?t)\b[^.?!\n]{0,25}\b(offer|walk[\s-]?through|showing|tour|see it)\b/i;
+function starFor(body) {
+  const t = String(body || '');
+  if (isReaction(t) || STAR_NOT.test(t) || isDecline(t)) return '';
+  return STAR_WALK.some((re) => re.test(t)) ? 'asked for a walkthrough' : STAR_OFFER.some((re) => re.test(t)) ? 'sent an offer' : '';
+}
+/** Stars them unless they already have one. */
+async function star(env, contactId, why) {
+  return !!(await run(env, 'UPDATE contacts SET starred = 1, star_why = ?, updated_at = ? WHERE id = ? AND starred = 0', why, Date.now(), contactId)).meta.changes;
+}
+
 /** H56: they do not want THIS deal. Never an opt-out: they stay a buyer for other deals. */
 const DECLINE = /\b(passing\s+on\s+(?:this|it)|pass\s+on\s+this|too\s+far\b|(?:not|isn'?t)\s+(?:in\s+)?my\s+area|not\s+a\s+place\s+(?:we|i)\b|more\s+than\s+i\s+can)/i;
 const isDecline = (t) => DECLINE.test(String(t || '')) && !/\?/.test(String(t || ''));
@@ -172,6 +194,7 @@ const COLUMNS = [
   ['contacts', 'buy_box', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_value', 'REAL NOT NULL DEFAULT 0'], // what they told us they want ("multifamily (2-4 units)"), and what the property they own is worth (AVM)
   ['deal_nudges', 'tg_msg', 'INTEGER NOT NULL DEFAULT 0'], ['deal_nudges', 'sent_how', "TEXT NOT NULL DEFAULT ''"], ['deal_nudges', 'sent_n', 'INTEGER NOT NULL DEFAULT 0'],   // the Telegram message that asked you, how the last text was approved (telegram, hub, auto) and which text number it was
   ['deal_nudges', 'ai_why', "TEXT NOT NULL DEFAULT ''"],   // H58: DeepSeek wrote this draft (and why), so approving sends it as written
+  ['contacts', 'starred', 'INTEGER NOT NULL DEFAULT 0'], ['contacts', 'star_why', "TEXT NOT NULL DEFAULT ''"],   // H60
   ['email_drafts', 'status', "TEXT NOT NULL DEFAULT ''"], ['email_drafts', 'sms', "TEXT NOT NULL DEFAULT ''"],   // H59: waiting for you to send it, and the text offered once you did
   ['messages', 'tg_told', 'INTEGER NOT NULL DEFAULT 0'],   // a follow-up text whose outcome (sent or failed) Telegram has been told
   ['messages', 'nudge_deal_id', 'INTEGER NOT NULL DEFAULT 0'],   // a touch-point follow-up text: the deal it was about (0 = any other text); kept apart from campaign counts
@@ -643,6 +666,8 @@ async function alertKeyboard(env, contactId, current) {
   const rows = [['buyer_interested', 'negotiation'], ['offer_accepted', 'under_contract'], ['closed', 'non_responsive_buyer'], ['responsive_buyer', 'dnc']].map((r) => r.map(btn));
   if (LISTS.includes(current)) rows.push([{ text: '↩️ Take off list', callback_data: `L|${contactId}|-` }]);
   if ((await activeDeals(env)).length) rows.push([{ text: '📁 Add to a deal', callback_data: `DM|${contactId}` }]);
+  const starred = (await first(env, 'SELECT starred FROM contacts WHERE id = ?', contactId))?.starred;
+  rows.unshift([{ text: starred ? '★ Unstar' : '⭐ Star', callback_data: `FS|${contactId}|${starred ? 0 : 1}` }]);
   const open = openRow(await getSettings(env), contactId);
   if (open) rows.unshift(open);
   return { inline_keyboard: rows };
@@ -685,7 +710,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'FS'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -730,6 +755,11 @@ async function telegramTap(env, cq) {
         await say('Passed on this deal');
         await edit({ inline_keyboard: [] });
       }
+    } else if (kind === 'FS') {
+      const on = pick === '1';
+      await run(env, "UPDATE contacts SET starred = ?, star_why = '', updated_at = ? WHERE id = ?", on ? 1 : 0, Date.now(), cid);
+      await say(on ? '⭐ Starred' : 'Star taken off');
+      await edit(await alertKeyboard(env, cid, (await getContact(env, cid)).status));
     } else if (kind === 'L') {
       const list = pick === '-' ? '' : pick;
       const c = await setList(env, cid, list);
@@ -1389,7 +1419,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { siteRows, siteOfferDeadline, siteBuyerSummary, normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
+  __test: { starFor, siteRows, siteOfferDeadline, siteBuyerSummary, normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1611,6 +1641,12 @@ async function webhook(request, env, url, ctx) {
       if (Number(res[3]?.meta?.changes || 0)) { const tp = await proposeTouchReply(env, c, body, s).catch((e) => { console.error('proposal', e?.message); return null; }); if (tp) { touchItem = tp; acts.push('Read their reply to the follow-up and sent you a message about it.'); } }
     }
     deal ||= await lastDealOf(env, c.id).catch(() => null);
+    if (!stop && !wrong && !cursed) {
+      let why = starFor(body);
+      // a plain "yes" to our own "want a walkthrough / making an offer?" question counts too
+      if (!why && /^\W*(yes|yeah|yep|sure|absolutely)\b/i.test(body) && /walkthrough\?|making an offer/i.test((await first(env, "SELECT body FROM messages WHERE contact_id = ? AND direction = 'out' AND status != 'cancelled' ORDER BY id DESC LIMIT 1", c.id))?.body || '')) why = 'said yes to a walkthrough or offer';
+      if (why && await star(env, c.id, why)) acts.push(`⭐ Starred: ${why}.`);
+    }
     const askedEmail = emailReady(env) ? findEmail(body) : '';
     if (askedEmail) {
       const canDraft = deal && !stop && !wrong && !cursed && !c.dnc && !(c.sms_opt_out);
@@ -2617,6 +2653,8 @@ async function suggestReplies(env, ctx, limit = 3) {
     if (r === undefined) continue;
     if (!r) { await save('unread', '', '', 'none'); out.quiet++; continue; }
     const prev = JSON.stringify({ status: c.status, dnc: c.dnc });
+    // words the rules missed (never re-stars one you took off: those words were handled when the text came in)
+    if (['walkthrough', 'offer'].includes(r.kind) && r.action !== 'close' && !starFor(c.body) && await star(env, c.id, r.kind === 'offer' ? 'sent an offer' : 'asked for a walkthrough')) r.why = `⭐ Starred. ${r.why}`;
     const who = `${whoIs(c, c.phone)}${deal ? ` about ${String(deal.name).split(' ')[0]}` : ''}\n\n“${String(c.body).slice(0, 300)}”`;
     const undo = (id) => ({ inline_keyboard: [[{ text: '↩ Undo', callback_data: `SU|${id}` }]] });
     const asksDeal = /\?/.test(c.body);
@@ -3183,6 +3221,7 @@ const ROUTES = [
     const sets = [], b = [];
     for (const k of ['first_name', 'last_name', 'email', 'company', 'notes', 'status', 'buy_box']) if (k in body) { sets.push(`${k} = ?`); b.push(String(body[k] ?? '')); }
     if ('tags' in body) { sets.push('tags = ?'); b.push(tagStr(body.tags)); }
+    if ('starred' in body) { sets.push('starred = ?', "star_why = ''"); b.push(body.starred ? 1 : 0); }
     for (const k of ['sms_opt_out', 'dnc']) if (k in body) { sets.push(`${k} = ?`); b.push(body[k] ? 1 : 0); }
     let primary = c.phone;
     if ('phone' in body) {
@@ -3216,7 +3255,7 @@ const ROUTES = [
     const q = String(query.q || '').trim().toLowerCase().slice(0, 80), like = `%${q.replace(/[%_]/g, '')}%`;
     const scope = q ? 'all' : String(query.scope || 'recent'), replied = scope === 'replied' || scope === 'recent', recent = Math.max(0, Math.min(parseInt(query.recent, 10) || 10, 1000));
     const limit = Math.max(1, Math.min(parseInt(query.limit, 10) || 200, 1000));
-    const rows = await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at, c.tags,
+    const rows = await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.unread, c.sms_opt_out, c.status, c.last_message_at, c.tags, c.starred, c.star_why,
       (SELECT group_concat(deal_id) FROM deal_buyers WHERE contact_id = c.id) AS deals_in,
       (SELECT body FROM messages WHERE contact_id = c.id AND status != 'cancelled' AND ? != '' AND lower(body) LIKE ? ORDER BY id DESC LIMIT 1) AS hit,
       (SELECT ca.deal_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE m.contact_id = c.id AND m.direction = 'out' AND ca.deal_id IS NOT NULL ORDER BY m.id DESC LIMIT 1) AS deal_id,
@@ -3224,6 +3263,7 @@ const ROUTES = [
       (SELECT direction FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1) AS last_dir
       FROM contacts c WHERE c.last_message_at IS NOT NULL${replied ? ` AND (c.unread > 0 OR c.status IN (${LISTS.map(() => '?').join(',')}) OR EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = c.id AND r.direction = 'in')${scope === 'recent' ? ' OR c.id IN (SELECT id FROM contacts WHERE last_message_at IS NOT NULL ORDER BY last_message_at DESC LIMIT ' + recent + ')' : ''})` : ''}
       AND (? = '' OR lower(c.first_name || ' ' || c.last_name || ' ' || c.phone || ' ' || c.company) LIKE ? OR EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = c.id AND m.status != 'cancelled' AND lower(m.body) LIKE ?))
+      ${query.starred ? 'AND c.starred = 1' : ''}
       ORDER BY c.last_message_at DESC LIMIT ${limit}`, q, like, ...(replied ? LISTS : []), q, like, like);
     return rows.map(({ tags, deals_in, ...c }) => ({ ...c, tags: tagArr(tags), deal_ids: String(deals_in || '').split(',').filter(Boolean).map(Number) }));
   }],

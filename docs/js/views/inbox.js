@@ -6,7 +6,7 @@ let st, root, ctx, timer, composeDraft = '';
 
 async function loadConvs() {
   if (!st.deals || Date.now() - (st.dealsAt || 0) > 60000) { st.deals = await get('/deals').catch(() => st.deals || []); st.dealsAt = Date.now(); }
-  st.convs = await get(`/conversations?scope=${st.scope}&limit=${st.limit}`);
+  st.convs = await get(st.read === 'starred' ? `/conversations?scope=all&starred=1&limit=${st.limit}` : `/conversations?scope=${st.scope}&limit=${st.limit}`);
   syncFilters();
   renderList();
   syncBadge();
@@ -34,7 +34,7 @@ function renderList() {
   if (!el) return;
   const q = st.filter.toLowerCase();
   const hits = st.hits || new Map();
-  const list = st.convs.filter((c) => (!q || (fullName(c) + c.phone).toLowerCase().includes(q) || hits.has(c.id)) && (!st.list || (st.list === 'none' ? !LISTS.includes(c.status) : c.status === st.list)) && (!st.read || (st.read === 'unread' ? c.unread > 0 : !c.unread))
+  const list = st.convs.filter((c) => (!q || (fullName(c) + c.phone).toLowerCase().includes(q) || hits.has(c.id)) && (!st.list || (st.list === 'none' ? !LISTS.includes(c.status) : c.status === st.list)) && (!st.read || (st.read === 'starred' ? c.starred : st.read === 'unread' ? c.unread > 0 : !c.unread))
     && (!st.tag || (c.tags || []).includes(st.tag)) && (!st.dealF || c.deal_id === Number(st.dealF) || (c.deal_ids || []).includes(Number(st.dealF))));
   el.innerHTML = list.length ? list.map((c) => `
     <div class="conv ${c.id === st.active ? 'active' : ''} ${c.unread ? 'unread' : ''}" data-id="${c.id}">
@@ -42,6 +42,7 @@ function renderList() {
       <div class="meta"><div class="top"><span class="name">${esc(fullName(c))}</span><span class="muted small">${timeAgo(c.last_message_at)}</span></div>
       <div class="last">${q && hits.get(c.id) ? 'Matches: ' + esc(hits.get(c.id)) : (c.last_dir === 'out' ? 'You: ' : '') + esc(c.last_body || '')}</div>${LISTS.includes(c.status) || c.deal_id ? `<div class="list-tag">${LISTS.includes(c.status) ? statusBadge(c.status) : ''} ${c.deal_id ? dealTag(c.deal_id) : ''}</div>` : ''}</div>
       ${c.unread ? `<span class="pill">${c.unread}</span>` : ''}
+      <button class="readbtn" data-act="toggle-star" data-id="${c.id}" style="color:${c.starred ? '#e8a400' : 'var(--muted)'}" title="${c.starred ? 'Starred' + (c.star_why ? ': ' + esc(c.star_why) : '') + '. Tap to take it off' : 'Star this buyer'}" aria-label="${c.starred ? 'Take the star off' : 'Star this buyer'}">${c.starred ? '\u2605' : '\u2606'}</button>
       <button class="readbtn" data-act="toggle-read" data-id="${c.id}" title="${c.unread ? 'Mark as read' : 'Mark as unread'}" aria-label="${c.unread ? 'Mark as read' : 'Mark as unread'}">${c.unread ? '\u2713' : '\u25CF'}</button></div>`).join('') + (st.convs.length >= st.limit && !q ? '<div style="padding:10px;text-align:center"><button class="btn sm" data-act="more">Show more</button></div>' : '')
     : `<div class="empty">${st.scope !== 'all' && !q && !st.list && !st.tag && !st.dealF && !st.read ? 'Nothing here yet. Switch to Everything texted to see every text you sent.' : st.read === 'unread' && !q && !st.list && !st.tag && !st.dealF ? 'Nothing unread. You are all caught up.' : q || st.list || st.read || st.tag || st.dealF ? 'No matches.' : 'No conversations yet. Send a message from Contacts, or run a campaign.'}</div>`;
 }
@@ -197,6 +198,15 @@ async function putBack() {
     toast('Back on texts', 'success');
   } catch (e) { toast(e.message, 'error'); }
 }
+/** The star: walkthrough requests and offers get one by themselves; you take it off when an offer is denied or too low. */
+async function toggleStar(id) {
+  const row = st.convs.find((x) => x.id === id), open = st.thread && st.active === id ? st.thread.contact : null;
+  const on = !(open || row)?.starred;
+  await put(`/contacts/${id}`, { starred: on });
+  for (const c of [row, open]) if (c) { c.starred = on ? 1 : 0; c.star_why = ''; }
+  renderList();
+  if (open) renderThread(true);
+}
 /** The little button on a row: unread -> read, read -> unread. */
 async function toggleRead(id) {
   const c = st.convs.find((x) => x.id === id);
@@ -249,6 +259,7 @@ function renderThread(keepScroll) {
       <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div>${c.deal_id ? `<div style="margin-top:3px">${dealTag(c.deal_id)} <span class="muted small" title="Time where the deal is">\u{1F552} ${esc(dealClock((st.deals || []).find((d) => d.id === c.deal_id)?.time))}</span></div>` : ''}</div>
       <span class="spacer"></span>
       ${c.sms_opt_out ? '<span class="badge red">Opted out</span><button class="btn sm" data-act="optin" title="Wrongly marked? Put them back on texts">Put back on texts</button>' : ''}
+      <button class="btn sm" data-act="toggle-star" data-id="${c.id}" title="${c.star_why ? esc(c.star_why) : 'Walkthrough requests and offers are starred by themselves'}">${c.starred ? '\u2605 Starred' : '\u2606 Star'}</button>
       <button class="btn sm" data-act="unread" title="Mark this conversation unread again">Mark unread</button>
       <button class="btn sm" data-act="deals">${(c.deal_ids || []).length ? 'Deals (' + c.deal_ids.length + ')' : 'Add to deal'}</button>
       <select class="list-pick" id="list-pick" aria-label="Put on a list">${listOptions(c.status)}</select>
@@ -351,13 +362,15 @@ export default {
         <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search names, numbers and messages" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
           <div class="filters">
           <select id="scope-filter" aria-label="Which conversations"><option value="recent">Replies + last 10 sent</option><option value="replied">Replied, unread or on a list</option><option value="all">Everything texted</option></select>
-          <select id="read-filter" aria-label="Show read or unread"><option value="">Read and unread</option><option value="unread">Unread only</option><option value="read">Read only</option></select>
+          <select id="read-filter" aria-label="Show read or unread"><option value="">Read and unread</option><option value="unread">Unread only</option><option value="read">Read only</option><option value="starred">\u2605 Starred only</option></select>
           <select id="tag-filter" aria-label="Show one tag"><option value="">Any tag</option></select>
           <select id="deal-filter" aria-label="Show one deal"><option value="">Any deal</option></select>
           <select id="list-filter" aria-label="Show a list"><option value="">All conversations</option><option value="none">No list</option>${LISTS.map((k) => `<option value="${k}">${STATUS_LABELS[k]}</option>`).join('')}</select></div></div><div id="convs"></div></div>
         <div class="thread" id="thread"></div>
       </div></div>`;
     root.onclick = (e) => {
+      const sb = e.target.closest('[data-act="toggle-star"]');
+      if (sb) return toggleStar(Number(sb.dataset.id)).catch((x) => toast(x.message, 'error'));
       const rb = e.target.closest('[data-act="toggle-read"]');
       if (rb) return toggleRead(Number(rb.dataset.id));
       const conv = e.target.closest('.conv[data-id]');
@@ -379,7 +392,7 @@ export default {
     root.onchange = async (e) => {
       if (e.target.id === 'list-filter') { st.list = e.target.value; renderList(); }
       else if (e.target.id === 'scope-filter') { st.scope = e.target.value; await loadConvs().catch((x) => toast(x.message, 'error')); }
-      else if (e.target.id === 'read-filter') { st.read = e.target.value; renderList(); }
+      else if (e.target.id === 'read-filter') { const was = st.read; st.read = e.target.value; if (st.read === 'starred' || was === 'starred') await loadConvs().catch((x) => toast(x.message, 'error')); else renderList(); }
       else if (e.target.id === 'tag-filter') { st.tag = e.target.value; renderList(); }
       else if (e.target.id === 'deal-filter') { st.dealF = e.target.value; renderList(); }
       else if (e.target.id === 'list-pick' && st.thread) {

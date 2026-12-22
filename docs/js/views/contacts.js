@@ -96,7 +96,7 @@ function renderTable() {
       <th>Name</th><th>Phone</th><th>Company</th><th>Deals</th><th>Tags</th><th>Status</th><th></th></tr></thead><tbody>
       ${st.contacts.map((c) => `<tr class="click" data-id="${c.id}">
         <td><input type="checkbox" class="sel" data-id="${c.id}" ${st.selected.has(c.id) ? 'checked' : ''} aria-label="Select ${esc(fullName(c))}"></td>
-        <td><div class="row" style="flex-wrap:nowrap"><span class="avatar">${esc(initials(c))}</span><div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(c.email)}</div></div></div></td>
+        <td><div class="row" style="flex-wrap:nowrap"><span class="avatar">${esc(initials(c))}</span><div><strong>${c.starred ? '<span style="color:#e8a400" title="Starred">\u2605</span> ' : ''}${esc(fullName(c))}</strong><div class="muted small">${esc(c.email)}</div></div></div></td>
         <td style="white-space:nowrap">${esc(fmtPhone(c.phone))}${c.phone_score != null ? ` <span class="chip" title="Activity score from the skip-trace file (0-100)">score ${c.phone_score}</span>` : ''}${c.alt_phones?.length ? ` <span class="chip" title="${esc(c.alt_phones.map(fmtPhone).join(', '))}">+${c.alt_phones.length}</span>` : ''}</td>
         <td>${esc(c.company)}</td>
         <td>${dealChips(c)}</td>

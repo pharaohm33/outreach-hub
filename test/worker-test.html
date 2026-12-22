@@ -2297,6 +2297,32 @@ try {
   t('suggested follow-up: the draft is written for the thread and approving sends exactly that, with the quit line', drafted[1] === 'draft' && /any thoughts on the Testville/.test(drafted[2]) && drafted[3] === 'They went quiet.' && queued(N).some((m) => m[0] === drafted[2] && /quit/i.test(m[0])), [drafted, queued(N)]);
   delete be.env.DEEPSEEK_API_KEY;
 } catch (e) { fail++; out.textContent += 'EXCEPTION H56 ' + (e.stack || e) + '\n'; }
+// H60: stars
+try {
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const yes = ['Can we schedule a walkthrough?', 'I want to see the property', 'When can I go see it?', 'Is there a lockbox', 'can we do a showing Friday', 'My offer is 120k', 'Would you take $95,000?', 'I can do 80k cash', '6k-10k offer per lot', 'I will send you an offer tonight', "I'd pay 150,000"];
+  const no = ['Yes', 'No', 'Not interested, no walkthrough', 'I will not make an offer', 'What is the asking price?', 'We own 12000 units', 'I need to see the pictures', 'More info please', "I don't see it", 'Too far for me', 'Send me the address', 'Ill look at it', 'Loved “Want to schedule a walkthrough?”'];
+  const T = worker.__test;
+  const wrongYes = yes.filter((x) => !T.starFor(x)), wrongNo = no.filter((x) => T.starFor(x));
+  t('stars: walkthrough requests and offers are told apart from other replies', !wrongYes.length && !wrongNo.length, { missed: wrongYes, wrong: wrongNo });
+  const made = await call('POST', '/contacts', { phone: '415-555-0166', first_name: 'Stella' });
+  const sid = made.data.id || made.data.contact?.id;
+  const row = () => q(`SELECT starred, star_why FROM contacts WHERE id = ${sid}`)[0];
+  const tap = (data) => be.webhookJson('/hook/telegram', { update_id: 11, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 13 } } });
+  const n0 = be.tgLog.length;
+  await be.webhook('/hook/sms', { From: '+14155550166', Body: 'Can I see the house Saturday? Want a walkthrough', MessageSid: 'SMst1' });
+  const told = be.tgLog.slice(n0).map((m) => JSON.stringify(m)).join(' ');
+  t('stars: a buyer who asks gets one by itself, with the reason and an Unstar button on Telegram', row()[0] === 1 && /walkthrough/.test(row()[1]) && /Starred/.test(told) && told.includes(`FS|${sid}|0`), [row(), told.slice(0, 300)]);
+  const conv = (await call('GET', '/conversations?scope=all&starred=1')).data;
+  await tap(`FS|${sid}|0`);
+  const off = row()[0];
+  await be.webhook('/hook/sms', { From: '+14155550166', Body: 'ok thanks', MessageSid: 'SMst2' });
+  const stays = row()[0];
+  await call('PUT', `/contacts/${sid}`, { starred: true });
+  const on = row()[0];
+  await call('PUT', `/contacts/${sid}`, { starred: false });
+  t('stars: you take it off on Telegram or in the hub, it stays off, and the Inbox can show only starred', off === 0 && stays === 0 && on === 1 && row()[0] === 0 && conv.some((c) => c.id === sid && c.starred === 1) && conv.every((c) => c.starred === 1), { off, stays, on, conv: conv.length });
+} catch (e) { fail++; out.textContent += 'EXCEPTION H60 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
