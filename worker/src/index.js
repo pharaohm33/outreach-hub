@@ -37,6 +37,7 @@ const MONEY = String.raw`(?:\$\s?\d[\d,.]*\s?k?|\b\d{1,3}\s?k\b|\b\d{1,3},\d{3}\
 const STAR_WALK = [
   /\b(walk[\s-]?through|lock\s?box|tour|showings|(a|another|the|private|schedule|set up|book)\s+showing)\b/i,
   /\bschedule\b[^.?!\n]{0,20}\b(appointment|visit)\b/i,
+  /\b(when|can|could|may)\b[^.?!\n]{0,20}\bcheck (?:(?:it|the (?:property|house|home|place)) out\b|out the (?:property|house|home|place)\b)/i,
   /\b(can|could|may|want|like|love|need|going|gonna|plan\w*|when)\b[^.?!\n]{0,30}\b(see|view|visit|walk|get (?:in|into|inside)|go (?:in|inside|by|see|look))\b(?:\s+at)?\s+(?:it\b|inside\b|(?:the|this|that)\s+(?:property|house|home|place|unit|building|land|lot)\b)/i,
 ];
 const STAR_OFFER = [

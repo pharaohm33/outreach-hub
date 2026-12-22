@@ -2306,8 +2306,8 @@ try {
 // H60: stars
 try {
   const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
-  const yes = ['Can we schedule a walkthrough?', 'I want to see the property', 'When can I go see it?', 'Is there a lockbox', 'can we do a showing Friday', 'My offer is 120k', 'Would you take $95,000?', 'I can do 80k cash', '6k-10k offer per lot', "We'd be somewhere around $6k-10k per lot", 'We can schedule appointment for inside', 'I will send you an offer tonight', "I'd pay 150,000"];
-  const no = ['Yes', 'No', 'Not interested, no walkthrough', 'I will not make an offer', 'Zillow is showing asking at 95k, why?', 'What is the asking price?', 'We own 12000 units', 'I need to see the pictures', 'More info please', "I don't see it", 'Too far for me', 'Send me the address', 'Ill look at it', 'Loved “Want to schedule a walkthrough?”'];
+  const yes = ['Can we schedule a walkthrough?', 'I want to see the property', 'When can I go see it?', 'Is there a lockbox', 'can we do a showing Friday', 'My offer is 120k', 'Would you take $95,000?', 'I can do 80k cash', '6k-10k offer per lot', "We'd be somewhere around $6k-10k per lot", 'We can schedule appointment for inside', 'When can I check it out?', 'I will send you an offer tonight', "I'd pay 150,000"];
+  const no = ['Yes', 'No', 'Not interested, no walkthrough', 'I will not make an offer', 'Zillow is showing asking at 95k, why?', 'Ill check it out', 'What is the asking price?', 'We own 12000 units', 'I need to see the pictures', 'More info please', "I don't see it", 'Too far for me', 'Send me the address', 'Ill look at it', 'Loved “Want to schedule a walkthrough?”'];
   const T = worker.__test;
   const wrongYes = yes.filter((x) => !T.starFor(x)), wrongNo = no.filter((x) => T.starFor(x));
   t('stars: walkthrough requests and offers are told apart from other replies', !wrongYes.length && !wrongNo.length, { missed: wrongYes, wrong: wrongNo });
