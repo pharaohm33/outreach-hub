@@ -2372,7 +2372,7 @@ try {
     const ps = []; await worker.scheduled({}, be.env, { waitUntil: (x) => ps.push(x) }); await Promise.all(ps);
     await tap(`KP|${did}|state-300`);
     const last = (await call('POST', '/agent/jobs/take', {})).data.job;
-    t('pull xleads: lined up for the Mac once, with how wide and how many', job && job.type === 'pull' && job.count === 1500 && job.scope === 'nearby' && job.deals[0].id === did && /Which deal\?/.test(sent(n2)) && how.includes(`KP|${did}|state-500`) && /already lined up/.test(sent(n2)) && /not picked up or not finished/.test(sent(n2)) && last && last.scope === 'state' && last.count === 300, { job, last, said: sent(n2).slice(0, 900) });
+    t('pull xleads: lined up for the Mac once, with how wide and how many', job && job.type === 'pull' && job.count === 1500 && job.scope === 'nearby' && job.deals[0].id === did && /Which deal\?/.test(sent(n2)) && how.includes(`KP|${did}|state-500`) && /already lined up/.test(sent(n2)) && /within about 40 minutes' drive \(~21 miles\) of Hopkinsville/.test(sent(n2)) && /anywhere in KY/.test(sent(n2)) && /not picked up or not finished/.test(sent(n2)) && last && last.scope === 'state' && last.count === 300, { job, last, said: sent(n2).slice(0, 900) });
   } finally { globalThis.fetch = realFetch; be.sdb.run(`UPDATE deals SET status = 'closed' WHERE id = ${did}`); be.sdb.run('DELETE FROM agent_jobs'); }
 } catch (e) { fail++; out.textContent += 'EXCEPTION H61 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).

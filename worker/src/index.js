@@ -752,6 +752,8 @@ async function activeDealKpi(env, only = '') {
   return sendTelegram(env, `${kpiText(rows)}\n\n⏳ Checking Xleads on your Mac (about a minute per deal). DeepSeek's top 3 follows.`, undefined, 'deals');
 }
 /** /pullxleads CODE [state] [number]: queue a pull. Your Mac asks before pulling, you press Export, and nothing is imported or texted without your yes. */
+/** The drive limit the agent applies to a city pull (its rules file: drive_minutes x miles_per_drive_minute; land goes further). */
+const driveLimit = (d) => (/land/i.test(d.asset_type || '') ? [150, 80] : [40, 21]);
 async function pullCommand(env, words) {
   const live = await all(env, "SELECT * FROM deals WHERE status = 'active' AND available != 0 ORDER BY id DESC");
   const code = String(words[0] || '').toUpperCase(), d = live.find((x) => dealCode(x) === code);
@@ -759,7 +761,7 @@ async function pullCommand(env, words) {
   const scope = words.slice(1).find((w) => /^(state|nearby)$/i.test(w))?.toLowerCase(), count = Number(words.slice(1).find((w) => /^\d+$/.test(w))) || 500;
   if (!scope) {
     const k = (await dealKpis(env, await getSettings(env))).find((x) => x.id === d.id);
-    return sendTelegram(env, `Pull more buyers for ${dealShort(d)}\nOn the deal now: ${k.buyers} (${k.texted} texted, ${k.interested} interested, ⭐ ${k.hot_walkthrough_or_offer})${k.texts_waiting ? `\n⚠️ ${k.texts_waiting} texts are still waiting in the current campaign.` : ''}\n\nHow wide?`,
+    return sendTelegram(env, `Pull more buyers for ${dealShort(d)}\nOn the deal now: ${k.buyers} (${k.texted} texted, ${k.interested} interested, ⭐ ${k.hot_walkthrough_or_offer})${k.texts_waiting ? `\n⚠️ ${k.texts_waiting} texts are still waiting in the current campaign.` : ''}\n\nHow wide?\n• City + nearby: buyers within about ${driveLimit(d)[0]} minutes' drive (~${driveLimit(d)[1]} miles) of ${d.city}\n• Whole state: anywhere in ${d.state}, no drive limit, so some can be hours away. The closest are kept first.`,
       { inline_keyboard: [[{ text: 'City + nearby', callback_data: `KP|${d.id}|nearby-${count}` }, { text: 'Whole state', callback_data: `KP|${d.id}|state-${count}` }]] }, 'deals');
   }
   return sendTelegram(env, await queuePull(env, d, scope, count), undefined, 'deals');
@@ -769,7 +771,7 @@ async function queuePull(env, d, scope, count) {
   if (await first(env, "SELECT 1 AS x FROM agent_jobs WHERE type = 'pull' AND deal_id = ? AND status IN ('queued', 'taken') AND created_at > ?", d.id, Date.now() - JOB_WAIT_MS)) return `A pull for ${dealCode(d)} is already lined up.`;
   const n = Math.min(1500, Math.max(50, count || 500));
   await queueJob(env, 'pull', d.id, { scope, count: n });
-  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? 'whole state' : 'city + nearby'}.${panelAlive(await getSettings(env)) ? '' : '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.'}\n\nThe agent bot asks you before pulling, you press Export in Xleads, then you approve the list and the text. Repeat buyers are not texted again.`;
+  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? `anywhere in ${d.state} (no drive limit, some can be hours away)` : `within about ${driveLimit(d)[0]} minutes' drive (~${driveLimit(d)[1]} miles) of ${d.city}`}.${panelAlive(await getSettings(env)) ? '' : '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.'}\n\nThe agent bot asks you before pulling, you press Export in Xleads, then you approve the list and the text. Repeat buyers are not texted again.`;
 }
 /** KA = a DeepSeek move, KP = how wide to pull. */
 async function kpiTap(env, kind, id, pick, say, edit) {
