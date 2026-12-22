@@ -2329,6 +2329,52 @@ try {
   await call('PUT', `/contacts/${sid}`, { starred: false });
   t('stars: you take it off on Telegram or in the hub, it stays off, and the Inbox can show only starred', off === 0 && stays === 0 && on === 1 && row()[0] === 0 && conv.some((c) => c.id === sid && c.starred === 1) && conv.every((c) => c.starred === 1), { off, stays, on, conv: conv.length });
 } catch (e) { fail++; out.textContent += 'EXCEPTION H60 ' + (e.stack || e) + '\n'; }
+// H61: deal results, DeepSeek's top 3 and pulls from Telegram
+try {
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const say = (text, id = 555) => be.webhookJson('/hook/telegram', { update_id: 21, message: { chat: { id }, text } });
+  const tap = (data) => be.webhookJson('/hook/telegram', { update_id: 22, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 31 } } });
+  const sent = (n) => be.tgLog.slice(n).map((m) => m.text || '').join('\n---\n');
+  const buttons = (n) => be.tgLog.slice(n).map((m) => JSON.stringify(m.reply_markup || '')).join(' ');
+  const made = await call('POST', '/deals', { name: 'ZZ-1 (SFH) · Hopkinsville, KY', city: 'Hopkinsville', state: 'KY', asset_type: 'SFH', price: 65000, arv: 150000 });
+  const did = made.data.id || made.data.deal?.id;
+  await call('PUT', `/deals/${did}`, { city: 'Hopkinsville', state: 'KY', asset_type: 'SFH', price: 65000, arv: 150000, address: '12 Hidden St' });
+  const who = (await call('POST', '/contacts', { phone: '415-555-0943', first_name: 'Kpiperson' })).data;
+  const bid = who.id || who.contact?.id;
+  be.sdb.run(`INSERT INTO deal_buyers(deal_id, contact_id, added_at) VALUES(${did}, ${bid}, ${Date.now()})`);
+  const kpi = (await call('GET', '/kpi')).data, row = kpi.find((k) => k.id === did);
+  t('deal kpi: numbers per deal, with no names, numbers or addresses', row && row.code === 'ZZ-1' && row.buyers === 1 && row.texted === 0 && row.spread === 85000 && !/Kpiperson|5550943|Hidden St/.test(JSON.stringify(kpi)), row);
+  be.env.DEEPSEEK_API_KEY = be.env.DEEPSEEK_API_KEY || 'test-key';
+  be.sdb.run('DELETE FROM ai_usage');
+  const realFetch = globalThis.fetch; let asked = '';
+  globalThis.fetch = async (u, o) => (String(u).includes('api.deepseek.com/chat') ? (asked = o.body, new Response(JSON.stringify({ usage: { prompt_tokens: 10, completion_tokens: 10 }, choices: [{ message: { content: JSON.stringify({ summary: 'Put effort on ZZ-1.', options: [{ action: 'pull', deal: 'ZZ-1', count: 9999, title: 'More KY buyers', why: 'Good spread.' }, { action: 'pause', deal: 'ZZ-1', title: 'Pause it', why: 'x' }, { action: 'pull', deal: 'NOPE-9', title: 'x', why: 'x' }] }) } }] }), { status: 200 })) : realFetch(u, o));
+  try {
+    const n0 = be.tgLog.length;
+    await say('/activedealkpi zz-1', 999);
+    const stranger = be.tgLog.length - n0;
+    await say('/activedealkpi zz-1');                 // no panel yet: advice at once, and you are told
+    const first = sent(n0);
+    await call('POST', '/agent/jobs/take', {});       // the panel checks in
+    const n1 = be.tgLog.length;
+    await say('/activedealkpi ZZ-1');
+    const taken = (await call('POST', '/agent/jobs/take', {})).data.job;
+    await call('POST', `/agent/jobs/${taken.id}/done`, { ok: true, counts: { [did]: 400 } });
+    const second = sent(n1);
+    t('deal kpi: advice and buttons after the Mac counts Xleads, moves it cannot do get no button', stranger === 0 && /not checking in/.test(first) && taken.type === 'count' && taken.deals[0].id === did && /Checking Xleads/.test(second) && /top moves/.test(second) && buttons(n1).includes(`KA|${taken.id}|0`) && !buttons(n1).includes(`KA|${taken.id}|1`) && !second.includes('NOPE') && q(`SELECT xl_count FROM deals WHERE id = ${did}`)[0][0] === 400 && !/Kpiperson|5550943|Hidden St/.test(asked), { stranger, first: first.slice(0, 200), second: second.slice(0, 400), taken, b: buttons(n1).slice(0, 300) });
+    const n2 = be.tgLog.length;
+    await tap(`KA|${taken.id}|0`); await tap(`KA|${taken.id}|0`);
+    const job = (await call('POST', '/agent/jobs/take', {})).data.job;
+    await say('/pullxleads');
+    await say('/pullxleads ZZ-1');
+    const how = buttons(n2);
+    await tap(`KP|${did}|state-300`);                 // one is already running for this deal
+    be.sdb.run(`UPDATE agent_jobs SET taken_at = ${Date.now() - 7 * 3600000} WHERE id = ${job.id}`);
+    const ps = []; await worker.scheduled({}, be.env, { waitUntil: (x) => ps.push(x) }); await Promise.all(ps);
+    await tap(`KP|${did}|state-300`);
+    const last = (await call('POST', '/agent/jobs/take', {})).data.job;
+    t('pull xleads: lined up for the Mac once, with how wide and how many', job && job.type === 'pull' && job.count === 1500 && job.scope === 'nearby' && job.deals[0].id === did && /Which deal\?/.test(sent(n2)) && how.includes(`KP|${did}|state-500`) && /already lined up/.test(sent(n2)) && /not picked up or not finished/.test(sent(n2)) && last && last.scope === 'state' && last.count === 300, { job, last, said: sent(n2).slice(0, 900) });
+  } finally { globalThis.fetch = realFetch; be.sdb.run(`UPDATE deals SET status = 'closed' WHERE id = ${did}`); be.sdb.run('DELETE FROM agent_jobs'); }
+} catch (e) { fail++; out.textContent += 'EXCEPTION H61 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

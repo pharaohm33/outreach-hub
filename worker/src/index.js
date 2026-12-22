@@ -139,6 +139,7 @@ const SCHEMA = [
     adjusted_arv INTEGER NOT NULL DEFAULT 0, adjusted_note TEXT NOT NULL DEFAULT '', adjusted_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
     UNIQUE (deal_id, pulled_at))`,
   // every email the hub put in your mailbox's Drafts folder (it only drafts: nothing here was ever sent by the hub)
+  `CREATE TABLE IF NOT EXISTS agent_jobs (id INTEGER PRIMARY KEY, type TEXT NOT NULL, deal_id INTEGER NOT NULL DEFAULT 0, args TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, taken_at INTEGER NOT NULL DEFAULT 0, done_at INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS email_drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL DEFAULT 0, deal_id INTEGER NOT NULL DEFAULT 0, to_addr TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL)`,
@@ -197,6 +198,7 @@ const COLUMNS = [
   ['contacts', 'buy_box', "TEXT NOT NULL DEFAULT ''"], ['contacts', 'buy_value', 'REAL NOT NULL DEFAULT 0'], // what they told us they want ("multifamily (2-4 units)"), and what the property they own is worth (AVM)
   ['deal_nudges', 'tg_msg', 'INTEGER NOT NULL DEFAULT 0'], ['deal_nudges', 'sent_how', "TEXT NOT NULL DEFAULT ''"], ['deal_nudges', 'sent_n', 'INTEGER NOT NULL DEFAULT 0'],   // the Telegram message that asked you, how the last text was approved (telegram, hub, auto) and which text number it was
   ['deal_nudges', 'ai_why', "TEXT NOT NULL DEFAULT ''"],   // H58: DeepSeek wrote this draft (and why), so approving sends it as written
+  ['deals', 'xl_count', 'INTEGER NOT NULL DEFAULT 0'], ['deals', 'xl_count_at', 'INTEGER NOT NULL DEFAULT 0'],   // H61
   ['contacts', 'starred', 'INTEGER NOT NULL DEFAULT 0'], ['contacts', 'star_why', "TEXT NOT NULL DEFAULT ''"],   // H60
   ['email_drafts', 'status', "TEXT NOT NULL DEFAULT ''"], ['email_drafts', 'sms', "TEXT NOT NULL DEFAULT ''"],   // H59: waiting for you to send it, and the text offered once you did
   ['messages', 'tg_told', 'INTEGER NOT NULL DEFAULT 0'],   // a follow-up text whose outcome (sent or failed) Telegram has been told
@@ -229,7 +231,7 @@ const COLUMNS = [
 const OLD_FOLLOWUP_TEMPLATE = 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{extras}}\nFull details: {{link}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested.';
 
 const DEFAULTS = {
-  from_number: '', messaging_service_sid: '', agent_phone: '', agent_seen_at: 0,   // agent_seen_at: when the browser agent on your Mac last checked in (H39)
+  from_number: '', messaging_service_sid: '', agent_phone: '', panel_seen_at: 0, agent_seen_at: 0,   // agent_seen_at: when the browser agent on your Mac last checked in (H39)
   // No time restriction until you turn it on in Settings.
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
   deal_hours: true, deal_window_start: 420, deal_window_end: 1230, // deal texts only go out 7:00am-8:30pm in the deal's own local time (minutes after midnight); the rest wait for the next morning. Turn off with deal_hours
@@ -259,7 +261,7 @@ const DEFAULTS = {
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
 const SETTING_TYPES = {
-  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', agent_seen_at: 'int', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
+  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', panel_seen_at: 'int', agent_seen_at: 'int', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
   no_text_dates: 'str', holiday_texts: 'bool', holiday_dates: 'str', holiday_try_at: 'int', sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
@@ -648,6 +650,182 @@ function notify(env, ctx, text, markup, hash) {
 }
 const prettyPhone = (p) => { const d = String(p || '').replace(/\D/g, ''); const n = d.length === 11 && d[0] === '1' ? d.slice(1) : d; return n.length === 10 ? `(${n.slice(0, 3)}) ${n.slice(3, 6)}-${n.slice(6)}` : String(p || 'unknown number'); };
 const whoIs = (c, phone) => { const name = [c?.first_name, c?.last_name].filter(Boolean).join(' '); return name ? `${name} (${prettyPhone(phone)})` : prettyPhone(phone); };
+/* ---------- H61: deal results (/activedealkpi), DeepSeek's top 3 and /pullxleads ---------- */
+const PANEL_ALIVE_MS = 3 * 60000, JOB_WAIT_MS = 2 * 3600000, BUYER_YIELD = 0.35;
+const dealCode = (d) => String(d?.name || '').split(/[\s(]/)[0].toUpperCase();
+/** One row of numbers per live deal. No names, numbers or addresses: this is also what DeepSeek sees. */
+async function dealKpis(env, s) {
+  const rate = Number(s.sms_rate_est) || 0, out = [];
+  for (const d of await all(env, "SELECT * FROM deals WHERE status = 'active' AND available != 0 ORDER BY id DESC")) {
+    const b = await first(env, `WITH m AS (SELECT m.* FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = ?1 AND m.direction = 'out'),
+        t AS (SELECT contact_id, min(COALESCE(sent_at, created_at)) AS at FROM m WHERE status IN ('sent', 'delivered') GROUP BY contact_id),
+        r AS (SELECT t.contact_id FROM t WHERE EXISTS (SELECT 1 FROM messages i WHERE i.contact_id = t.contact_id AND i.direction = 'in' AND i.created_at >= t.at))
+      SELECT (SELECT count(*) FROM deal_buyers WHERE deal_id = ?1) AS buyers,
+        (SELECT count(*) FROM t) AS texted, (SELECT count(*) FROM r) AS replied,
+        (SELECT count(*) FROM m WHERE status IN ('sent', 'delivered', 'undelivered')) AS sent_texts,
+        (SELECT count(*) FROM m WHERE status IN ('failed', 'undelivered')) AS failed_texts,
+        (SELECT count(*) FROM m WHERE status IN ('queued', 'sending')) AS waiting_texts,
+        (SELECT count(*) FROM r JOIN contacts c ON c.id = r.contact_id WHERE c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS interested,
+        (SELECT count(*) FROM deal_buyers x JOIN contacts c ON c.id = x.contact_id WHERE x.deal_id = ?1 AND c.starred = 1) AS hot,
+        (SELECT count(*) FROM t JOIN contacts c ON c.id = t.contact_id WHERE c.sms_opt_out = 1 OR c.dnc = 1) AS opted_out,
+        (SELECT count(*) FROM deal_buyers x WHERE x.deal_id = ?1 AND x.contact_id NOT IN (SELECT contact_id FROM m)) AS not_texted,
+        (SELECT min(at) FROM t) AS first_at`, d.id);
+    const camps = await all(env, 'SELECT status FROM campaigns WHERE deal_id = ?', d.id);
+    const price = Number(d.price) || 0, arv = Number(d.arv) || 0;
+    out.push({
+      id: d.id, code: dealCode(d), type: d.asset_type || '', city: d.city || '', state: d.state || '', asking: price, arv: arv || undefined, rehab: Number(d.rehab) || undefined,
+      spread: arv && price ? arv - price - (Number(d.rehab) || 0) : undefined,
+      buyers: b.buyers, texted: b.texted, not_texted: b.not_texted, texts_waiting: b.waiting_texts,
+      reply_pct: b.texted ? Math.round((b.replied / b.texted) * 1000) / 10 : 0, replied: b.replied, interested: b.interested, hot_walkthrough_or_offer: b.hot,
+      opted_out: b.opted_out, failed_pct: b.sent_texts + b.failed_texts ? Math.round((b.failed_texts / (b.sent_texts + b.failed_texts)) * 100) : 0,
+      cost: Math.round(b.sent_texts * rate * 100) / 100, days_running: b.first_at ? Math.floor((Date.now() - b.first_at) / 86400000) : 0,
+      campaign: camps.some((c) => c.status === 'running') ? 'running' : camps.some((c) => c.status === 'scheduled') ? 'scheduled' : camps.some((c) => c.status === 'paused') ? 'paused' : camps.length ? 'finished' : 'none',
+      xleads_matches: d.xl_count_at > 0 ? d.xl_count : undefined, xleads_checked: d.xl_count_at > 0 ? new Date(d.xl_count_at).toISOString().slice(0, 10) : undefined,
+    });
+  }
+  // best first: hot buyers, then interested, then reply rate
+  return out.sort((a, b) => b.hot_walkthrough_or_offer - a.hot_walkthrough_or_offer || b.interested - a.interested || b.reply_pct - a.reply_pct || b.buyers - a.buyers);
+}
+/** Rough count of likely buyers Xleads still holds that are not on the deal yet. */
+const moreBuyers = (k) => (k.xleads_matches === undefined ? undefined : Math.max(0, Math.round(k.xleads_matches * BUYER_YIELD) - k.buyers));
+function kpiText(rows) {
+  if (!rows.length) return 'No live deals in the hub.';
+  return ['📊 Live deals, best first', '', ...rows.map((k) => [
+    `${k.code} ${k.type} ${k.city}, ${k.state} · ${shortMoney(k.asking)}${k.spread > 0 ? ` (spread ${shortMoney(k.spread)})` : ''}`,
+    k.texted ? `  texted ${k.texted}/${k.buyers} · replied ${k.reply_pct}% · interested ${k.interested} · ⭐ ${k.hot_walkthrough_or_offer} · opted out ${k.opted_out} · $${k.cost.toFixed(2)} · day ${k.days_running}` : `  ${k.buyers} buyers, none texted yet`,
+    `  campaign ${k.campaign}${k.texts_waiting ? ` (${k.texts_waiting} waiting)` : ''}${k.xleads_matches === undefined ? '' : ` · Xleads ${k.xleads_matches} matches (${k.xleads_checked}), about ${moreBuyers(k)} more buyers`}`,
+  ].join('\n'))].join('\n');
+}
+const ADVICE_PROMPT = `You advise Emmanuel of Suede Buffalo, a small real estate wholesaler, on where to spend SMS campaign effort. You get one row of numbers per live deal. xleads_matches = properties matching near the deal; about a third become textable buyers. "hot_walkthrough_or_offer" are live serious buyers. Cost is what was spent on texts.
+Pick the best 3 moves, best first. Answer with JSON: {"summary":"two short plain sentences","options":[{"action":"pull|pause|advice","deal":"code","count":500,"title":"under 60 characters","why":"one or two short plain sentences using the numbers"}]}
+pull = get more buyers from Xleads for that deal and text them (count 100 to 1500). pause = stop its running campaign. advice = anything else (price, pictures, follow up by phone, wait for results).
+Never suggest pull for a deal whose campaign still has many texts waiting. Do not judge a deal with fewer than 100 texted as a failure. Use only deals in the list and only numbers you were given.`;
+async function dealAdvice(env, rows, s) {
+  if (!env.DEEPSEEK_API_KEY || !rows.length) return { error: env.DEEPSEEK_API_KEY ? 'No live deals.' : 'DeepSeek is not set up on the Worker.' };
+  const cap = Number(s.deepseek_daily_cap ?? 100);
+  if (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap) return { error: 'DeepSeek daily limit reached.' };
+  try {
+    const r = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(25000),
+      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0.2, max_tokens: 700, thinking: { type: 'disabled' }, response_format: { type: 'json_object' }, messages: [
+        { role: 'system', content: ADVICE_PROMPT }, { role: 'user', content: JSON.stringify(rows.map(({ id, ...k }) => k)) }] }),
+    });
+    if (!r.ok) return { error: `DeepSeek answered ${r.status}.` };
+    const d = await r.json();
+    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0);
+    const j = JSON.parse(String(d?.choices?.[0]?.message?.content || ''));
+    const options = (Array.isArray(j.options) ? j.options : []).map((o) => {
+      const k = rows.find((x) => x.code === String(o.deal || '').toUpperCase());
+      if (!k) return null;
+      let action = ['pull', 'pause'].includes(o.action) ? o.action : 'advice';
+      if (action === 'pause' && k.campaign !== 'running') action = 'advice';
+      return { action, deal_id: k.id, code: k.code, count: Math.min(1500, Math.max(100, Math.round(Number(o.count) || 500))), title: String(o.title || '').slice(0, 80), why: String(o.why || '').slice(0, 300) };
+    }).filter(Boolean).slice(0, 3);
+    return { summary: String(j.summary || '').slice(0, 400), options };
+  } catch { return { error: 'DeepSeek could not be read.' }; }
+}
+/** DeepSeek's top 3 to Telegram, with a button for the moves the hub can carry out. */
+async function sendAdvice(env, jobId, note = '') {
+  const s = await getSettings(env), rows = await dealKpis(env, s), a = await dealAdvice(env, rows, s);
+  if (a.error) return sendTelegram(env, `${note}${kpiText(rows)}\n\n🤖 No advice this time: ${a.error}`, undefined, 'deals');
+  await run(env, "UPDATE agent_jobs SET options = ? WHERE id = ?", JSON.stringify(a.options), jobId);
+  const counted = rows.filter((k) => k.xleads_matches !== undefined).map((k) => `${k.code}: ${k.xleads_matches} matches, about ${moreBuyers(k)} more buyers (checked ${k.xleads_checked})`);
+  const text = [note + (counted.length ? `🔎 Xleads\n${counted.join('\n')}\n\n` : '') + '🤖 DeepSeek: top moves', a.summary, '', ...a.options.map((o, i) => `${i + 1}. ${o.title || `${o.action} ${o.code}`}\n   ${o.why}`)].join('\n');
+  const buttons = a.options.map((o, i) => (o.action === 'advice' ? null : [{ text: o.action === 'pull' ? `${i + 1}. Pull ${o.count} for ${o.code}` : `${i + 1}. Pause ${o.code}`, callback_data: `KA|${jobId}|${i}` }])).filter(Boolean);
+  return sendTelegram(env, text, buttons.length ? { inline_keyboard: buttons } : undefined, 'deals');
+}
+const panelAlive = (s) => Date.now() - Number(s.panel_seen_at || 0) < PANEL_ALIVE_MS;
+async function queueJob(env, type, dealId = 0, args = {}) {
+  return (await run(env, "INSERT INTO agent_jobs(type, deal_id, args, status, created_at) VALUES(?, ?, ?, 'queued', ?)", type, dealId, JSON.stringify(args), Date.now())).meta.last_row_id;
+}
+/** /activedealkpi [code]: the numbers now, a fresh Xleads count from your Mac, then DeepSeek's top 3. */
+async function activeDealKpi(env, only = '') {
+  const s = await getSettings(env), rows = (await dealKpis(env, s)).filter((k) => !only || k.code === only);
+  if (!rows.length) return sendTelegram(env, only ? `No live deal ${only}. Send /activedealkpi to see them all.` : kpiText(rows), undefined, 'deals');
+  if (!panelAlive(s)) {
+    const id = await queueJob(env, 'advice');
+    await run(env, "UPDATE agent_jobs SET status = 'done', done_at = ? WHERE id = ?", Date.now(), id);
+    await sendTelegram(env, kpiText(rows), undefined, 'deals');
+    return sendAdvice(env, id, "⚠️ The agent panel on your Mac is not checking in, so Xleads was not checked (open it with ./run.sh ui).\n\n");
+  }
+  await queueJob(env, 'count', 0, { deals: rows.map((k) => k.id) });
+  return sendTelegram(env, `${kpiText(rows)}\n\n⏳ Checking Xleads on your Mac (about a minute per deal). DeepSeek's top 3 follows.`, undefined, 'deals');
+}
+/** /pullxleads CODE [state] [number]: queue a pull. Your Mac asks before pulling, you press Export, and nothing is imported or texted without your yes. */
+async function pullCommand(env, words) {
+  const live = await all(env, "SELECT * FROM deals WHERE status = 'active' AND available != 0 ORDER BY id DESC");
+  const code = String(words[0] || '').toUpperCase(), d = live.find((x) => dealCode(x) === code);
+  if (!d) return sendTelegram(env, `Which deal? Send it like /pullxleads ${dealCode(live[0]) || 'KY-1'}\nLive: ${live.map(dealCode).join(', ') || 'none'}`, undefined, 'deals');
+  const scope = words.slice(1).find((w) => /^(state|nearby)$/i.test(w))?.toLowerCase(), count = Number(words.slice(1).find((w) => /^\d+$/.test(w))) || 500;
+  if (!scope) {
+    const k = (await dealKpis(env, await getSettings(env))).find((x) => x.id === d.id);
+    return sendTelegram(env, `Pull more buyers for ${dealShort(d)}\nOn the deal now: ${k.buyers} (${k.texted} texted, ${k.interested} interested, ⭐ ${k.hot_walkthrough_or_offer})${k.texts_waiting ? `\n⚠️ ${k.texts_waiting} texts are still waiting in the current campaign.` : ''}\n\nHow wide?`,
+      { inline_keyboard: [[{ text: 'City + nearby', callback_data: `KP|${d.id}|nearby-${count}` }, { text: 'Whole state', callback_data: `KP|${d.id}|state-${count}` }]] }, 'deals');
+  }
+  return sendTelegram(env, await queuePull(env, d, scope, count), undefined, 'deals');
+}
+async function queuePull(env, d, scope, count) {
+  if (!d.city || !d.state || !d.asset_type) return `${dealCode(d)} needs a city, state and property type in the hub before Xleads can be searched.`;
+  if (await first(env, "SELECT 1 AS x FROM agent_jobs WHERE type = 'pull' AND deal_id = ? AND status IN ('queued', 'taken') AND created_at > ?", d.id, Date.now() - JOB_WAIT_MS)) return `A pull for ${dealCode(d)} is already lined up.`;
+  const n = Math.min(1500, Math.max(50, count || 500));
+  await queueJob(env, 'pull', d.id, { scope, count: n });
+  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? 'whole state' : 'city + nearby'}.${panelAlive(await getSettings(env)) ? '' : '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.'}\n\nThe agent bot asks you before pulling, you press Export in Xleads, then you approve the list and the text. Repeat buyers are not texted again.`;
+}
+/** KA = a DeepSeek move, KP = how wide to pull. */
+async function kpiTap(env, kind, id, pick, say, edit) {
+  if (kind === 'KP') {
+    const d = await first(env, "SELECT * FROM deals WHERE id = ? AND status = 'active'", id), [scope, count] = String(pick || '').split('-');
+    if (!d) return say('That deal is not live any more.');
+    await say('Lined up'); await edit({ inline_keyboard: [] });
+    return sendTelegram(env, await queuePull(env, d, scope === 'state' ? 'state' : 'nearby', Number(count)), undefined, 'deals');
+  }
+  const job = await first(env, 'SELECT options FROM agent_jobs WHERE id = ?', id);
+  const o = JSON.parse(job?.options || '[]')[Number(pick)];
+  const d = o && await first(env, "SELECT * FROM deals WHERE id = ? AND status = 'active'", o.deal_id);
+  if (!d) return say('That choice is gone. Send /activedealkpi again.');
+  if (o.action === 'pause') {
+    const n = (await run(env, "UPDATE campaigns SET status = 'paused' WHERE deal_id = ? AND status = 'running'", d.id)).meta.changes;
+    await say(n ? 'Paused' : 'Nothing was running');
+    return sendTelegram(env, n ? `⏸ Paused the campaign for ${dealCode(d)}. Resume it in the hub when you want.` : `${dealCode(d)} had no running campaign.`, undefined, 'campaigns');
+  }
+  await say('Lined up');
+  return sendTelegram(env, await queuePull(env, d, 'nearby', o.count), undefined, 'deals');
+}
+/** The panel on your Mac asks for work once a minute. */
+async function takeJob(env, busy) {
+  const now = Date.now();
+  await saveSettings(env, { panel_seen_at: now });
+  if (busy) return { job: null };   // it is running something: it only says it is there
+  const j = await first(env, "SELECT * FROM agent_jobs WHERE status = 'queued' AND created_at > ? ORDER BY id LIMIT 1", now - JOB_WAIT_MS);
+  if (!j || !(await run(env, "UPDATE agent_jobs SET status = 'taken', taken_at = ? WHERE id = ? AND status = 'queued'", now, j.id)).meta.changes) return { job: null };
+  const args = JSON.parse(j.args || '{}'), ids = j.type === 'pull' ? [j.deal_id] : args.deals || [];
+  const deals = [];
+  for (const id of ids) { const d = await first(env, "SELECT id, name, city, state, asset_type, price, arv, link FROM deals WHERE id = ? AND status = 'active'", id); if (d) deals.push(d); }
+  return { job: { id: j.id, type: j.type, scope: args.scope, count: args.count, deals } };
+}
+async function jobDone(env, id, body) {
+  const j = await first(env, 'SELECT * FROM agent_jobs WHERE id = ?', id);
+  if (!j) return { ok: false };
+  const ok = body.ok !== false, note = String(body.note || '').slice(0, 300);
+  if (j.type === 'count') for (const [deal, n] of Object.entries(body.counts || {})) if (Number(n) >= 0) await run(env, 'UPDATE deals SET xl_count = ?, xl_count_at = ? WHERE id = ?', Math.round(Number(n)), Date.now(), Number(deal));
+  if (j.status !== 'taken') return { ok: true };   // already given up on: the counts are kept, you are not told twice
+  await run(env, 'UPDATE agent_jobs SET status = ?, note = ?, done_at = ? WHERE id = ?', ok ? 'done' : 'failed', note, Date.now(), id);
+  if (j.type === 'count') await sendAdvice(env, id, ok ? '' : `⚠️ Xleads check: ${note}\n\n`);
+  else if (!ok) await sendTelegram(env, `⚠️ The buyer pull did not finish: ${note || 'see the agent panel.'}`, undefined, 'deals');
+  return { ok: true };
+}
+/** A job your Mac never picked up or never finished: say so instead of waiting in silence. */
+async function expireJobs(env) {
+  const now = Date.now();
+  // waiting: a KPI check 10 minutes, a pull 2 hours. Running: a check 45 minutes, a pull 6 hours (it waits for your taps and the export).
+  for (const j of await all(env, `SELECT * FROM agent_jobs WHERE (status = 'queued' AND created_at < CASE type WHEN 'count' THEN ?1 ELSE ?2 END)
+      OR (status = 'taken' AND taken_at < CASE type WHEN 'count' THEN ?3 ELSE ?4 END) LIMIT 3`, now - 10 * 60000, now - JOB_WAIT_MS, now - 45 * 60000, now - 6 * 3600000)) {
+    if (!(await run(env, "UPDATE agent_jobs SET status = 'failed', done_at = ? WHERE id = ? AND status = ?", now, j.id, j.status)).meta.changes) continue;
+    if (j.type === 'count') await sendAdvice(env, j.id, '⚠️ Your Mac did not finish the Xleads check, so these use the last saved counts.\n\n');
+    else await sendTelegram(env, '⚠️ A buyer pull was not picked up or not finished by the agent panel on your Mac. Send /pullxleads again when it is open.', undefined, 'deals');
+  }
+}
+
 /** Tap-to-file buttons under an alert. "L|<contact id>|<list>" is what Telegram sends back when one is pressed. */
 const LIST_SHORT = { dnc: 'DNC', non_responsive_buyer: 'Non-Responsive', responsive_buyer: 'Responsive', buyer_interested: 'Interested', negotiation: 'Negotiation', offer_accepted: 'Offer Accepted', under_contract: 'Under Contract', closed: 'Closed' };
 const activeDeals = (env) => all(env, "SELECT id, name FROM deals WHERE status = 'active' ORDER BY id DESC LIMIT 8");
@@ -709,7 +887,7 @@ async function settleNudgeTelegram(env, n, line) {
 /** Point Telegram at this Worker for button taps and the /usage command, and list /usage in the bot's command menu. */
 async function connectTelegram(env, origin, s) {
   const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query', 'message'], drop_pending_updates: true });
-  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }, { command: 'optouts', description: 'Turn STOP reply alerts on or off' }] });
+  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }, { command: 'optouts', description: 'Turn STOP reply alerts on or off' }, { command: 'activedealkpi', description: 'Results per deal, Xleads check and the top 3 moves' }, { command: 'pullxleads', description: 'Pull more buyers for a deal, e.g. /pullxleads KY-1' }] });
   return hook;
 }
 /** A button was tapped in Telegram. Only your own chat may do this. */
@@ -718,7 +896,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS', 'KA', 'KP'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -763,6 +941,8 @@ async function telegramTap(env, cq) {
         await say('Passed on this deal');
         await edit({ inline_keyboard: [] });
       }
+    } else if (kind[0] === 'K') {
+      await kpiTap(env, kind, cid, pick, say, edit);
     } else if (kind === 'FS') {
       const on = pick === '1';
       await run(env, "UPDATE contacts SET starred = ?, star_why = '', updated_at = ? WHERE id = ?", on ? 1 : 0, Date.now(), cid);
@@ -1467,6 +1647,7 @@ export default {
       if (tenth) await keepHolidays(env).catch((e) => console.error('holidays:', e));   // once a year (and once a day if DeepSeek failed): ask for the new year's list
       if (tenth) await askAboutUnansweredReplies(env, ctx).catch((e) => console.error('follow-up schedule (unanswered):', e));   // a reply nobody has dealt with: ask you
       if (new Date().getUTCMinutes() % 2 === 0) await checkSentEmails(env).catch((e) => console.error('sent mail check:', e));   // H59
+      await expireJobs(env).catch((e) => console.error('agent jobs:', e));   // H61
       await suggestReplies(env, ctx).catch((e) => console.error('reply suggestions:', e));   // H57: an unanswered buyer text gets one read and a one-tap reply
       if (!(await somethingToSend(env))) return;   // idle minutes cost three tiny reads instead of a queue scan
       const s = await getSettings(env);
@@ -1579,6 +1760,12 @@ async function webhook(request, env, url, ctx) {
         const on = arg === 'on' ? true : arg === 'off' ? false : !!(await getSettings(env)).tg_optouts;
         await sendTelegram(env, `🚫 Opt-out alerts are ${on ? 'ON' : 'OFF'}. ${on ? 'You get a message when someone replies STOP.' : 'STOP replies are still handled (do-not-text, waiting texts cancelled), you just are not messaged.'}\n\nSend /optouts ${on ? 'off' : 'on'} to turn them ${on ? 'off' : 'on'}.`, undefined, 'dashboard');
       })().catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
+    const cmd = m?.text && m.text.match(/^\/(activedealkpi|pullxleads)(?:@\w+)?(?:\s+(.*))?$/i);   // H61, only for your own chat
+    if (cmd && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {
+      const words = String(cmd[2] || '').trim().split(/\s+/).filter(Boolean);
+      const p = (cmd[1].toLowerCase() === 'pullxleads' ? pullCommand(env, words) : activeDealKpi(env, String(words[0] || '').toUpperCase())).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
     return new Response(null, { status: 200 });
@@ -3367,6 +3554,9 @@ const ROUTES = [
   }],
   // The follow-up schedule for interested buyers on one deal: its mode, texts, who is on it, and who would start if you turn it on.
   // The daily deal check (H39). The browser agent on your Mac checks in here about once a minute; the answer lists the deals it is asked to check now (their texts are due and today's check is missing).
+  ['POST', /^\/agent\/jobs\/take$/, async ({ env, body }) => takeJob(env, body.busy === true)],
+  ['POST', /^\/agent\/jobs\/(\d+)\/done$/, async ({ env, args, body }) => jobDone(env, Number(args[0]), body)],
+  ['GET', /^\/kpi$/, async ({ env }) => dealKpis(env, await getSettings(env))],
   ['POST', /^\/agent\/ping$/, async ({ env }) => {
     const now = Date.now();
     await saveSettings(env, { agent_seen_at: now });
