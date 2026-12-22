@@ -1887,7 +1887,7 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   const tg0 = be.tgLog.length;
   r = await call('POST', '/email/draft', { ...draft, contact_id: cid });
   const raw = saved[0] || '';
-  const bodyB64 = (raw.split('\r\n\r\n')[1] || '').replace(/\s+/g, '');
+  const bodyB64 = (raw.split('\r\n\r\n')[2] || '').split('\r\n--')[0].replace(/\s+/g, '');
   t('emails are only ever drafted: LOGIN, APPEND into Drafts as a draft, LOGOUT and nothing else', r.status === 200 && r.data.sent === false && imapLog.length === 3 && imapLog[0] === 'a1 LOGIN <hidden>' && /^a2 APPEND "Drafts" \(\\Draft \\Seen\) \{\d+\}$/.test(imapLog[1]) && imapLog[2] === 'a3 LOGOUT', { r, imapLog });
   t('emails are only ever drafted: only the secure IMAP port is used, never a mail-sending port', conns.length === 1 && conns[0].port === 993 && conns[0].hostname === 'mail.privateemail.com' && conns[0].secureTransport === 'on', conns);
   t('the email draft is addressed to the buyer, carries the subject and fills in the first name', /To: <ben@broadstreetcre\.com>/.test(raw) && /Subject: Aynor, SC: 88 homesites/.test(raw) && /From: .*<deals@mydomain\.com>/.test(raw) && new TextDecoder().decode(Uint8Array.from(atob(bodyB64), (c) => c.charCodeAt(0))).startsWith('Hi Benjamin, here is the overview.'), raw);
@@ -1902,7 +1902,7 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   r = await call('POST', '/email/draft', { ...draft, to: 'not an email', subject: 'x2' });
   t('an email draft needs a real address', r.status === 400 && /email address/.test(r.data.error), r);
   const injected = worker.__test.buildEmail({ from: 'deals@mydomain.com', fromName: 'Em"m\r\nBcc: x@y.com', to: 'ben@x.com\r\nBcc: z@y.com', subject: 'Hi\r\nBcc: x@y.com', body: 'ok' });
-  t('email header injection: line breaks in the address, name or subject never add a header', !/\r\nBcc:/i.test(injected) && injected.split('\r\n\r\n')[0].split('\r\n').length === 9, injected);
+  t('email header injection: line breaks in the address, name or subject never add a header', !/\r\nBcc:/i.test(injected) && injected.split('\r\n\r\n')[0].split('\r\n').length === 8, injected);
   t('email subject with accents is encoded for the mail server', /Subject: =\?UTF-8\?B\?/.test(worker.__test.buildEmail({ from: 'a@b.com', to: 'c@d.com', subject: 'Terreno en Aynor ñ', body: 'x' })), '');
   be.env.__connect = fakeServer('ok');
   const n1 = be.tgLog.length;
@@ -1920,7 +1920,7 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   const n0 = saved.length;
   await be.webhook('/hook/sms', { From: '+14155550177', Body: 'Yes, email details to mira@example.com', MessageSid: 'SMem2' });
   const row = () => q(`SELECT id, status, to_addr, sms FROM email_drafts WHERE contact_id = ${mid} ORDER BY id DESC`)[0];
-  const mail = () => new TextDecoder().decode(Uint8Array.from(atob((saved.at(-1).split('\r\n\r\n')[1] || '').replace(/\s+/g, '')), (c) => c.charCodeAt(0)));
+  const mail = () => new TextDecoder().decode(Uint8Array.from(atob((saved.at(-1).split('\r\n\r\n')[2] || '').split('\r\n--')[0].replace(/\s+/g, '')), (c) => c.charCodeAt(0)));
   t('asked to be emailed: the draft is made by itself with the deal details and no opt-out line', saved.length === n0 + 1 && row()?.[1] === 'waiting' && row()[2] === 'mira@example.com' && /Hi Mira,/.test(mail()) && /5 Draft Ln/.test(mail()) && /\$100,000/.test(mail()) && !/quit/i.test(mail()), [row(), saved.length - n0]);
   const tap = (data) => be.webhookJson('/hook/telegram', { update_id: 9, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 12 } } });
   const queued = () => q(`SELECT body FROM messages WHERE contact_id = ${mid} AND direction = 'out' AND status = 'queued'`);
@@ -1938,6 +1938,12 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   t('asked to be emailed: one tap sends the text once', queued().length === 1 && queued()[0][0] === row()[3] && row()[1] === 'texted', queued());
   be.env.__connect = fakeServer('ok');
   be.sdb.run(`UPDATE messages SET status = 'cancelled' WHERE contact_id = ${mid} AND status = 'queued'`);
+  const htmlPart = new TextDecoder().decode(Uint8Array.from(atob((saved.at(-1).split('\r\n\r\n')[3] || '').split('\r\n--')[0].replace(/\s+/g, '')), (c) => c.charCodeAt(0)));
+  t('the email keeps its spacing: paragraphs and line breaks, not one block', /multipart\/alternative/.test(saved.at(-1)) && (htmlPart.match(/<p /g) || []).length >= 5 && /<br>/.test(htmlPart), htmlPart.slice(0, 300));
+  be.sdb.run(`UPDATE email_drafts SET created_at = created_at - 7200000 WHERE contact_id = ${mid}`);
+  const n2 = be.tgLog.length;
+  await tap(`EM|${mid}`); await tap(`EM|${mid}`);
+  t('asked to be emailed: I emailed them offers the text to approve, once', be.tgLog.slice(n2).filter((m) => /Text them that it is there/.test(m.text || '')).length === 1 && queued().length === 0, be.tgLog.slice(n2).map((m) => (m.text || '').slice(0, 40)));
 }
 // The daily deal check (H39): the hub asks the browser agent; Mac off means texts go on with caution
 {
@@ -2300,8 +2306,8 @@ try {
 // H60: stars
 try {
   const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
-  const yes = ['Can we schedule a walkthrough?', 'I want to see the property', 'When can I go see it?', 'Is there a lockbox', 'can we do a showing Friday', 'My offer is 120k', 'Would you take $95,000?', 'I can do 80k cash', '6k-10k offer per lot', 'I will send you an offer tonight', "I'd pay 150,000"];
-  const no = ['Yes', 'No', 'Not interested, no walkthrough', 'I will not make an offer', 'What is the asking price?', 'We own 12000 units', 'I need to see the pictures', 'More info please', "I don't see it", 'Too far for me', 'Send me the address', 'Ill look at it', 'Loved “Want to schedule a walkthrough?”'];
+  const yes = ['Can we schedule a walkthrough?', 'I want to see the property', 'When can I go see it?', 'Is there a lockbox', 'can we do a showing Friday', 'My offer is 120k', 'Would you take $95,000?', 'I can do 80k cash', '6k-10k offer per lot', "We'd be somewhere around $6k-10k per lot", 'We can schedule appointment for inside', 'I will send you an offer tonight', "I'd pay 150,000"];
+  const no = ['Yes', 'No', 'Not interested, no walkthrough', 'I will not make an offer', 'Zillow is showing asking at 95k, why?', 'What is the asking price?', 'We own 12000 units', 'I need to see the pictures', 'More info please', "I don't see it", 'Too far for me', 'Send me the address', 'Ill look at it', 'Loved “Want to schedule a walkthrough?”'];
   const T = worker.__test;
   const wrongYes = yes.filter((x) => !T.starFor(x)), wrongNo = no.filter((x) => T.starFor(x));
   t('stars: walkthrough requests and offers are told apart from other replies', !wrongYes.length && !wrongNo.length, { missed: wrongYes, wrong: wrongNo });

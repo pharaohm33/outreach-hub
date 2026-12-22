@@ -35,13 +35,15 @@ const WRONG_NUMBER = [
 /** H60: a buyer who asks for a walkthrough or names an offer gets a star. You take it off when the offer is denied or too low. */
 const MONEY = String.raw`(?:\$\s?\d[\d,.]*\s?k?|\b\d{1,3}\s?k\b|\b\d{1,3},\d{3}\b|\b\d{5,}\b)`;
 const STAR_WALK = [
-  /\b(walk[\s-]?through|showing|lock\s?box|tour)\b/i,
+  /\b(walk[\s-]?through|lock\s?box|tour|showings|(a|another|the|private|schedule|set up|book)\s+showing)\b/i,
+  /\bschedule\b[^.?!\n]{0,20}\b(appointment|visit)\b/i,
   /\b(can|could|may|want|like|love|need|going|gonna|plan\w*|when)\b[^.?!\n]{0,30}\b(see|view|visit|walk|get (?:in|into|inside)|go (?:in|inside|by|see|look))\b(?:\s+at)?\s+(?:it\b|inside\b|(?:the|this|that)\s+(?:property|house|home|place|unit|building|land|lot)\b)/i,
 ];
 const STAR_OFFER = [
   /\b(my (cash )?offer|(send(ing)?|submit(ting)?|mak(e|ing)) (you )?an offer)\b/i,
   new RegExp(String.raw`\b(offer(ing)?|i(['’]ll| will| can| would|['’]d)? (pay|do|give)|we(['’]ll| will| can| would)? (pay|do|give)|(would|will|can) (you|they|the seller) (take|accept|do))\b[^.?!\n]{0,20}${MONEY}`, 'i'),
   new RegExp(String.raw`${MONEY}[^.?!\n]{0,12}\b(cash|offer)\b`, 'i'),
+  new RegExp(String.raw`\b(we|i)(['’]d| would| could| can)? (be|come in)\b[^.?!\n]{0,30}${MONEY}`, 'i'),
 ];
 const STAR_NOT = /\b(not|no|won['’]?t|can['’]?t|cannot|don['’]?t)\b[^.?!\n]{0,25}\b(offer|walk[\s-]?through|showing|tour|see it)\b/i;
 function starFor(body) {
@@ -551,11 +553,15 @@ const mimeHeader = (v) => (/^[\x20-\x7e]*$/.test(v) ? v : `=?UTF-8?B?${toB64(new
 function buildEmail({ from, fromName, to, subject, body, now = Date.now() }) {
   const clean = (v) => String(v || '').replace(/[\r\n]+/g, ' ').trim();
   const text = String(body || '').replace(/\r?\n/g, '\r\n');
-  const b64 = toB64(new TextEncoder().encode(text)).replace(/(.{76})/g, '$1\r\n');
+  const b64 = (v) => toB64(new TextEncoder().encode(v)).replace(/(.{76})/g, '$1\r\n');
+  // webmail editors can run a plain-text draft together into one block, so the draft also carries the same words as paragraphs
+  const esc = (v) => v.replace(/[&<>"]/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[ch]);
+  const html = String(body || '').split(/(?:\r?\n){2,}/).map((p) => `<p style="margin:0 0 14px">${esc(p).replace(/https?:\/\/\S+/g, (u) => `<a href="${u}">${u}</a>`).replace(/\r?\n/g, '<br>')}</p>`).join('\r\n');
   const name = clean(fromName).replace(/["\\]/g, '');
   const id = Array.from(crypto.getRandomValues(new Uint8Array(8)), (x) => x.toString(16).padStart(2, '0')).join('');
+  const b = `part-${id}`, part = (type, v) => [`--${b}`, `Content-Type: ${type}; charset=UTF-8`, 'Content-Transfer-Encoding: base64', '', b64(v)];
   return [`From: ${name ? `"${mimeHeader(name)}" ` : ''}<${clean(from)}>`, `To: <${clean(to)}>`, `Subject: ${mimeHeader(clean(subject))}`, `Date: ${new Date(now).toUTCString().replace('GMT', '+0000')}`,
-    `Message-ID: <${id}@${clean(from).split('@')[1] || 'outreach-hub'}>`, 'MIME-Version: 1.0', 'Content-Type: text/plain; charset=UTF-8', 'Content-Transfer-Encoding: base64', 'X-Outreach-Hub: draft', '', b64, ''].join('\r\n');
+    `Message-ID: <${id}@${clean(from).split('@')[1] || 'outreach-hub'}>`, 'MIME-Version: 1.0', `Content-Type: multipart/alternative; boundary="${b}"`, 'X-Outreach-Hub: draft', '', ...part('text/plain', text), ...part('text/html', html), `--${b}--`, ''].join('\r\n');
 }
 /** Puts one message in the Drafts folder over IMAP (port 993, TLS). Never sends it. env.__connect is only for the tests. Errors never contain the password. */
 async function withMailbox(env, fn) {
@@ -667,7 +673,8 @@ async function alertKeyboard(env, contactId, current) {
   if (LISTS.includes(current)) rows.push([{ text: '↩️ Take off list', callback_data: `L|${contactId}|-` }]);
   if ((await activeDeals(env)).length) rows.push([{ text: '📁 Add to a deal', callback_data: `DM|${contactId}` }]);
   const starred = (await first(env, 'SELECT starred FROM contacts WHERE id = ?', contactId))?.starred;
-  rows.unshift([{ text: starred ? '★ Unstar' : '⭐ Star', callback_data: `FS|${contactId}|${starred ? 0 : 1}` }]);
+  const mailed = (await first(env, "SELECT email FROM contacts WHERE id = ?", contactId))?.email;
+  rows.unshift([{ text: starred ? '★ Unstar' : '⭐ Star', callback_data: `FS|${contactId}|${starred ? 0 : 1}` }, ...(mailed ? [{ text: '📤 I emailed them', callback_data: `EM|${contactId}` }] : [])]);
   const open = openRow(await getSettings(env), contactId);
   if (open) rows.unshift(open);
   return { inline_keyboard: rows };
@@ -710,7 +717,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'FS'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -2761,7 +2768,22 @@ async function checkSentEmails(env) {
   for (const id of await imapWhichWereSent(env, drafts)) if (await emailWasSent(env, id)) out.sent++;
   return out;
 }
+/** You say you emailed them (from a draft or on your own): offer the text that tells them. */
+async function iEmailed(env, contactId) {
+  const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', contactId);
+  if (!c) return 'They are gone.';
+  if (c.dnc || c.sms_opt_out) return 'They cannot be texted.';
+  if (await first(env, "SELECT 1 AS x FROM email_drafts WHERE contact_id = ? AND status IN ('sent_seen', 'texted') AND created_at > ?", c.id, Date.now() - 3600000)) return 'Already offered or sent in the last hour.';
+  let d = await first(env, "SELECT id FROM email_drafts WHERE contact_id = ? AND status = 'waiting' ORDER BY id DESC LIMIT 1", c.id);
+  if (!d) {
+    const deal = await lastDealOf(env, c.id);
+    d = { id: (await run(env, "INSERT INTO email_drafts(contact_id, deal_id, to_addr, subject, status, created_at) VALUES(?, ?, ?, 'You emailed them yourself', 'waiting', ?)", c.id, deal?.id || 0, c.email || '', Date.now())).meta.last_row_id };
+  }
+  await emailWasSent(env, d.id);
+  return 'Good. The text to approve is below.';
+}
 async function emailTap(env, id, kind) {
+  if (kind === 'EM') return iEmailed(env, id);
   if (kind === 'EI') return (await emailWasSent(env, id)) ? 'Good. The text to approve is below.' : 'Already handled. Nothing more was done.';
   const d = await first(env, "SELECT * FROM email_drafts WHERE id = ? AND status = 'sent_seen'", id);
   if (!d) return 'Already handled. Nothing more was done.';
@@ -2998,7 +3020,10 @@ const ROUTES = [
     recent: (await first(env, 'SELECT count(*) AS n FROM email_drafts WHERE created_at > ?', Date.now() - 7 * 86400000)).n })],
   ['GET', /^\/email\/drafts$/, async ({ env }) => all(env, 'SELECT d.id, d.contact_id, d.deal_id, d.to_addr, d.subject, d.created_at, c.first_name, c.last_name FROM email_drafts d LEFT JOIN contacts c ON c.id = d.contact_id ORDER BY d.id DESC LIMIT 50')],
   ['POST', /^\/email\/check$/, async ({ env, ctx }) => checkSentEmails(env, ctx)],
-  ['POST', /^\/email\/drafts\/(\d+)\/watch$/, async ({ env, args }) => ({ ok: !!(await run(env, "UPDATE email_drafts SET status = 'waiting' WHERE id = ? AND contact_id > 0 AND status = ''", Number(args[0]))).meta.changes })],
+  ['POST', /^\/email\/drafts\/(\d+)\/watch$/, async ({ env, args, body }) => {
+    const ok = !!(await run(env, "UPDATE email_drafts SET status = 'waiting' WHERE id = ? AND contact_id > 0 AND status = ''", Number(args[0]))).meta.changes;
+    return { ok, offered: body.sent ? await emailWasSent(env, Number(args[0])) : false };   // sent: you told us you already pressed Send
+  }],
   ['POST', /^\/email\/draft$/, async ({ env, body }) => {
     if (!emailReady(env)) throw new ApiError(400, 'Add EMAIL_USER and EMAIL_PASSWORD as secrets on your Worker first (Cloudflare, your Worker, Settings, Variables and Secrets).');
     const c = body.contact_id ? need(await first(env, 'SELECT * FROM contacts WHERE id = ?', Number(body.contact_id)), 'Contact not found') : null;
