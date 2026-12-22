@@ -32,6 +32,19 @@ const WRONG_NUMBER = [
   /\b(?:that'?s|that\s+is|this\s+is)\s+not\s+my\s+name\b|^\W*not\s+my\s+name\b/i,
   /\b(?:this\s+is\s+not|this\s+isn'?t)\s+[a-z]+'?s\s+(?:phone\s+)?(?:number|phone|#)/i,
 ];
+/** H62: they turn a deal down for something we cannot change (flood zone, area, kind of property). Price talk is different: we can still negotiate, so they stay Interested. */
+const PRICE_TALK = /\$\s?\d|\b\d{2,}\s?k\b|\b\d{1,3},\d{3}\b|\b(price[sd]?|pric(y|ey)|expensive|too\s+(high|much|steep)|numbers?|margins?|profit|offer\w*|asking|lower|come\s+down|negotiat\w*|arv|comps?|rehab|budget|cash\s*flow|cap\s+rate)\b/i;
+// words that are a reason by themselves, and words that only decline: those need the thing they object to
+const PASS_REASON = /\b(too\s+far\b|(not|isn['’]?t|outside(\s+of)?)\s+(in\s+)?(my|our)\s+(area|market|buy\s*box)|(don['’]?t|do\s+not|won['’]?t|never)\s+(buy|touch|invest)\b|(avoid|stay(ing)?\s+away\s+from)\b|no\s+(flood|mobile|manufactured|hoa|septic))/i;
+const PASS_WORDS = /\b(not\s+interested|pass(ing)?|not\s+(a\s+)?(good\s+)?(fit|for\s+(me|us))|(won['’]?t|doesn['’]?t)\s+work|(don['’]?t|do\s+not|can['’]?t|won['’]?t)\s+(do|want|mess)\b)/i;
+const CANT_CHANGE = /\b(flood\w*|area|neighbou?rhood|location|far|road|street|highway|railroad|train|crime|schools?|foundation|septic|hoa|mobile|manufactured|condos?|townho\w+|multi[\s-]?family|commercial|land|lots?|county|town|market|small|big|old)\b/i;
+const NOT_A_PASS = /\b(not\s+yet|haven['’]?t|later|tonight|today|tomorrow|week(end)?|month|monday|tuesday|wednesday|thursday|friday|saturday|sunday|busy\s+(right\s+now|today)|will\s+(look|check)|let\s+me|please|looking\s+for|instead|send\s+(me|us))\b|^\s*no\s+(problem|prob|worries|rush)\b/i;
+function passReason(body) {
+  const t = String(body || '');
+  if (isReaction(t) || /\?\s*$/.test(t) || PRICE_TALK.test(t) || NOT_A_PASS.test(t)) return false;
+  return PASS_REASON.test(t) || ((classifyRule(t) === 'no' || PASS_WORDS.test(t)) && CANT_CHANGE.test(t));   // a bare "no" is left to the flows that ask you
+}
+
 /** H60: a buyer who asks for a walkthrough or names an offer gets a star. You take it off when the offer is denied or too low. */
 const MONEY = String.raw`(?:\$\s?\d[\d,.]*\s?k?|\b\d{1,3}\s?k\b|\b\d{1,3},\d{3}\b|\b\d{5,}\b)`;
 const STAR_WALK = [
@@ -1609,7 +1622,7 @@ function corsHeaders(request, env) {
 
 export default {
   // Exposed only so the browser test page can reach them; Workers ignore extra properties.
-  __test: { starFor, siteRows, siteOfferDeadline, siteBuyerSummary, normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
+  __test: { passReason, starFor, siteRows, siteOfferDeadline, siteBuyerSummary, normPhone, inWindow, classifyRule, classifyWithAI, scoreBuyer, isoDate, dealWindow, closedStates, dealSchedule, STATE_TZ, planNext, renderNudge, readIntent, parseHold, picturesReplyTemplate, buildEmail, imapAppendDraft, findEmail, maskEmail, dayIn, checkGate },
 
   async fetch(request, env, ctx) {
     const cors = corsHeaders(request, env);
@@ -1835,7 +1848,14 @@ async function webhook(request, env, url, ctx) {
       const bb = await captureBuyBox(env, ctx, c, body, s).catch(() => ''); if (bb) acts.push(bb);
       const dr = await handleDealReply(env, ctx, c, body, s).catch(() => null);
       if (dr) { acts.push(...dr.acts); deal = dr.deal; prompt = dr.prompt; }
-      if (Number(res[3]?.meta?.changes || 0)) { const tp = await proposeTouchReply(env, c, body, s).catch((e) => { console.error('proposal', e?.message); return null; }); if (tp) { touchItem = tp; acts.push('Read their reply to the follow-up and sent you a message about it.'); } }
+      // H62: any later text too, not only the first reply to a deal
+      let passed = false;
+      if (passReason(body) && (await getContact(env, c.id))?.status === 'buyer_interested') {
+        deal ||= await lastDealOf(env, c.id).catch(() => null);
+        passed = await passOnDeal(env, c.id, deal, body).catch(() => false);
+        if (passed) { prompt = null; acts.push('They passed on this deal for something we cannot change: moved from Buyer Interested to Responsive Buyer (not opted out).'); }
+      }
+      if (!passed && Number(res[3]?.meta?.changes || 0)) { const tp = await proposeTouchReply(env, c, body, s).catch((e) => { console.error('proposal', e?.message); return null; }); if (tp) { touchItem = tp; acts.push('Read their reply to the follow-up and sent you a message about it.'); } }
     }
     deal ||= await lastDealOf(env, c.id).catch(() => null);
     if (!stop && !wrong && !cursed) {
@@ -2770,7 +2790,7 @@ async function passOnDeal(env, contactId, deal, reply) {
   if (deal) await run(env, "UPDATE deal_nudges SET status = 'stopped', stage = 'declined', note = 'Not interested in this deal.', draft = '' WHERE contact_id = ? AND deal_id = ?", contactId, deal.id);
   if (HOLDS_STATUS.includes(c.status)) return false;
   const note = `Passed on ${deal ? String(deal.name).split(' ')[0] : 'a deal'} (${new Date().toISOString().slice(0, 10)}): "${String(reply).slice(0, 80)}". Not opted out.`;
-  await run(env, "UPDATE contacts SET status = 'responsive_buyer', notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE id = ?", note, note, Date.now(), contactId);
+  await run(env, "UPDATE contacts SET status = 'responsive_buyer', starred = 0, star_why = '', notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE id = ?", note, note, Date.now(), contactId);
   return true;
 }
 
@@ -2855,7 +2875,7 @@ async function suggestReplies(env, ctx, limit = 3) {
     const who = `${whoIs(c, c.phone)}${deal ? ` about ${String(deal.name).split(' ')[0]}` : ''}\n\n“${String(c.body).slice(0, 300)}”`;
     const undo = (id) => ({ inline_keyboard: [[{ text: '↩ Undo', callback_data: `SU|${id}` }]] });
     const asksDeal = /\?/.test(c.body);
-    if (r.kind === 'decline' && !asksDeal) {
+    if (r.kind === 'decline' && !asksDeal && !(c.status === 'buyer_interested' && PRICE_TALK.test(c.body))) {   // H62: a price objection stays Interested
       const id = (await save(r.kind, '', r.why, 'auto', prev)).meta.last_row_id;
       await passOnDeal(env, c.id, deal, c.body);
       items.push([`🚫 ${who}\n\nPassed on this deal, so they are a Responsive Buyer (NOT opted out).\nWhy: ${r.why}`, undo(id), `inbox?c=${c.id}`]); out.closed++;

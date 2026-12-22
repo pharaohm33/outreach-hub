@@ -2375,6 +2375,26 @@ try {
     t('pull xleads: lined up for the Mac once, with how wide and how many', job && job.type === 'pull' && job.count === 1500 && job.scope === 'nearby' && job.deals[0].id === did && /Which deal\?/.test(sent(n2)) && how.includes(`KP|${did}|state-500`) && /already lined up/.test(sent(n2)) && /within about 40 minutes' drive \(~21 miles\) of Hopkinsville/.test(sent(n2)) && /anywhere in KY/.test(sent(n2)) && /not picked up or not finished/.test(sent(n2)) && last && last.scope === 'state' && last.count === 300, { job, last, said: sent(n2).slice(0, 900) });
   } finally { globalThis.fetch = realFetch; be.sdb.run(`UPDATE deals SET status = 'closed' WHERE id = ${did}`); be.sdb.run('DELETE FROM agent_jobs'); }
 } catch (e) { fail++; out.textContent += 'EXCEPTION H61 ' + (e.stack || e) + '\n'; }
+// H62: a pass for something we cannot change
+try {
+  const T = worker.__test;
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const passes = ['Not interested in anything in a flood zone.', 'I will pass, too far for me', 'Not my area', "We don't buy mobile homes", 'Pass, that neighborhood is rough', 'We avoid busy roads', "We don't do condos"];
+  const stays = ['No', 'No thanks', "I'll pass", "I'd be way off, closer to 125k", 'Not interested at that price', 'Too expensive', 'The numbers do not work', 'Would you take less?', 'Is it in a flood zone?', 'No thank you. Multi family please', 'Not yet, will look tonight', "I can't do Friday", 'No problem', 'Let me think about it', 'It is in a flood zone', 'Sounds good', 'Loved “No thanks”'];
+  const wrong = [...passes.filter((x) => !T.passReason(x)), ...stays.filter((x) => T.passReason(x))];
+  t('pass reason: told apart from price talk and from "not yet"', !wrong.length, wrong);
+  const made = (await call('POST', '/contacts', { phone: '415-555-0961', first_name: 'Flo' })).data;
+  const fid = made.id;
+  const set = () => be.sdb.run(`UPDATE contacts SET status = 'buyer_interested', starred = 1 WHERE id = ${fid}`);
+  const row = () => q(`SELECT status, starred, notes, sms_opt_out FROM contacts WHERE id = ${fid}`)[0];
+  set();
+  await be.webhook('/hook/sms', { From: '+14155550961', Body: 'Too expensive for me at that price', MessageSid: 'SMpr1' });
+  const kept = row();
+  set();
+  await be.webhook('/hook/sms', { From: '+14155550961', Body: 'Not interested in anything in a flood zone.', MessageSid: 'SMpr2' });
+  const moved = row();
+  t('pass reason: moves an Interested buyer on a later text, star off, not opted out, and price talk does not', kept[0] === 'buyer_interested' && kept[1] === 1 && moved[0] === 'responsive_buyer' && moved[1] === 0 && /flood zone/.test(moved[2]) && moved[3] === 0, { kept, moved });
+} catch (e) { fail++; out.textContent += 'EXCEPTION H62 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
