@@ -72,6 +72,10 @@ const SCHEMA = [
     id INTEGER PRIMARY KEY AUTOINCREMENT, token TEXT NOT NULL, contact_id INTEGER, from_number TEXT NOT NULL DEFAULT '',
     call_sid TEXT, status TEXT NOT NULL DEFAULT 'ringing', rec_url TEXT, rec_sid TEXT, rec_seconds INTEGER NOT NULL DEFAULT 0,
     heard INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL)`,
+  // H55: one question per deal and price difference; kept after it is answered so the same difference is not asked twice
+  `CREATE TABLE IF NOT EXISTS price_asks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, site_id TEXT NOT NULL, code TEXT NOT NULL DEFAULT '', place TEXT NOT NULL DEFAULT '',
+    old_price REAL NOT NULL, new_price REAL NOT NULL, reps TEXT NOT NULL DEFAULT '[]', status TEXT NOT NULL DEFAULT 'open', created_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS deals (
     id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'active', created_at INTEGER NOT NULL)`,
@@ -639,11 +643,15 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CT', 'CS', 'CL'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
-    if (kind === 'RA' || kind === 'RS') { // approve or skip a drafted follow-up (cid is the draft's id)
+    if (kind[0] === 'C') { // H55: a price question
+      const a = await first(env, 'SELECT * FROM price_asks WHERE id = ?', cid);
+      if (!a) await say('Already handled');
+      else await priceTap(env, cq, kind, { ...a, status: String(a.status).replace('+told', '') });
+    } else if (kind === 'RA' || kind === 'RS') { // approve or skip a drafted follow-up (cid is the draft's id)
       const done = kind === 'RA' ? await sendReplyDraft(env, cid) : (await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", cid)).meta.changes;
       await say(!done ? 'Already handled' : kind === 'RA' ? 'Queued. It sends within a minute.' : 'Skipped');
       await settleTelegram(env, cq, !done ? '\u2139\uFE0F Already handled. Nothing more was done.' : kind === 'RA' ? '\u2705 You approved it. It is queued and goes out within a minute.' : '\u23ED You skipped it. Nothing was sent.');
@@ -1139,6 +1147,116 @@ async function runSiteSync(env, ctx) {
   }
 }
 
+/* ---------- H55: a listing price that differs from your site price, and fees reps add on top ----------
+ * Nothing is changed until you tap. Fee links add the rep's fee to the site price (the site changes price and public page together), so the choices are:
+ * main page and fee pages (each fee stays, totals move), main page only (fee link totals stay, the fee takes up the difference), message your reps, or leave it. */
+const usd = (n) => '$' + Math.round(n).toLocaleString('en-US');
+async function siteAdmin(env, action, extra = {}) {
+  if (!siteConfigured(env)) throw new ApiError(400, 'The site login is not set on this Worker (add the SITE_USER and SITE_PASSWORD secrets).');
+  const login = await siteCall(env, { action: 'login', username: String(env.SITE_USER), password: String(env.SITE_PASSWORD) });
+  if (!login?.ok) throw new Error('sendmybuyer.com login failed: ' + String(login?.error || 'no answer').slice(0, 120));
+  const out = await siteCall(env, { action, token: login.token, ...extra });
+  if (!out?.ok) throw new Error(/unknown action/i.test(String(out?.error)) ? 'The site backend is out of date: redeploy the Apps Script.' : String(out?.error || 'the site did not answer').slice(0, 200));
+  return out;
+}
+const priceButtons = (a, reps) => ({ inline_keyboard: [
+  ...(a.status === 'open' ? (reps.length
+    ? [[{ text: `\u{1F4B2} ${usd(a.new_price)}: main + fee pages`, callback_data: `CM|${a.id}` }], [{ text: '\u{1F3E0} Main page only (fee totals stay)', callback_data: `CO|${a.id}` }]]
+    : [[{ text: `\u{1F4B2} Change my price to ${usd(a.new_price)}`, callback_data: `CM|${a.id}` }]]) : []),
+  ...(reps.length ? [[{ text: '\u{1F4AC} Message my reps about it', callback_data: `CT|${a.id}` }]] : []),
+  ...(a.status === 'open' ? [[{ text: 'Leave it', callback_data: `CL|${a.id}` }]] : []),
+] });
+/** Asks once per deal and price difference. `prices` is [{id: the site's DealID, price: the listing's asking price}], sent by the daily listing check. */
+async function askAboutPrices(env, ctx, prices) {
+  const wanted = (Array.isArray(prices) ? prices : []).filter((p) => p && p.id && siteNum(p.price) >= 1000).slice(0, 30);
+  if (!wanted.length) return { ok: true, asked: 0 };
+  if (!telegramReady(env)) throw new ApiError(400, 'Telegram is not set up on this Worker.');
+  const deals = (await siteAdmin(env, 'getDeals')).deals || [];
+  const links = (await siteAdmin(env, 'adminListRepPages')).repPages || [];
+  let asked = 0;
+  for (const p of wanted) {
+    const d = deals.find((x) => String(x.DealID) === String(p.id));
+    const price = d ? siteNum(d.Price) : 0, listed = siteNum(p.price);
+    if (!price || price === listed || String(d.Status || '').toLowerCase() !== 'active') continue;
+    if (await first(env, 'SELECT id FROM price_asks WHERE site_id = ? AND old_price = ? AND new_price = ?', String(d.DealID), price, listed)) continue;
+    const reps = links.filter((l) => String(l.dealId) === String(d.DealID)).map((l) => ({ name: l.name || l.username, phone: l.phone || '', email: l.email || '', fee: Number(l.fee) || 0, url: l.url || '' }));
+    const place = [d.City, d.State].filter(Boolean).join(', ');
+    const id = (await run(env, 'INSERT INTO price_asks(site_id, code, place, old_price, new_price, reps, created_at) VALUES(?, ?, ?, ?, ?, ?, ?)', String(d.DealID), String(d.DealCode || ''), place, price, listed, JSON.stringify(reps), Date.now())).meta.last_row_id;
+    const text = [`\u{1F4B2} Price check: ${d.DealCode || ''} ${place}`, `Your site: ${usd(price)}. The listing: ${usd(listed)} (${listed < price ? 'lower' : 'higher'} by ${usd(Math.abs(price - listed))}).`,
+      Math.abs(price - listed) > price * 0.4 ? '\u26A0\uFE0F That is a very big difference: check the listing before changing anything.' : '',
+      reps.length ? 'Fee links on this deal:\n' + reps.map((r) => `\u2022 ${r.name}: +${usd(r.fee)}, buyers see ${usd(price + r.fee)}`).join('\n') : 'No fee links on this deal.',
+      price > listed ? 'If you added the difference on top yourself, tap Leave it.' : '', 'Nothing has changed.'].filter(Boolean).join('\n\n');
+    await sendTelegram(env, text, priceButtons({ id, new_price: listed, status: 'open' }, reps), 'deals');
+    asked++;
+  }
+  return { ok: true, asked };
+}
+/** A tap on a price question. */
+async function priceTap(env, cq, kind, a) {
+  const reps = JSON.parse(a.reps || '[]');
+  const say = (text) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150) });
+  const stamp = (line, keys) => tgApi(env, 'editMessageText', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, text: `${String(cq.message.text || '').slice(0, 3600)}\n\n${line}`, disable_web_page_preview: true, reply_markup: keys });
+  const now = a.status === 'changed' ? a.new_price : a.old_price;
+  const draft = () => `Price update on ${a.code} ${a.place}: the asking price went from ${usd(a.old_price)} to ${usd(a.new_price)}.${a.status === 'changed' ? ' Your link already shows the new price.' : ' I have not changed our page yet.'} Do you have buyers for it?`;
+  if (kind === 'CT') {
+    await say('Draft below. Nothing sent yet.');
+    await sendTelegram(env, `Draft to your reps (not sent):\n\n${draft()}\n\n${reps.map((r) => `\u2022 ${r.name}: ${r.phone || r.email || 'no contact on the link'}`).join('\n')}`,
+      { inline_keyboard: [[{ text: '\u2705 Text it to my reps', callback_data: `CS|${a.id}` }]] }, false);
+    return;
+  }
+  if (kind === 'CS') {
+    const s = await getSettings(env);
+    if (!s.from_number && !s.messaging_service_sid) { await say('Choose your SignalWire number in the hub Settings first.'); return; }
+    if (!(await run(env, 'UPDATE price_asks SET status = status || ? WHERE id = ? AND status NOT LIKE ?', '+told', a.id, '%+told')).meta.changes) { await say('Already sent'); return; }
+    const sent = [], not = [];
+    for (const r of reps) {
+      const phone = normPhone(r.phone), now2 = Date.now();
+      if (!phone) { not.push(`${r.name} (no phone)`); continue; }
+      let c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', phone);
+      if (!c) { await run(env, "INSERT INTO contacts(phone, first_name, tags, created_at, updated_at) VALUES(?, ?, ',team-rep,', ?, ?)", phone, String(r.name).slice(0, 60), now2, now2); c = await first(env, 'SELECT * FROM contacts WHERE phone = ?', phone); }
+      if (c.sms_opt_out || c.dnc) { not.push(`${r.name} (opted out)`); continue; }
+      await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, draft(), now2, now2);
+      sent.push(r.name);
+    }
+    await say(sent.length ? 'Queued' : 'Nothing sent');
+    await settleTelegram(env, cq, (sent.length ? `\u2705 Queued to ${sent.join(', ')}. It goes out within a minute.` : '\u2139\uFE0F Nothing was sent.') + (not.length ? ` Not texted: ${not.join(', ')}.` : ''));
+    return;
+  }
+  if (!String(a.status).startsWith('open')) { await say('Already handled'); return; }
+  if (kind === 'CL') {
+    await run(env, "UPDATE price_asks SET status = 'left' WHERE id = ?", a.id);
+    await say('Left as it is');
+    await stamp(`Left at ${usd(now)}. I will not ask about this difference again.`, { inline_keyboard: [] });
+    return;
+  }
+  if (!(await run(env, "UPDATE price_asks SET status = 'working' WHERE id = ? AND status = 'open'", a.id)).meta.changes) { await say('Already handled'); return; }
+  await say('Changing the price...');
+  try {
+    const res = await siteAdmin(env, 'adminApplyPrice', { dealId: a.site_id, newPrice: a.new_price, expectedPrice: a.old_price, repFees: kind === 'CO' ? 'keep' : 'drop' });
+    await run(env, "UPDATE price_asks SET status = 'changed' WHERE id = ?", a.id);
+    const queued = (await first(env, "SELECT count(*) AS n FROM messages m JOIN campaigns c ON c.id = m.campaign_id JOIN deals d ON d.id = c.deal_id WHERE d.smb_id = ? AND m.status = 'queued' AND c.status != 'cancelled'", a.site_id)).n;
+    const fees = (res.reps || []).map((r) => `\u2022 ${r.name}: fee ${usd(r.fee)}, buyers see ${usd(r.newTotal)} (was ${usd(r.oldTotal)})`).join('\n');
+    await stamp([`\u2705 Price changed to ${usd(a.new_price)} on your site and public page (the page updates in a minute or two).`, fees ? 'Fee links:\n' + fees : '',
+      'Figures worked out from the old price on the page (all-in, profit) are not recalculated.',
+      queued ? `\u26A0\uFE0F ${queued} text${queued === 1 ? '' : 's'} still queued quote the old price. Pause that campaign if they should not go.` : ''].filter(Boolean).join('\n\n'), priceButtons({ ...a, status: 'changed' }, reps));
+    await syncFromSite(env, { maxPages: 0 }).catch((e) => console.error('site sync after a price change:', e));
+  } catch (e) {
+    await run(env, "UPDATE price_asks SET status = 'open' WHERE id = ?", a.id);
+    await sendTelegram(env, `\u26A0\uFE0F ${a.code}: the price was NOT changed. ${e.message}`, undefined, false);
+  }
+}
+/** Tells you when a rep puts a fee on top of a deal (or changes it). The first look only remembers what is already there. */
+async function noticeFeeLinks(env, ctx) {
+  const links = (await siteAdmin(env, 'adminListRepPages')).repPages || [];
+  const row = await first(env, "SELECT value FROM settings WHERE key = 'fee_links_seen'");
+  let seen = null; try { seen = row ? JSON.parse(row.value) : null; } catch { seen = null; }
+  for (const l of seen ? links : []) {
+    if (seen[l.repPageId] === l.fee) continue;
+    await notify(env, ctx, `\u{1F4B5} ${l.name || l.username} ${seen[l.repPageId] === undefined ? 'added' : 'changed their fee to'} ${usd(l.fee)} on top of ${l.dealCode || 'a deal'}: their link shows ${usd(l.price + l.fee)} (your price ${usd(l.price)}).\n${l.url}`, undefined, false);
+  }
+  await saveSettings(env, { fee_links_seen: Object.fromEntries(links.map((l) => [l.repPageId, l.fee])) });
+}
+
 /** Deals: a named group of buyers (a property you are selling). A buyer can be on many deals. */
 const dealsOf = async (env, contactId) => (await all(env, 'SELECT deal_id FROM deal_buyers WHERE contact_id = ?', contactId)).map((r) => r.deal_id);
 async function setDealMember(env, dealId, contactId, on) {
@@ -1233,7 +1351,10 @@ export default {
     ctx.waitUntil((async () => {
       await ensureSchema(env);
       const tenth = new Date().getUTCMinutes() % 10 === 0;
-      if (new Date().getUTCMinutes() % 30 === 7 && siteConfigured(env)) await runSiteSync(env, ctx).catch((e) => console.error('site sync:', e));   // H54: every 30 minutes, with or without your Mac
+      if (new Date().getUTCMinutes() % 30 === 7 && siteConfigured(env)) {
+        await runSiteSync(env, ctx).catch((e) => console.error('site sync:', e));   // H54: every 30 minutes, with or without your Mac
+        await noticeFeeLinks(env, ctx).catch((e) => console.error('fee links:', e));   // H55: a rep added a fee on top
+      }
       await startDueCampaigns(env, ctx).catch((e) => console.error('scheduled campaigns:', e));   // H53: scheduled campaigns whose time has come start now
       await (tenth ? sweepNudges(env) : Promise.resolve()).catch((e) => console.error('follow-up schedule (sweep):', e));
       await runNudges(env, ctx).catch((e) => console.error('follow-up schedule:', e));   // follow-up schedule texts that are due
@@ -2847,6 +2968,8 @@ const ROUTES = [
     if (!siteConfigured(env)) return { configured: false, ok: false, error: 'The site login is not set on this Worker.' };
     return { configured: true, ...(await runSiteSync(env)) };
   }],
+  /* H55: the daily listing check reports listing prices that differ from yours; you are asked on Telegram, nothing changes here */
+  ['POST', /^\/deals\/price-seen$/, async ({ env, body }) => askAboutPrices(env, null, body.prices)],
   ['POST', /^\/deals\/sync$/, async ({ env, body }) => {
     if (!Array.isArray(body.deals)) throw new ApiError(400, 'Send {"deals": [...]}');
     if (body.deals.length > 1000) throw new ApiError(400, 'Too many deals in one sync');
