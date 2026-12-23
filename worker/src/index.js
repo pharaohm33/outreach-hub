@@ -1658,6 +1658,7 @@ export default {
       await startDueCampaigns(env, ctx).catch((e) => console.error('scheduled campaigns:', e));   // H53: scheduled campaigns whose time has come start now
       await (tenth ? sweepNudges(env) : Promise.resolve()).catch((e) => console.error('follow-up schedule (sweep):', e));
       await runNudges(env, ctx).catch((e) => console.error('follow-up schedule:', e));   // follow-up schedule texts that are due
+      await clearAnsweredPrompts(env).catch((e) => console.error('answered prompts:', e));   // H63: you already texted them
       await announceNudgeSends(env, ctx).catch((e) => console.error('follow-up schedule (announce):', e));   // tell you which ones went out, and how they were approved
       if (tenth) await keepHolidays(env).catch((e) => console.error('holidays:', e));   // once a year (and once a day if DeepSeek failed): ask for the new year's list
       if (tenth) await askAboutUnansweredReplies(env, ctx).catch((e) => console.error('follow-up schedule (unanswered):', e));   // a reply nobody has dealt with: ask you
@@ -2601,6 +2602,18 @@ async function askAboutUnansweredReplies(env, ctx, limit = 3) {
   if (items.length) await notifySeq(env, ctx, items);
   return items.length;
 }
+/** H63: you texted them yourself, so a question still waiting about them is withdrawn. Campaign texts and follow-up schedule texts do not count. */
+const textedSince = (who, since) => `EXISTS (SELECT 1 FROM messages m WHERE m.contact_id = ${who} AND m.direction = 'out' AND m.campaign_id IS NULL AND m.nudge_deal_id = 0 AND m.status NOT IN ('cancelled', 'failed', 'undelivered') AND m.created_at > ${since})`;
+async function clearAnsweredPrompts(env) {
+  await run(env, `UPDATE deal_proposals SET status = 'dismissed' WHERE status = 'pending' AND ${textedSince('deal_proposals.contact_id', 'deal_proposals.created_at')}`);
+  const stale = await all(env, `SELECT n.* FROM deal_nudges n WHERE n.status = 'draft' AND ${textedSince('n.contact_id', 'n.due_at')} LIMIT 10`);
+  if (!stale.length) return 0;
+  const s = await getSettings(env);
+  for (const n of stale) {   // your text stands in for this follow-up: the schedule moves on to the next one
+    if (await advanceNudge(env, n, await first(env, 'SELECT * FROM deals WHERE id = ?', n.deal_id), s)) await settleNudgeTelegram(env, n, '\u2705 You already texted them, so this follow-up is dropped. Nothing was sent.').catch(() => {});
+  }
+  return stale.length;
+}
 /** Approve a draft (optionally edited), skip it, or stop the buyer's schedule. */
 async function nudgeAction(env, id, action, text, how = 'hub') {
   const n = await first(env, 'SELECT * FROM deal_nudges WHERE id = ?', id);
@@ -2619,6 +2632,7 @@ async function nudgeActionInner(env, n, id, action, text, how) {
   if (Number(deal.available) === 0) throw new ApiError(400, 'The deal was reported as no longer available. Nothing was sent.');   // H39
   const chk = await nudgeCheck(env, n);
   if (chk.stop) { await stopNudge(env, id, chk.stop); throw new ApiError(400, chk.stop + ' Nothing was sent.'); }
+  if (await first(env, `SELECT 1 AS x WHERE ${textedSince('?', '?')}`, n.contact_id, n.due_at)) { await clearAnsweredPrompts(env); throw new ApiError(400, 'You already texted them. Nothing was sent.'); }   // H63
   // The draft may be hours old ("tomorrow" is no longer tomorrow): unless you edited it, it is written again from today's facts.
   const fresh = renderNudge(nudgeSteps(s)[n.step - 1].body, deal, chk.c, s), edited = text != null && String(text).trim() !== String(n.draft).trim() && String(text).trim() !== fresh;
   const body = (edited ? String(text) : n.ai_why ? String(n.draft) : fresh).trim().slice(0, 1000);
