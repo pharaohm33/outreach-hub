@@ -914,7 +914,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS', 'KA', 'KP'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS', 'KA', 'KP', 'AS'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -922,6 +922,10 @@ async function telegramTap(env, cq) {
       const a = await first(env, 'SELECT * FROM price_asks WHERE id = ?', cid);
       if (!a) await say('Already handled');
       else await priceTap(env, cq, kind, a, pick);
+    } else if (kind === 'AS') { // H67: the access text you picked
+      const line = await sendAccessReply(env, cid, pick, String(cq.message?.text || ''));
+      await say(line);
+      await settleTelegram(env, cq, line);
     } else if (kind === 'RA' || kind === 'RS') { // approve or skip a drafted follow-up (cid is the draft's id)
       const done = kind === 'RA' ? await sendReplyDraft(env, cid) : (await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE id = ? AND status = 'draft'", cid)).meta.changes;
       await say(!done ? 'Already handled' : kind === 'RA' ? 'Queued. It sends within a minute.' : 'Skipped');
@@ -2417,7 +2421,7 @@ async function handleDealReply(env, ctx, c, body, s) {
   if (!deal) return out();
   const draft = renderFollowup(ca.reply_body, deal, c, s);
   await run(env, 'UPDATE deal_replies SET draft = ? WHERE id = ?', draft, id);
-  if (ca.reply_mode === 'auto' && verdict === 'yes') {
+  if (ca.reply_mode === 'auto' && verdict === 'yes' && !ACCESS_CODE.test(draft)) {   // H67: a code never goes by itself
     await sendReplyDraft(env, id, undefined, AUTO_REPLY_DELAY_MS);
     acts.push('The follow-up is sending now (it goes out inside your sending hours) and they are on the deal.');
     return out();
@@ -2574,7 +2578,7 @@ async function runNudges(env, ctx, limit = 3) {
     if (asked && chk.last?.direction === 'out') { await run(env, 'UPDATE deal_nudges SET due_at = ? WHERE id = ?', asked.at + 24 * 3600000, n.id); out.waiting++; continue; }   // your own question is still open
     if (chk.last?.direction === 'out' && now - chk.last.at < 2 * 3600000) { await run(env, 'UPDATE deal_nudges SET due_at = ? WHERE id = ?', chk.last.at + 2 * 3600000, n.id); out.waiting++; continue; }   // you just texted them yourself
     const text = renderNudge(nudgeSteps(s)[n.step - 1].body, deal, chk.c, s);
-    if (mode === 'auto') { if (await sendNudge(env, n, deal, s, chk.c, text)) out.queued++; continue; }
+    if (mode === 'auto' && !ACCESS_CODE.test(text)) { if (await sendNudge(env, n, deal, s, chk.c, text)) out.queued++; continue; }
     const ai = await followupIdea(env, chk.c, deal, s), say = ai?.reply || text;
     const r = await run(env, "UPDATE deal_nudges SET status = 'draft', draft = ?, ai_why = ? WHERE id = ? AND status = 'active'", say, ai?.why || '', n.id);
     if (!r.meta.changes) continue;
@@ -2830,6 +2834,35 @@ async function passOnDeal(env, contactId, deal, reply) {
 const ACCESS_WORDS = /\b(lock ?box|code|combo|keys?|keypad|gate|access|entry|enter|door|unlock\w*|showing|walk ?through|tenants?|occupied|vacant)\b/i;
 const ACCESS_CODE = /\b(lock ?box|code|combo|keypad|gate|access)\b[^0-9$]{0,25}\d{3,8}\b/i;   // used when DeepSeek cannot be asked
 const ACCESS_PROMPT = `You read a text thread about a property (THEM = the other person, US = the wholesaler). Every number is hidden as [N]. Does the LAST message give information on how to get into or see the property: a lockbox, gate or door code, where a key is, who lets people in, when showings are allowed, or rules about a tenant? A question or a request for access is not information. Answer with JSON: {"access":true} or {"access":false}`;
+/* H67: access is never sent by itself. When a buyer asks to get in you get ready texts and pick one. */
+const ACCESS_ASK = /\b(lock ?box|code|access|get in|go in|go inside|come inside|see (it|the (house|property|home|place|inside))|walk ?through|showing|view(ing)?|tour|visit)\b/i;
+const ACCESS_TEMPLATES = [
+  ['Lockbox', 'Hi {{first_name}}, it is on a lockbox. Tell me when you are on your way and I will text you the code.'],
+  ['Appointment', 'Hi {{first_name}}, showings are by appointment. What day and time work for you?'],
+  ['Drive-by', 'Hi {{first_name}}, you can drive by any time. Please do not disturb anyone; I will set up a time to go inside.'],
+];
+const accessTexts = (deal, c) => [...(deal.access_buyers ? [['b', 'Yours', deal.access_buyers]] : []), ...ACCESS_TEMPLATES.map(([label, body], i) => [String(i), label, body])]
+  .map(([key, label, body]) => ({ key, label, body: body.replace(/\{\{first_name\}\}/g, c.first_name || 'there') }));
+async function askAboutAccess(env, m, deal) {
+  const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', m.contact_id);
+  if (!c || c.sms_opt_out || c.dnc) return;
+  const texts = accessTexts(deal, c);
+  await sendTelegram(env, `🚪 ${whoIs(c, c.phone)} asks about getting in (${dealCode(deal)})\n\n“${String(m.body).slice(0, 300)}”\n\nYour internal note:\n${deal.access_internal.split('\n').slice(-3).join('\n') || '(nothing saved)'}\n\nNothing has been sent. Tap one, or answer in your own words:\n\n${texts.map((t) => `${t.label}:\n${t.body}`).join('\n\n')}`,
+    { inline_keyboard: texts.map((t) => [{ text: `✅ Send: ${t.label}`, callback_data: `AS|${m.id}|${t.key}` }]) }, `inbox?c=${c.id}`);
+}
+/** Your tap under the question above: queue exactly the text that was shown, once. */
+async function sendAccessReply(env, msgId, key, shown) {
+  const m = await first(env, "SELECT * FROM messages WHERE id = ? AND direction = 'in'", msgId);
+  const c = m && await first(env, 'SELECT * FROM contacts WHERE id = ?', m.contact_id), deal = c && await lastDealOf(env, c.id);
+  if (!deal) return 'That message is gone. Nothing was sent.';
+  if (c.sms_opt_out || c.dnc) return 'They opted out, so nothing was sent.';
+  if (dealGone(deal)) return 'That deal is no longer live. Nothing was sent.';
+  const body = accessTexts(deal, c).find((t) => t.key === key)?.body;
+  if (!body || !shown.includes(body)) return 'That text changed since this message. Nothing was sent.';
+  const now = Date.now();
+  const sent = (await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) SELECT ?1, 'out', ?2, 'queued', ?3, ?3 WHERE NOT EXISTS (SELECT 1 FROM messages WHERE contact_id = ?1 AND direction = 'out' AND body = ?2 AND created_at >= ?4)", c.id, body, now, m.created_at)).meta.changes;
+  return sent ? '✅ Queued. It goes out within a minute.' : 'You already sent that. Nothing more was done.';
+}
 /** DeepSeek's yes or no. It never sees a number, a link, an email or the deal's street. Undefined when it cannot be asked. */
 async function givesAccess(env, msgs, deal, s) {
   const cap = Number(s.deepseek_daily_cap ?? 100);
@@ -2856,6 +2889,10 @@ async function saveAccessNotes(env, ctx) {
   const s = await getSettings(env);
   let asked = 0, saved = 0, upTo = rows.length === 40 ? rows[39].id : top;
   for (const m of rows) {
+    if (m.direction === 'in' && ACCESS_ASK.test(m.body) && Date.now() - m.created_at < 6 * 3600000) {   // H67
+      const d = await lastDealOf(env, m.contact_id);
+      if (d && !dealGone(d)) await askAboutAccess(env, m, d);
+    }
     if (!ACCESS_WORDS.test(m.body)) continue;
     if (asked >= 5) { upTo = m.id - 1; break; }   // the rest wait for the next minute
     const deal = await lastDealOf(env, m.contact_id);
