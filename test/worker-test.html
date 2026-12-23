@@ -2413,6 +2413,24 @@ try {
   const after = row();
   t('answered prompts: a waiting follow-up is withdrawn after you text them yourself, not after a campaign text', afterCampaign[0] === 'draft' && after[0] !== 'draft' && after[2] === '' && (after[0] === 'done' || after[1] === 2), { afterCampaign, after });
 } catch (e) { fail++; out.textContent += 'EXCEPTION H63 ' + (e.stack || e) + '\n'; }
+// H64: a price complaint is not a request for details
+try {
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const T = worker.__test;
+  const complaints = ['Thank you for offering. Sadly, this is out of my price range.', 'Yes but that price is too high', 'Too expensive for me, send me cheaper ones', 'The asking price is a bit high', 'I cant afford that price', 'That is over my budget, ok'];
+  const asks = ['What is the price?', 'Send me the price and address', 'How much', 'Yes', 'More details please', 'What numbers do you have'];
+  const wrong = [...complaints.filter((x) => T.classifyRule(x) === 'yes'), ...asks.filter((x) => T.classifyRule(x) !== 'yes')];
+  t('price complaint: told apart from asking for the price', !wrong.length, wrong);
+  const id = (await call('POST', '/contacts', { phone: '415-555-0963', first_name: 'Pia' })).data.id;
+  const deal = (await call('POST', '/deals', { name: 'H64 deal' })).data.id;
+  be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id, reply_mode, reply_body) VALUES('h64', 'x', 'all', 'finished', 1, 1, 0, 1, ${Date.now()}, '', ${deal}, 'auto', 'Here is the address')`);
+  const camp = q(`SELECT max(id) FROM campaigns`)[0][0];
+  be.sdb.run(`INSERT INTO messages(contact_id, campaign_id, step, direction, body, status, created_at, sent_at) VALUES(${id}, ${camp}, 0, 'out', 'x', 'delivered', ${Date.now()}, ${Date.now()})`);
+  await be.webhook('/hook/sms', { From: '+14155550963', Body: 'Sadly, this is out of my price range.', MessageSid: 'SMh64' });
+  const sent = q(`SELECT count(*) FROM messages WHERE contact_id = ${id} AND body = 'Here is the address'`)[0][0];
+  const waiting = q(`SELECT verdict, status FROM deal_replies WHERE contact_id = ${id}`)[0];
+  t('price complaint: nothing is sent by itself, it waits for you', sent === 0 && waiting && waiting[0] === 'unsure' && waiting[1] === 'draft', { sent, waiting });
+} catch (e) { fail++; out.textContent += 'EXCEPTION H64 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

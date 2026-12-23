@@ -2332,12 +2332,14 @@ const MIGHT_BE = /\bnot sure\b|\bwho (is|are)\b|\bhow did you\b|\bwhere did you\
 const YES_WORDS = /\b(yes|yeah|yea|yep|yup|sure|ok|okay|interested|maybe|send|show me|more (info|details)|tell me more|details|numbers|breakdown|price|address|how much)\b/i;
 const SOFT_NO = /^\s*(no|nope|nah|pass|not now)\b/i;
 /** Cheap first look at a reply with no AI: 'yes', 'no' or 'unsure' (a question, an odd answer, anything not obvious). */
+/** H64: "it is out of my price range" has the word price in it but is not asking for details. Nothing goes out by itself on it: it waits for you. */
+const PRICE_COMPLAINT = /\b(out\s+of\s+(my|our|the)\s+(price\s*)?(range|budget)|(over|outside|above|out\s+of)\s+(my|our)\s+(budget|price\s*range)|too\s+(high|expensive|pricey|steep|much)|(price|asking)\W+(\w+\s+){0,3}(high|steep)|over\s*priced|(can['’]?t|cannot)\s+afford|expensive|pricey)\b/i;
 function classifyRule(text) {
   const t = String(text || '');
   if (/^[\s?!¿]*\?[\s?!¿]*$/.test(t)) return 'no';    // only question marks ("?", "??") in answer to our first text: not interested
   if (HARD_NO.test(t) || isDecline(t)) return 'no';
   if (MIGHT_BE.test(t)) return 'unsure';
-  if (YES_WORDS.test(t)) return 'yes';
+  if (YES_WORDS.test(t)) return PRICE_COMPLAINT.test(t) ? 'unsure' : 'yes';
   if (SOFT_NO.test(t)) return 'no';
   return 'unsure';
 }
@@ -2387,7 +2389,7 @@ async function handleDealReply(env, ctx, c, body, s) {
   let verdict = classifyRule(body);
   if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);    // asking for more info on a deal puts them on the Interested list, whatever the reply setting
   if (ca.reply_mode === 'off' || !ca.reply_body) { acts.push('No follow-up: replies are off for this campaign.'); return out(); }
-  if (verdict === 'unsure' && ca.reply_mode === 'auto') {
+  if (verdict === 'unsure' && ca.reply_mode === 'auto' && !PRICE_COMPLAINT.test(body)) {   // H64
     verdict = await classifyWithAI(env, body, s);
     if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);
   }
@@ -2404,7 +2406,7 @@ async function handleDealReply(env, ctx, c, body, s) {
     acts.push('The follow-up is sending now (it goes out inside your sending hours) and they are on the deal.');
     return out();
   }
-  acts.push(`Drafted a follow-up (${verdict === 'yes' ? 'sounds interested' : 'not sure what they mean'}). Nothing goes to them until you tap Yes under the draft in the next message, or you answer in the hub.`);
+  acts.push(`Drafted a follow-up (${verdict === 'yes' ? 'sounds interested' : PRICE_COMPLAINT.test(body) ? 'they say the price is a problem' : 'not sure what they mean'}). Nothing goes to them until you tap Yes under the draft in the next message, or you answer in the hub.`);
   // The follow-up on its own, exactly as the buyer would get it, with the buttons under it.
   const rows = [[{ text: '✅ Yes, send this', callback_data: `RA|${id}` }, { text: '❌ Skip', callback_data: `RS|${id}` }]];
   if (verdict !== 'yes') rows.push([{ text: '⭐ Interested', callback_data: `RI|${id}` }, { text: '🚫 Not interested', callback_data: `RN|${id}` }]);
