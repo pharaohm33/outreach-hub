@@ -2464,6 +2464,43 @@ try {
   const held = q(`SELECT status FROM messages WHERE contact_id = ${c.id} AND body = 'held'`)[0][0];
   t('live deal: a closed deal\'s waiting campaign texts are held', held === 'queued', held);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H65 ' + (e.stack || e) + '\n'; }
+// H66: lockbox and access notes per deal
+try {
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const cron = async () => { const ps = []; await worker.scheduled({}, be.env, { waitUntil: (p) => ps.push(p) }); await Promise.all(ps); };
+  const tg = async (text, chat = 555) => { await be.webhookJson('/hook/telegram', { message: { text, chat: { id: chat } } }); await new Promise((r) => setTimeout(r, 100)); };
+  const id = (await call('POST', '/contacts', { phone: '415-555-0981', first_name: 'Gail' })).data.id;
+  const deal = (await call('POST', '/deals', { name: 'AC-1 (SFH) test' })).data.id;
+  be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id, reply_mode, reply_body) VALUES('h66', 'x', 'all', 'finished', 1, 1, 0, 1, ${Date.now()}, '', ${deal}, 'off', '')`);
+  const camp = q(`SELECT max(id) FROM campaigns`)[0][0];
+  const msg = (dir, body, c = null) => be.sdb.run(`INSERT INTO messages(contact_id, campaign_id, direction, body, status, created_at) VALUES(${id}, ${c}, '${dir}', '${body}', 'delivered', ${Date.now()})`);
+  msg('out', 'Lockbox code 1111 in the blast', camp);
+  be.sdb.run(`INSERT INTO meta(key, value) VALUES('access_seen', '${q(`SELECT max(id) FROM messages`)[0][0] - 1}') ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
+  const note = () => q(`SELECT access_internal FROM deals WHERE id = ${deal}`)[0][0];
+  const n0 = be.dsLog.length, was = be.dsAnswer.text;
+  be.dsAnswer.text = '{"access":false}';
+  msg('in', 'What is the lockbox code?');
+  await cron();
+  const afterQuestion = note();
+  be.dsAnswer.text = '{"access":true}';
+  msg('out', 'Just got interior access it is 7966');
+  await cron(); await cron();
+  const saved = note();
+  t('access notes: your own text with a lockbox code is saved to that deal', /you to Gail: Just got interior access it is 7966/.test(saved) && saved.split('\n').length === 1 && !/1111/.test(saved), saved);
+  const sent = be.dsLog.slice(n0).filter((x) => /how to get into/.test(x.messages[0].content)).map((x) => x.messages[1].content);
+  t('access notes: no number is sent to DeepSeek', sent.length >= 2 && sent.every((c) => !/\d/.test(c)), sent);
+  t('access notes: a question about the code saves nothing', afterQuestion === '', afterQuestion);
+  const before = be.tgLog.length;
+  await tg('/access AC-1', 999999);
+  const stranger = be.tgLog.length - before;
+  await tg('/access AC-1 buyers Text me when you are there');
+  await tg('/access ac-1');
+  const shown = be.tgLog.slice(before).map((x) => x.text || '').join('\n---\n');
+  const row = q(`SELECT access_internal, access_buyers FROM deals WHERE id = ${deal}`)[0];
+  t('access notes: /access shows both versions and sets what buyers are told', /INTERNAL \(only you\):\n.*7966/.test(shown) && /FOR BUYERS \(what you would tell them\):\nText me when you are there/.test(shown) && row[1] === 'Text me when you are there' && row[0] === saved, { shown, row });
+  t('access notes: a stranger\'s /access gets nothing', stranger === 0, stranger);
+  be.dsAnswer.text = was;
+} catch (e) { fail++; out.textContent += 'EXCEPTION H66 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

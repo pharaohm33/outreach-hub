@@ -225,6 +225,8 @@ const COLUMNS = [
   ['deals', 'smb_id', "TEXT NOT NULL DEFAULT ''"], ['deals', 'smb_name', "TEXT NOT NULL DEFAULT ''"], ['deals', 'smb_status', "TEXT NOT NULL DEFAULT ''"],
   // the short buyer-profit summary the site holds for the deal (JSON: flipper / landlord verdict words, flip profit %, rental cap rate, exit risk, how long it has been listed); refreshed on every sync
   ['deals', 'smb_numbers', "TEXT NOT NULL DEFAULT ''"],
+  // H66: how to get into the property. access_internal is yours alone; access_buyers is only what you wrote for buyers.
+  ['deals', 'access_internal', "TEXT NOT NULL DEFAULT ''"], ['deals', 'access_buyers', "TEXT NOT NULL DEFAULT ''"],
   // what happens when a buyer answers a deal text: 'off', 'auto' (a yes gets the follow-up by itself) or 'manual' (you approve every follow-up); reply_body is the follow-up text
   ['campaigns', 'reply_mode', "TEXT NOT NULL DEFAULT 'off'"], ['campaigns', 'reply_body', "TEXT NOT NULL DEFAULT ''"],
   // what a text about a deal can say, and what matching a buyer to a deal looks at. The address is typed by you, never synced (the site keeps addresses private).
@@ -903,7 +905,7 @@ async function settleNudgeTelegram(env, n, line) {
 /** Point Telegram at this Worker for button taps and the /usage command, and list /usage in the bot's command menu. */
 async function connectTelegram(env, origin, s) {
   const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query', 'message'], drop_pending_updates: true });
-  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }, { command: 'optouts', description: 'Turn STOP reply alerts on or off' }, { command: 'activedealkpi', description: 'Results per deal, Xleads check and the top 3 moves' }, { command: 'pullxleads', description: 'Pull more buyers for a deal, e.g. /pullxleads KY-1' }] });
+  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }, { command: 'optouts', description: 'Turn STOP reply alerts on or off' }, { command: 'activedealkpi', description: 'Results per deal, Xleads check and the top 3 moves' }, { command: 'pullxleads', description: 'Pull more buyers for a deal, e.g. /pullxleads KY-1' }, { command: 'access', description: 'Lockbox and access notes, e.g. /access KY-1' }] });
   return hook;
 }
 /** A button was tapped in Telegram. Only your own chat may do this. */
@@ -1666,6 +1668,7 @@ export default {
       if (new Date().getUTCMinutes() % 2 === 0) await checkSentEmails(env).catch((e) => console.error('sent mail check:', e));   // H59
       await expireJobs(env).catch((e) => console.error('agent jobs:', e));   // H61
       await suggestReplies(env, ctx).catch((e) => console.error('reply suggestions:', e));   // H57: an unanswered buyer text gets one read and a one-tap reply
+      await saveAccessNotes(env, ctx).catch((e) => console.error('access notes:', e));   // H66
       if (!(await somethingToSend(env))) return;   // idle minutes cost three tiny reads instead of a queue scan
       const s = await getSettings(env);
       if (s.public_url) await processQueue(env, s.public_url, { horizon: 30000, cleanup: new Date().getUTCMinutes() % 10 === 0 });
@@ -1777,6 +1780,11 @@ async function webhook(request, env, url, ctx) {
         const on = arg === 'on' ? true : arg === 'off' ? false : !!(await getSettings(env)).tg_optouts;
         await sendTelegram(env, `🚫 Opt-out alerts are ${on ? 'ON' : 'OFF'}. ${on ? 'You get a message when someone replies STOP.' : 'STOP replies are still handled (do-not-text, waiting texts cancelled), you just are not messaged.'}\n\nSend /optouts ${on ? 'off' : 'on'} to turn them ${on ? 'off' : 'on'}.`, undefined, 'dashboard');
       })().catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
+    const acc = m?.text && m.text.match(/^\/access(?:@\w+)?(?:\s+([\s\S]*))?$/i);   // H66, only for your own chat
+    if (acc && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {
+      const p = accessCommand(env, acc[1]).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
     const cmd = m?.text && m.text.match(/^\/(activedealkpi|pullxleads)(?:@\w+)?(?:\s+(.*))?$/i);   // H61, only for your own chat
@@ -2818,6 +2826,80 @@ async function passOnDeal(env, contactId, deal, reply) {
   return true;
 }
 
+/* ---------- H66: lockbox and access notes per deal ---------- */
+const ACCESS_WORDS = /\b(lock ?box|code|combo|keys?|keypad|gate|access|entry|enter|door|unlock\w*|showing|walk ?through|tenants?|occupied|vacant)\b/i;
+const ACCESS_CODE = /\b(lock ?box|code|combo|keypad|gate|access)\b[^0-9$]{0,25}\d{3,8}\b/i;   // used when DeepSeek cannot be asked
+const ACCESS_PROMPT = `You read a text thread about a property (THEM = the other person, US = the wholesaler). Every number is hidden as [N]. Does the LAST message give information on how to get into or see the property: a lockbox, gate or door code, where a key is, who lets people in, when showings are allowed, or rules about a tenant? A question or a request for access is not information. Answer with JSON: {"access":true} or {"access":false}`;
+/** DeepSeek's yes or no. It never sees a number, a link, an email or the deal's street. Undefined when it cannot be asked. */
+async function givesAccess(env, msgs, deal, s) {
+  const cap = Number(s.deepseek_daily_cap ?? 100);
+  if (!env.DEEPSEEK_API_KEY || (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap)) return undefined;
+  const lines = msgs.map((m) => `${m.direction === 'in' ? 'THEM' : 'US'}: ${redact(m.body, deal).replace(/\d+/g, '[N]').slice(0, 300)}`);
+  try {
+    const r = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(8000),
+      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0, max_tokens: 20, thinking: { type: 'disabled' }, response_format: { type: 'json_object' }, messages: [{ role: 'system', content: ACCESS_PROMPT }, { role: 'user', content: lines.join('\n') }] }),
+    });
+    if (!r.ok) return undefined;
+    const d = await r.json();
+    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0);
+    return JSON.parse(String(d?.choices?.[0]?.message?.content || '')).access === true;
+  } catch { return undefined; }
+}
+/** Read the person-to-person texts not read yet (never campaign or schedule texts) and add the ones that give access to their deal's internal note. */
+async function saveAccessNotes(env, ctx) {
+  let seen = Number((await first(env, "SELECT value FROM meta WHERE key = 'access_seen'"))?.value);
+  if (!seen) seen = ((await first(env, 'SELECT min(id) AS id FROM messages WHERE created_at > ?', Date.now() - 3 * 86400000))?.id || 1) - 1;   // first run: the last 3 days
+  const top = (await first(env, 'SELECT max(id) AS id FROM messages'))?.id || 0;
+  if (top <= seen) return 0;
+  const rows = await all(env, "SELECT id, contact_id, direction, body, created_at FROM messages WHERE id > ? AND campaign_id IS NULL AND nudge_deal_id = 0 AND status NOT IN ('cancelled', 'failed') ORDER BY id LIMIT 40", seen);
+  const s = await getSettings(env);
+  let asked = 0, saved = 0, upTo = rows.length === 40 ? rows[39].id : top;
+  for (const m of rows) {
+    if (!ACCESS_WORDS.test(m.body)) continue;
+    if (asked >= 5) { upTo = m.id - 1; break; }   // the rest wait for the next minute
+    const deal = await lastDealOf(env, m.contact_id);
+    if (!deal) continue;
+    asked++;
+    const thread = (await all(env, "SELECT direction, body FROM messages WHERE contact_id = ? AND id <= ? AND status != 'cancelled' ORDER BY id DESC LIMIT 3", m.contact_id, m.id)).reverse();
+    const yes = await givesAccess(env, thread, deal, s);
+    if (!(yes ?? ACCESS_CODE.test(m.body))) continue;
+    const c = await first(env, 'SELECT first_name, last_name, phone FROM contacts WHERE id = ?', m.contact_id);
+    const who = `${m.direction === 'in' ? 'from' : 'you to'} ${[c?.first_name, c?.last_name].filter(Boolean).join(' ') || c?.phone || 'them'}`;
+    const words = String(m.body).replace(/\s+/g, ' ').trim().slice(0, 300);
+    if (deal.access_internal.includes(words)) continue;
+    const line = `${new Date(m.created_at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: dealTz(deal) || 'America/New_York' })}, ${who}: ${words}`;
+    await run(env, "UPDATE deals SET access_internal = ? WHERE id = ?", [...deal.access_internal.split('\n').filter(Boolean), line].slice(-10).join('\n'), deal.id);
+    saved++;
+    await sendTelegram(env, `🔑 Access note saved for ${dealCode(deal)} (internal only)\n\n${line}\n\nSee or change it: /access ${dealCode(deal)}`, undefined, 'deals');
+  }
+  await run(env, "INSERT INTO meta(key, value) VALUES('access_seen', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", String(upTo));
+  return saved;
+}
+/** /access [CODE] [internal|buyers|add] [words]: see or change a deal's access notes. "clear" empties one. */
+async function accessCommand(env, arg) {
+  const [, code = '', field = '', rest = ''] = String(arg || '').trim().match(/^(\S*)\s*(\S*)\s*([\s\S]*)$/) || [];
+  const deals = await all(env, "SELECT * FROM deals WHERE status = 'active' OR access_internal != '' OR access_buyers != '' ORDER BY (status = 'active') DESC, id DESC");
+  const say = (text) => sendTelegram(env, text, undefined, 'deals');
+  if (!code) {
+    const have = deals.filter((d) => d.access_internal || d.access_buyers);
+    return say(`🔑 Access notes\n\n${have.length ? have.map((d) => `${dealCode(d)}: ${d.access_internal ? 'internal saved' : 'no internal note'}, ${d.access_buyers ? 'buyer version saved' : 'no buyer version'}`).join('\n') : 'None saved yet.'}\n\nOpen one: /access ${dealCode(have[0] || deals[0]) || 'KY-1'}`);
+  }
+  const deal = deals.find((d) => dealCode(d) === code.toUpperCase());
+  if (!deal) return say(`No deal ${code.toUpperCase()}. Send /access to see the list.`);
+  const which = { internal: 'access_internal', add: 'access_internal', buyers: 'access_buyers', buyer: 'access_buyers' }[field.toLowerCase()];
+  const k = dealCode(deal);
+  if (field && (!which || !rest.trim())) return say(`Send it like one of these:\n/access ${k} buyers Text me when you are there and I will let you in\n/access ${k} internal Lockbox on the front door, code 0000\n/access ${k} add Tenant needs 24 hours notice\n/access ${k} buyers clear`);
+  if (which) {
+    const words = rest.trim().toLowerCase() === 'clear' ? '' : rest.trim().slice(0, 1500);
+    deal[which] = field.toLowerCase() === 'add' ? [deal[which], words].filter(Boolean).join('\n') : words;
+    await run(env, `UPDATE deals SET ${which} = ? WHERE id = ?`, deal[which], deal.id);
+  }
+  const codes = (t) => String(t).match(/\b\d{3,8}\b/g) || [];
+  const warn = codes(deal.access_buyers).some((n) => codes(deal.access_internal).includes(n)) ? '\n\n⚠️ Your buyer version contains a number from your internal note. Check it is one they may have.' : '';
+  return say(`🔑 ${deal.name}\n\nINTERNAL (only you):\n${deal.access_internal || '(nothing saved)'}\n\nFOR BUYERS (what you would tell them):\n${deal.access_buyers || '(not written yet)'}${warn}\n\nChange it:\n/access ${k} buyers your words\n/access ${k} internal your words\n/access ${k} add one more line`);
+}
+
 /* ---------- H57/H58: DeepSeek reads an unanswered text once and offers a reply ---------- */
 /** Street addresses, codes, emails, phone numbers and links never leave the hub. */
 function redact(text, deal) {
@@ -2826,7 +2908,7 @@ function redact(text, deal) {
   if (street.length > 4) t = t.split(street).join('[address]');
   return t.replace(/https?:\/\/\S+/g, '[link]')
     .replace(/\b\d{1,6}\s+[A-Za-z0-9 .]{2,30}?\b(?:St|Street|Ave|Avenue|Rd|Road|Dr|Drive|Ln|Lane|Ct|Court|Blvd|Way|Pl|Place|Cir|Hwy|Highway)\b\.?/gi, '[address]')
-    .replace(/\b(code|lockbox)\b([^0-9]{0,15})\d{3,8}/gi, '$1$2[code]')
+    .replace(/\b(code|lock ?box|access|entry|gate|combo|keypad|door)\b([^0-9$]{0,25})\d{3,8}\b(?![,.]\d)/gi, '$1$2[code]')
     .replace(/[\w.+-]+@[\w-]+\.\w+/g, '[email]').replace(/\+?\d[\d\s().-]{8,}\d/g, '[phone]');
 }
 const SUGGEST_PROMPT = `You help Emmanuel of Suede Buffalo, a real estate wholesaler, answer investor buyers by SMS. You get the deal facts and the thread (THEM = the buyer, US = Emmanuel). Judge only what the thread shows. Answer with JSON:
