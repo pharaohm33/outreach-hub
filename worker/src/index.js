@@ -1161,7 +1161,7 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
       prep(env, "UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND contact_id IN (SELECT id FROM contacts WHERE sms_opt_out = 1 OR dnc = 1 OR status = 'bad_number')"),
       // A follow-up is pointless if the text before it failed or was cancelled.
       prep(env, `UPDATE messages SET status = 'cancelled' WHERE status = 'queued' AND step > 0 AND EXISTS (SELECT 1 FROM messages p
-        WHERE p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
+        WHERE +p.campaign_id = messages.campaign_id AND p.contact_id = messages.contact_id AND p.step < messages.step AND p.status IN ('failed', 'undelivered', 'cancelled'))`),
     ] : []),
   ]);
   // A deal's texts only go out inside the deal's own hours (its state's local time); outside them they stay queued and go out the next morning.
@@ -1175,7 +1175,7 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
       LEFT JOIN campaigns ca ON ca.id = m.campaign_id
       WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number' AND (ca.id IS NULL OR ca.status = 'running')${holdDeal}
-        AND NOT (m.step > 0 AND EXISTS (SELECT 1 FROM messages p WHERE p.campaign_id = m.campaign_id AND p.contact_id = m.contact_id AND p.step < m.step AND p.status IN ('failed', 'undelivered', 'cancelled')))
+        AND NOT (m.step > 0 AND EXISTS (SELECT 1 FROM messages p WHERE +p.campaign_id = m.campaign_id AND p.contact_id = m.contact_id AND p.step < m.step AND p.status IN ('failed', 'undelivered', 'cancelled')))
       ORDER BY m.send_at, m.id LIMIT ?)
       RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, ...unchecked, n).all()).results;
   let sent = 0, failed = 0;
@@ -1891,14 +1891,14 @@ async function webhook(request, env, url, ctx) {
     const rank = { queued: 1, sending: 2, sent: 3, undelivered: 4, failed: 4, delivered: 5 };
     const st = params.MessageStatus;
     if (params.MessageSid && rank[st]) {
-      await run(env, `UPDATE messages SET status = ?, error = ? WHERE provider_sid = ? AND direction = 'out'
+      await run(env, `UPDATE messages SET status = ?, error = ? WHERE provider_sid = ? AND +direction = 'out'
         AND status IN ('sent', 'sending', 'queued', 'undelivered', 'failed') AND (? >= CASE status WHEN 'queued' THEN 1 WHEN 'sending' THEN 2 WHEN 'sent' THEN 3 ELSE 4 END)`,
         st, params.ErrorCode ? `Error ${params.ErrorCode}` : null, params.MessageSid, rank[st]);
       if (params.ErrorCode === '21610') {
         await run(env, 'UPDATE contacts SET sms_opt_out = 1 WHERE id = (SELECT contact_id FROM messages WHERE provider_sid = ?)', params.MessageSid);
       }
       if (BAD_NUMBER_CODES[params.ErrorCode]) {
-        const m = await first(env, "SELECT contact_id FROM messages WHERE provider_sid = ? AND direction = 'out'", params.MessageSid);
+        const m = await first(env, "SELECT contact_id FROM messages WHERE provider_sid = ? AND +direction = 'out'", params.MessageSid);
         if (m) await flagBadNumber(env, m.contact_id, params.ErrorCode);
       }
     }
@@ -3524,12 +3524,15 @@ const ROUTES = [
     messages: await Promise.all((await all(env, "SELECT * FROM messages WHERE contact_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 200", Number(args[0]))).reverse().map((m) => backfillMedia(env, m))),
   })],
   /* deals */
-  ['GET', /^\/deals$/, async ({ env }) => all(env, `SELECT d.*, (SELECT count(*) FROM deal_buyers b WHERE b.deal_id = d.id) AS buyers,
+  // One pass over the campaigns' texts for all deals. "+" keeps SQLite off the direction index, which made it re-read every text once per reply per deal.
+  ['GET', /^\/deals$/, async ({ env }) => all(env, `WITH t AS (SELECT ca.deal_id, m.contact_id, max(m.status IN ('sent', 'delivered')) AS ok, min(m.sent_at) AS first_at
+        FROM campaigns ca CROSS JOIN messages m ON m.campaign_id = ca.id WHERE ca.deal_id IS NOT NULL AND +m.direction = 'out' GROUP BY ca.deal_id, m.contact_id),
+      k AS (SELECT deal_id, sum(ok) AS texted, sum(EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = t.contact_id AND +r.direction = 'in' AND r.created_at >= t.first_at)) AS replied FROM t GROUP BY deal_id)
+      SELECT d.*, (SELECT count(*) FROM deal_buyers b WHERE b.deal_id = d.id) AS buyers,
       (SELECT count(*) FROM deal_buyers b JOIN contacts c ON c.id = b.contact_id WHERE b.deal_id = d.id AND c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS engaged,
-      (SELECT count(DISTINCT m.contact_id) FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = d.id AND m.direction = 'out' AND m.status IN ('sent', 'delivered')) AS texted,
-      (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND EXISTS (SELECT 1 FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = d.id AND m.contact_id = r.contact_id AND m.direction = 'out' AND m.sent_at IS NOT NULL AND r.created_at >= m.sent_at)) AS replied,
+      COALESCE(k.texted, 0) AS texted, COALESCE(k.replied, 0) AS replied,
       (SELECT count(*) FROM deal_replies r JOIN campaigns ca ON ca.id = r.campaign_id WHERE ca.deal_id = d.id AND r.status = 'draft') AS waiting
-      FROM deals d ORDER BY (d.status = 'active') DESC, d.id DESC`).then(async (rows) => { const s = await getSettings(env); return rows.map((d) => ({ ...d, time: dealTime(s, d) })); })],
+      FROM deals d LEFT JOIN k ON k.deal_id = d.id ORDER BY (d.status = 'active') DESC, d.id DESC`).then(async (rows) => { const s = await getSettings(env); return rows.map((d) => ({ ...d, time: dealTime(s, d) })); })],
   ['POST', /^\/deals$/, async ({ env, body }) => {
     const name = String(body.name || '').trim().slice(0, 120);
     if (!name) throw new ApiError(400, 'Give the deal a name, like the property address');
@@ -3774,7 +3777,7 @@ const ROUTES = [
   /* campaigns */
   ['GET', /^\/campaigns$/, async ({ env }) => {
     const rows = await all(env, `SELECT ca.*,
-      (SELECT count(DISTINCT r.contact_id) FROM messages r WHERE r.direction = 'in' AND r.created_at >= ca.created_at AND r.contact_id IN (SELECT contact_id FROM messages WHERE campaign_id = ca.id AND sent_at IS NOT NULL)) AS replies
+      (SELECT count(DISTINCT m.contact_id) FROM messages m WHERE m.campaign_id = ca.id AND m.sent_at IS NOT NULL AND EXISTS (SELECT 1 FROM messages r WHERE r.contact_id = m.contact_id AND +r.direction = 'in' AND r.created_at >= ca.created_at)) AS replies
       FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`);
     const ids = rows.map((c) => c.id);
     // one pass over each campaign's texts (instead of six separate counts)

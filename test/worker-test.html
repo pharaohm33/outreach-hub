@@ -1203,6 +1203,8 @@ try {
   r = await call('GET', '/deals');
   const ad = r.data.find((d) => d.id === autoDeal.id);
   t('deal tracking: the deals list counts texted and replied per deal', ad.texted === autoN && ad.replied === 3 && ad.waiting === 0, { texted: ad.texted, replied: ad.replied, waiting: ad.waiting });
+  { const mine = (await call('GET', '/campaigns')).data.filter((c) => c.deal_id === ad.id);
+    t('deal tracking: each campaign counts the buyers who replied to it', mine.length > 0 && mine.reduce((n, c) => n + c.replies, 0) === ad.replied, mine.map((c) => [c.name, c.replies, ad.replied])); }
   r = await call('POST', '/campaigns/preview', { body: 'Hi {{first_name}}, {{city}} deal.', deal: autoDeal.id, skip_texted: true });
   const r2 = await call('POST', '/campaigns/preview', { body: 'Hi {{first_name}}, {{city}} deal.', deal: autoDeal.id });
   const r3 = await call('POST', '/campaigns/preview', { body: 'Hi {{first_name}}, {{city}} deal.', deal: autoDeal.id, skip_texted: false });
