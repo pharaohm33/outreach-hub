@@ -2889,12 +2889,13 @@ async function saveAccessNotes(env, ctx) {
   const s = await getSettings(env);
   let asked = 0, saved = 0, upTo = rows.length === 40 ? rows[39].id : top;
   for (const m of rows) {
+    const about = ACCESS_WORDS.test(m.body);
+    if (about && asked >= 5) { upTo = m.id - 1; break; }   // the rest wait for the next minute, before anything is done with this one
     if (m.direction === 'in' && ACCESS_ASK.test(m.body) && Date.now() - m.created_at < 6 * 3600000) {   // H67
       const d = await lastDealOf(env, m.contact_id);
       if (d && !dealGone(d)) await askAboutAccess(env, m, d);
     }
-    if (!ACCESS_WORDS.test(m.body)) continue;
-    if (asked >= 5) { upTo = m.id - 1; break; }   // the rest wait for the next minute
+    if (!about) continue;
     const deal = await lastDealOf(env, m.contact_id);
     if (!deal) continue;
     asked++;

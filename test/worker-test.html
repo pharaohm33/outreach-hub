@@ -2515,16 +2515,19 @@ try {
     return { id, phone, deal, mine: () => q(`SELECT body FROM messages WHERE contact_id = ${id} AND direction = 'out' AND campaign_id IS NULL`).map((r) => r[0]) };
   };
   const a = await setup(84, 'off', '');
+  const sentBefore = () => a.mine().filter((b) => !/^Gate code/.test(b));
   be.sdb.run(`INSERT INTO meta(key, value) VALUES('access_seen', '${q(`SELECT max(id) FROM messages`)[0][0]}') ON CONFLICT(key) DO UPDATE SET value = excluded.value`);
-  be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at) VALUES(${a.id}, 'in', 'Can I get in today?', 'received', ${Date.now()})`);
+  for (let i = 0; i < 5; i++) be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at) VALUES(${a.id}, 'out', 'Gate code ${1110 + i}', 'sent', ${Date.now()})`);   // fills the minute
+  be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at) VALUES(${a.id}, 'in', 'Can I get access today?', 'received', ${Date.now()})`);
   const n0 = be.tgLog.length;
-  await cron();
+  await cron(); await cron();
+  t('access reply: one question per buyer text, even when the minute is full', be.tgLog.slice(n0).filter((x) => /asks about getting in/.test(x.text || '')).length === 1, be.tgLog.slice(n0).map((x) => String(x.text || '').slice(0, 60)));
   const ask = be.tgLog.slice(n0).find((x) => /asks about getting in/.test(x.text || ''));
   const buttons = (ask?.reply_markup?.inline_keyboard.flat() || []).filter((b) => /^AS\|/.test(b.callback_data || ''));
-  t('access reply: a buyer asking to get in gets nothing by itself, you get ready texts', a.mine().length === 0 && buttons.length === 3 && /showings are by appointment/.test(ask.text), { sent: a.mine(), ask: ask?.text });
+  t('access reply: a buyer asking to get in gets nothing by itself, you get ready texts', sentBefore().length === 0 && buttons.length === 3 && /showings are by appointment/.test(ask.text), { sent: a.mine(), ask: ask?.text });
   const tap = () => be.webhookJson('/hook/telegram', { callback_query: { id: 'as' + Math.random(), data: buttons[1].callback_data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 5, text: ask.text } } });
   await tap(); await tap(); await new Promise((r) => setTimeout(r, 100));
-  t('access reply: one tap sends exactly the text shown, once', a.mine().length === 1 && a.mine()[0] === 'Hi Door84, showings are by appointment. What day and time work for you?', a.mine());
+  t('access reply: one tap sends exactly the text shown, once', sentBefore().length === 1 && sentBefore()[0] === 'Hi Door84, showings are by appointment. What day and time work for you?', a.mine());
   const b = await setup(85, 'auto', 'Lockbox code 4455 on the door');
   await be.webhook('/hook/sms', { From: b.phone, Body: 'Yes, send me the details', MessageSid: 'SMh67' });
   const draft = q(`SELECT status FROM deal_replies WHERE contact_id = ${b.id}`)[0];
