@@ -2873,6 +2873,21 @@ async function askAboutAccess(env, m, deal) {
   await sendTelegram(env, `🚪 ${whoIs(c, c.phone)} asks about getting in (${dealCode(deal)})\n\n“${String(m.body).slice(0, 300)}”\n\nYour internal note:\n${deal.access_internal.split('\n').slice(-3).join('\n') || '(nothing saved)'}\n\nNothing has been sent. Tap one, or answer in your own words:\n\n${texts.map((t) => `${t.label}:\n${t.body}`).join('\n\n')}`,
     { inline_keyboard: texts.map((t) => [{ text: `✅ Send: ${t.label}`, callback_data: `AS|${m.id}|${t.key}` }]) }, `inbox?c=${c.id}`);
 }
+/* H70: a buyer asking about flooding gets your saved answer for that deal, on your tap only. The answer is a snippet named "Flooding · CODE", so you edit it in the hub. */
+const FLOOD_ASK = /\b(flood\w*|creek)\b/i;
+async function floodText(env, deal, c) {
+  const name = `Flooding · ${dealCode(deal)}`;
+  const saved = await first(env, 'SELECT body FROM snippets WHERE name = ? OR name LIKE ? ORDER BY id DESC', name, `${name} %`);
+  return saved ? saved.body.replace(/\{\{first_name\}\}/g, c.first_name || 'there') : '';
+}
+async function askAboutFlood(env, m, deal) {
+  const c = await first(env, 'SELECT * FROM contacts WHERE id = ?', m.contact_id);
+  if (!c || c.sms_opt_out || c.dnc) return;
+  const text = await floodText(env, deal, c);
+  if (!text) return;
+  await sendTelegram(env, `\u{1F30A} ${whoIs(c, c.phone)} asks about flooding (${dealCode(deal)})\n\n\u201c${String(m.body).slice(0, 300)}\u201d\n\nNothing has been sent. Tap to send your saved answer, or reply in your own words:\n\n${text}`,
+    { inline_keyboard: [[{ text: '\u2705 Send the flood answer', callback_data: `AS|${m.id}|f` }]] }, `inbox?c=${c.id}`);
+}
 /** Your tap under the question above: queue exactly the text that was shown, once. */
 async function sendAccessReply(env, msgId, key, shown) {
   const m = await first(env, "SELECT * FROM messages WHERE id = ? AND direction = 'in'", msgId);
@@ -2880,7 +2895,7 @@ async function sendAccessReply(env, msgId, key, shown) {
   if (!deal) return 'That message is gone. Nothing was sent.';
   if (c.sms_opt_out || c.dnc) return 'They opted out, so nothing was sent.';
   if (dealGone(deal)) return 'That deal is no longer live. Nothing was sent.';
-  const body = accessTexts(deal, c).find((t) => t.key === key)?.body;
+  const body = key === 'f' ? await floodText(env, deal, c) : accessTexts(deal, c).find((t) => t.key === key)?.body;
   if (!body || !shown.includes(body)) return 'That text changed since this message. Nothing was sent.';
   const now = Date.now();
   const sent = (await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) SELECT ?1, 'out', ?2, 'queued', ?3, ?3 WHERE NOT EXISTS (SELECT 1 FROM messages WHERE contact_id = ?1 AND direction = 'out' AND body = ?2 AND created_at >= ?4)", c.id, body, now, m.created_at)).meta.changes;
@@ -2917,6 +2932,10 @@ async function saveAccessNotes(env, ctx) {
     if (m.direction === 'in' && ACCESS_ASK.test(m.body) && Date.now() - m.created_at < 6 * 3600000) {   // H67
       const d = await lastDealOf(env, m.contact_id);
       if (d && !dealGone(d)) await askAboutAccess(env, m, d);
+    }
+    if (m.direction === 'in' && FLOOD_ASK.test(m.body) && Date.now() - m.created_at < 6 * 3600000) {   // H70
+      const d = await lastDealOf(env, m.contact_id);
+      if (d && !dealGone(d)) await askAboutFlood(env, m, d);
     }
     if (!about) continue;
     const deal = await lastDealOf(env, m.contact_id);
