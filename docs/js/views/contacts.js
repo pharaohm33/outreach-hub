@@ -164,12 +164,30 @@ function readForm(m) {
   return out;
 }
 
-function openEditor(c) {
+/** H69: the contact card: everything on one person, to read, from wherever you tap their name. Edit opens the usual editor. */
+export function showContactCard(c, { deals = [], onSaved } = {}) {
+  const names = deals.filter((d) => (c.deal_ids || []).includes(d.id)).map((d) => d.name).join(' | ');
+  const line = (label, html) => (html ? `<div style="margin-top:8px"><strong>${label}:</strong> ${html}</div>` : '');
+  const tel = (p) => `<a href="tel:${esc(p)}">${esc(fmtPhone(p))}</a>`;
+  modal({
+    title: fullName(c),
+    body: contactSummary({ ...c, deal_names: c.deal_names || names })
+      + line('Phone', tel(c.phone)) + line('Other numbers', (c.alt_phones || []).map(tel).join(', '))
+      + line('Email', c.email ? `<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>` : '')
+      + line('Company', esc(c.company || '')) + line('List', esc(STATUS_LABELS[c.status] || c.status || ''))
+      + line('Tags', esc((c.tags || []).join(', '))) + line('Notes', c.notes ? `<div style="white-space:pre-wrap">${esc(c.notes)}</div>` : '')
+      + line('Do not contact', [c.sms_opt_out && 'opted out of texts', c.dnc && 'do not call'].filter(Boolean).join(', ')),
+    actions: [{ label: 'Close' }, { label: 'Edit', kind: 'primary', onClick: () => openEditor(c, onSaved) }],
+  });
+}
+
+/** `onSaved` is given when another screen opens the editor: it reloads that screen, and Delete stays on the Contacts page. */
+function openEditor(c, onSaved) {
   const isNew = !c;
   const m = modal({
     title: isNew ? 'Add contact' : fullName(c), body: contactForm(c || {}), wide: true,
     actions: [
-      ...(isNew ? [] : [{ label: 'Delete', kind: 'danger', keepOpen: true, onClick: async () => {
+      ...(isNew || onSaved ? [] : [{ label: 'Delete', kind: 'danger', keepOpen: true, onClick: async () => {
         if (!(await confirmDialog('Delete contact?', `${fullName(c)} and their text history will be removed.`, 'Delete', true))) return;
         await del(`/contacts/${c.id}`); m.close(); toast('Contact deleted'); await refreshTags(); await load();
       } }]),
@@ -177,7 +195,8 @@ function openEditor(c) {
       { label: 'Save', kind: 'primary', onClick: async () => {
         try {
           if (isNew) await post('/contacts', readForm(m)); else await put(`/contacts/${c.id}`, readForm(m));
-          toast('Saved', 'success'); await refreshTags(); renderShell(); await load();
+          toast('Saved', 'success');
+          if (onSaved) await onSaved(); else { await refreshTags(); renderShell(); await load(); }
         } catch (e) { toast(e.message, 'error'); return false; }
       } },
     ],

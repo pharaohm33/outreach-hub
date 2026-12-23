@@ -2551,6 +2551,15 @@ try {
   await say('/help', 999); await new Promise((r) => setTimeout(r, 100));
   t('telegram menu: a stranger gets no list', !be.tgLog.slice(n).some((x) => /Commands you can type/.test(x.text || '')), be.tgLog.slice(n));
 } catch (e) { fail++; out.textContent += 'EXCEPTION H68 ' + (e.stack || e) + '\n'; }
+// H69: the contact card
+try {
+  const { showContactCard } = await import('../docs/js/views/contacts.js');
+  showContactCard({ id: 1, first_name: 'Card', last_name: 'Person', phone: '+16025550143', alt_phones: ['+14805550121'], email: 'card@example.com', notes: 'Referred by a friend', tags: ['inbound'], deal_ids: [7], status: 'new', sms_opt_out: false, dnc: false }, { deals: [{ id: 7, name: 'CC-1 (SFH) test' }] });
+  const card = [...document.querySelectorAll('.modal-back')].pop();
+  const text = card.textContent;
+  t('contact card: tapping a name shows everything on the person', ['Card Person', '555-0143', '555-0121', 'card@example.com', 'Referred by a friend', 'inbound', 'CC-1 (SFH) test'].every((w) => text.includes(w)) && /Edit/.test(text), text);
+  card.remove();
+} catch (e) { fail++; out.textContent += 'EXCEPTION H69 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

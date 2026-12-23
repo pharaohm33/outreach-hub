@@ -1,5 +1,6 @@
 import { get, post, put, qs, workerUrl, api } from '../api.js';
 import { openAcquisitions } from '../acquisitions.js';
+import { showContactCard } from './contacts.js';
 import { $, esc, fmtPhone, fullName, initials, timeAgo, fmtDateTime, modal, toast, smsInfo, statusBadge, listOptions, LISTS, STATUS_LABELS } from '../util.js';
 
 let st, root, ctx, timer, composeDraft = '';
@@ -255,8 +256,10 @@ function renderThread(keepScroll) {
   el.innerHTML = `
     <div class="thread-head">
       <button class="btn sm back" data-act="back" style="display:none">&larr;</button>
+      <button type="button" class="who" data-act="card" title="Open their contact card">
       <span class="avatar">${esc(initials(c))}</span>
       <div><strong>${esc(fullName(c))}</strong><div class="muted small">${esc(fmtPhone(c.phone))}${c.company ? ' &middot; ' + esc(c.company) : ''}</div>${c.deal_id ? `<div style="margin-top:3px">${dealTag(c.deal_id)} <span class="muted small" title="Time where the deal is">\u{1F552} ${esc(dealClock((st.deals || []).find((d) => d.id === c.deal_id)?.time))}</span></div>` : ''}</div>
+      </button>
       <span class="spacer"></span>
       ${c.sms_opt_out ? '<span class="badge red">Opted out</span><button class="btn sm" data-act="optin" title="Wrongly marked? Put them back on texts">Put back on texts</button>' : ''}
       <button class="btn sm" data-act="toggle-star" data-id="${c.id}" title="${c.star_why ? esc(c.star_why) : 'Walkthrough requests and offers are starred by themselves'}">${c.starred ? '\u2605 Starred' : '\u2606 Star'}</button>
@@ -386,6 +389,7 @@ export default {
       else if (b.dataset.act === 'acquisitions') openAcq();
       else if (b.dataset.act === 'more') { st.limit += 300; loadConvs().catch((x) => toast(x.message, 'error')); }
       else if (b.dataset.act === 'optin') putBack();
+      else if (b.dataset.act === 'card') showContactCard(st.thread.contact, { deals: st.deals || [], onSaved: async () => { await openThread(st.active); await loadConvs(); } });
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
     };
