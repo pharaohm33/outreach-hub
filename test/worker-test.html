@@ -1833,7 +1833,7 @@ try {
   nT = be.tgLog.length;
   r = await call('POST', '/telegram/connect', {});
   const hk = be.tgLog.slice(nT).find((x) => x.path.endsWith('/setWebhook'));
-  t('connect: Telegram is pointed at the Worker for taps and /usage, and /usage is in the command menu', r.status === 200 && hk && hk.allowed_updates.includes('message') && hk.allowed_updates.includes('callback_query') && be.tgLog.slice(nT).some((x) => x.path.endsWith('/setMyCommands') && x.commands[0].command === 'usage'), be.tgLog.slice(nT));
+  t('connect: Telegram is pointed at the Worker for taps and /usage, and /usage is in the command menu', r.status === 200 && hk && hk.allowed_updates.includes('message') && hk.allowed_updates.includes('callback_query') && be.tgLog.slice(nT).some((x) => x.path.endsWith('/setMyCommands') && x.commands.some((c) => c.command === 'usage')), be.tgLog.slice(nT));
   delete be.env.DEEPSEEK_API_KEY;
   await call('POST', `/replies/${(await call('GET', '/replies')).data[0].id}/skip`);
   r = await call('POST', '/campaigns', { name: 'No deal replies', body: 'hi', reply_mode: 'manual' });
@@ -2533,6 +2533,24 @@ try {
   const draft = q(`SELECT status FROM deal_replies WHERE contact_id = ${b.id}`)[0];
   t('access reply: an automatic follow-up holding a code waits for you', b.mine().length === 0 && draft && draft[0] === 'draft', { sent: b.mine(), draft });
 } catch (e) { fail++; out.textContent += 'EXCEPTION H67 ' + (e.stack || e) + '\n'; }
+// H68: every command is visible
+try {
+  const cron = async () => { const ps = []; await worker.scheduled({}, be.env, { waitUntil: (p) => ps.push(p) }); await Promise.all(ps); };
+  const say = (text, chat = 555) => be.webhookJson('/hook/telegram', { message: { text, chat: { id: chat } } });
+  const names = ['help', 'usage', 'optouts', 'activedealkpi', 'pullxleads', 'access'];
+  be.sdb.run(`DELETE FROM meta WHERE key = 'tg_menu'`);
+  let n = be.tgLog.length;
+  await cron(); await cron();
+  const menus = be.tgLog.slice(n).filter((x) => x.commands);
+  t('telegram menu: the / menu is filled without any button', menus.length === 1 && menus[0].commands.map((c) => c.command).join() === names.join(), menus);
+  n = be.tgLog.length;
+  await say('/help'); await new Promise((r) => setTimeout(r, 100));
+  const list = be.tgLog.slice(n).map((x) => x.text || '').join('\n');
+  t('telegram menu: /help lists every command', names.every((c) => list.includes('/' + c)), list);
+  n = be.tgLog.length;
+  await say('/help', 999); await new Promise((r) => setTimeout(r, 100));
+  t('telegram menu: a stranger gets no list', !be.tgLog.slice(n).some((x) => /Commands you can type/.test(x.text || '')), be.tgLog.slice(n));
+} catch (e) { fail++; out.textContent += 'EXCEPTION H68 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

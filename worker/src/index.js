@@ -902,10 +902,28 @@ async function settleNudgeTelegram(env, n, line) {
   await tgApi(env, 'editMessageReplyMarkup', { chat_id: env.TELEGRAM_CHAT_ID, message_id: n.tg_msg, reply_markup: { inline_keyboard: [] } });
   await tgApi(env, 'sendMessage', { chat_id: env.TELEGRAM_CHAT_ID, reply_to_message_id: n.tg_msg, text: line, disable_web_page_preview: true });
 }
-/** Point Telegram at this Worker for button taps and the /usage command, and list /usage in the bot's command menu. */
+/* H68: every command you can type, in one place. The "/" menu in Telegram and /help are both built from this list: [command, menu text, how to type it]. */
+const TG_COMMANDS = [
+  ['help', 'Every command you can use', '/help'],
+  ['usage', 'Text and DeepSeek costs and balances', '/usage'],
+  ['optouts', 'Turn STOP reply alerts on or off', '/optouts\n/optouts on\n/optouts off'],
+  ['activedealkpi', 'Results per deal, Xleads check and the top 3 moves', '/activedealkpi\n/activedealkpi KY-1'],
+  ['pullxleads', 'Pull more buyers for a deal', '/pullxleads KY-1'],
+  ['access', 'Lockbox and access notes', '/access\n/access KY-1\n/access KY-1 buyers (what you tell buyers)\n/access KY-1 internal (your private note)\n/access KY-1 add (one more line)'],
+];
+const tgMenu = () => TG_COMMANDS.map(([command, description]) => ({ command, description }));
+const helpText = () => `⌨️ Commands you can type here\n\n${TG_COMMANDS.map(([, description, how]) => `${description}:\n${how}`).join('\n\n')}`;
+/** The "/" menu keeps itself up to date: after a deploy the next minute registers the new list, with no button to press. */
+async function syncTelegramMenu(env) {
+  if (!telegramReady(env)) return;
+  const want = JSON.stringify(tgMenu());
+  if ((await first(env, "SELECT value FROM meta WHERE key = 'tg_menu'"))?.value === want) return;
+  if ((await tgApi(env, 'setMyCommands', { commands: tgMenu() })).ok) await run(env, "INSERT INTO meta(key, value) VALUES('tg_menu', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", want);
+}
+/** Point Telegram at this Worker for button taps and typed commands, and fill the bot's "/" menu. */
 async function connectTelegram(env, origin, s) {
   const hook = await tgApi(env, 'setWebhook', { url: hookUrl(origin, s, 'telegram'), allowed_updates: ['callback_query', 'message'], drop_pending_updates: true });
-  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: [{ command: 'usage', description: 'Text and DeepSeek costs and balances' }, { command: 'optouts', description: 'Turn STOP reply alerts on or off' }, { command: 'activedealkpi', description: 'Results per deal, Xleads check and the top 3 moves' }, { command: 'pullxleads', description: 'Pull more buyers for a deal, e.g. /pullxleads KY-1' }, { command: 'access', description: 'Lockbox and access notes, e.g. /access KY-1' }] });
+  if (hook.ok) await tgApi(env, 'setMyCommands', { commands: tgMenu() });
   return hook;
 }
 /** A button was tapped in Telegram. Only your own chat may do this. */
@@ -1673,6 +1691,7 @@ export default {
       await expireJobs(env).catch((e) => console.error('agent jobs:', e));   // H61
       await suggestReplies(env, ctx).catch((e) => console.error('reply suggestions:', e));   // H57: an unanswered buyer text gets one read and a one-tap reply
       await saveAccessNotes(env, ctx).catch((e) => console.error('access notes:', e));   // H66
+      await syncTelegramMenu(env).catch((e) => console.error('telegram menu:', e));   // H68
       if (!(await somethingToSend(env))) return;   // idle minutes cost three tiny reads instead of a queue scan
       const s = await getSettings(env);
       if (s.public_url) await processQueue(env, s.public_url, { horizon: 30000, cleanup: new Date().getUTCMinutes() % 10 === 0 });
@@ -1784,6 +1803,10 @@ async function webhook(request, env, url, ctx) {
         const on = arg === 'on' ? true : arg === 'off' ? false : !!(await getSettings(env)).tg_optouts;
         await sendTelegram(env, `🚫 Opt-out alerts are ${on ? 'ON' : 'OFF'}. ${on ? 'You get a message when someone replies STOP.' : 'STOP replies are still handled (do-not-text, waiting texts cancelled), you just are not messaged.'}\n\nSend /optouts ${on ? 'off' : 'on'} to turn them ${on ? 'off' : 'on'}.`, undefined, 'dashboard');
       })().catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
+    if (m?.text && /^\/(help|commands|start)(@\w+)?(\s|$)/i.test(m.text) && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {   // H68
+      const p = sendTelegram(env, helpText()).catch(() => {});
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
     const acc = m?.text && m.text.match(/^\/access(?:@\w+)?(?:\s+([\s\S]*))?$/i);   // H66, only for your own chat
