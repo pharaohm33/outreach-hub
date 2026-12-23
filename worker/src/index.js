@@ -426,6 +426,7 @@ function dayIn(tz, now = new Date()) {
  *   - a deal not checked today waits while the agent is on and still working on it (up to 10 minutes);
  *   - a deal the agent cannot check (Mac off, agent not answering, page unreadable) does NOT wait: the texts go on "with caution" and you are told in Telegram, once a day per deal. */
 const AGENT_ALIVE_MS = 3 * 60000, CHECK_WAIT_MS = 10 * 60000;
+const dealGone = (d) => !!d && (d.status === 'closed' || Number(d.available) === 0);   // H65: closed on the site, or reported gone
 const askedToday = (d, now) => !!d.check_asked_at && dayIn(dealTz(d), new Date(d.check_asked_at)) === dayIn(dealTz(d), now);
 async function checkGate(env, ids, now = new Date()) {
   const hold = [];
@@ -1169,7 +1170,7 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
   await respaceLate(env, now, closed);
   let holdDeal = closed.length ? ` AND NOT EXISTS (SELECT 1 FROM deals dd WHERE dd.id = ca.deal_id AND UPPER(TRIM(dd.state)) IN (${closed.map(() => '?').join(',')}))` : '';
   const unchecked = await checkGate(env, await dealsDueNow(env, now), new Date(now));   // the daily deal check (H39): a deal that is gone, or being checked right now, texts nobody
-  for (const g of await all(env, 'SELECT id FROM deals WHERE available = 0')) if (!unchecked.includes(g.id)) unchecked.push(g.id);
+  for (const g of await all(env, "SELECT id FROM deals WHERE available = 0 OR status = 'closed'")) if (!unchecked.includes(g.id)) unchecked.push(g.id);
   if (unchecked.length) holdDeal += ` AND (ca.deal_id IS NULL OR ca.deal_id NOT IN (${unchecked.map(() => '?').join(',')}))`;
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
@@ -2393,11 +2394,18 @@ async function handleDealReply(env, ctx, c, body, s) {
     verdict = await classifyWithAI(env, body, s);
     if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);
   }
+  if (verdict !== 'no' && dealGone(deal)) { acts.push('This deal is no longer live, so the details were not sent.'); return out(); }   // H65
   const ins = await run(env, 'INSERT OR IGNORE INTO deal_replies(contact_id, campaign_id, reply, verdict, status, created_at) VALUES(?, ?, ?, ?, ?, ?)',
     c.id, ca.id, String(body).slice(0, 500), verdict, verdict === 'no' ? 'declined' : 'draft', now);
-  if (!ins.meta.changes) { acts.push('Already handled their first reply to this deal, so no new follow-up.'); return out(); }
+  let id = ins.meta.last_row_id;
+  if (!ins.meta.changes) {
+    // H65: now they clearly ask and never got the details (not one you skipped, and you have not texted them since)
+    const old = ca.reply_mode === 'auto' && verdict === 'yes' && await first(env, `SELECT id FROM deal_replies d WHERE contact_id = ? AND campaign_id = ? AND status IN ('draft', 'declined') AND NOT ${textedSince('d.contact_id', 'd.created_at')}`, c.id, ca.id);
+    if (!old) { acts.push('Already handled their first reply to this deal, so no new follow-up.'); return out(); }
+    id = old.id;
+    await run(env, "UPDATE deal_replies SET reply = ?, verdict = ?, status = 'draft' WHERE id = ?", String(body).slice(0, 500), verdict, id);
+  }
   if (verdict === 'no') { await passOnDeal(env, c.id, deal, body); acts.push('They passed on this deal: marked Responsive Buyer, not opted out, no follow-up drafted.'); return out(); }
-  const id = ins.meta.last_row_id;
   if (!deal) return out();
   const draft = renderFollowup(ca.reply_body, deal, c, s);
   await run(env, 'UPDATE deal_replies SET draft = ? WHERE id = ?', draft, id);
