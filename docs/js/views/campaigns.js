@@ -210,6 +210,19 @@ async function loadNumbers(announce) {
   }
 }
 
+/** H74: what the campaign has cost, what is left, and when it should be done. */
+function estimateLine(c) {
+  const e = c.est;
+  if (!e) return '';
+  const usd = (n) => `$${n.toFixed(2)}`, on = (at) => esc(new Date(at).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }));
+  const money = `spent ${usd(e.spent)} &middot; up to ${usd(e.left)} to finish &middot; <strong>total about ${usd(e.total)}</strong>`;
+  let text;
+  if (!e.waiting) text = `${c.status === 'cancelled' ? 'Cancelled' : 'Finished'}${e.last_sent ? `, last text ${on(e.last_sent)}` : ''} &middot; <strong>total cost about ${usd(e.total)}</strong>`;
+  else if (e.held) text = `Held: the deal is no longer live, so nothing more goes out &middot; spent ${usd(e.spent)}`;
+  else if (c.status === 'paused' && !(c.start_at > Date.now())) text = `Paused. If you press Resume now it finishes about <strong>${on(e.finish_at)}</strong> &middot; ${money}`;
+  else text = `Should finish about <strong>${on(e.finish_at)}</strong> (your time) &middot; ${money}`;
+  return `<div class="small" style="margin-bottom:6px" title="Rough. Buyers who reply get no more follow-ups, so it often ends sooner and costs less. Replies and touch-point texts are not counted.">\u{1F3C1} ${text}</div>`;
+}
 async function loadList(force = false) {
   const all = await get('/campaigns');
   const el = $('#list', root);
@@ -230,6 +243,7 @@ async function loadList(force = false) {
       ${groupOf(c) === 'scheduled' ? `<div class="small" style="margin:4px 0">\u{1F4C5} <strong>Starts ${esc(new Date(c.start_at).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</strong> <span class="muted">(in ${inWords(c.start_at - Date.now())}, your time)</span></div>` : ''}
       <div class="muted small" style="margin:4px 0 8px">${c.from_number ? `From ${c.from_number === 'rotate' ? 'auto-rotate' : c.from_number === 'deal' ? "the deal's number" : c.from_number.includes(',') ? `${c.from_number.split(',').length} numbers, spread evenly` : esc(fmtPhone(c.from_number))} &middot; ` : ''}Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
       ${c.deal_time ? `<div class="small" style="margin-bottom:6px">\u{1F552} <strong>${esc(c.deal_time.local_now)} ${esc(c.deal_time.tz_name)}</strong> where the deal is (${esc(new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(' ', '').toLowerCase())} for you)${c.deal_time.rule ? (c.deal_time.open ? ` &middot; inside texting hours (${esc(c.deal_time.window_text)})` : ` &middot; outside texting hours, texts wait until ${esc(c.deal_time.opens)} (${esc(c.deal_time.window_text)})`) : ' &middot; texting-hours rule is off'}</div>` : ''}
+      ${estimateLine(c)}
       <div class="progress" title="${c.sent} sent, ${c.queued} queued, ${c.failed} failed"><i style="width:${pct(c.sent)}%"></i><i class="f" style="width:${pct(c.failed)}%"></i><i class="q" style="width:${pct(c.queued)}%"></i></div>
       <div class="row small muted" style="margin-top:8px"><span>${c.total} total</span><span>${c.sent} sent</span><span>${c.delivered} delivered</span><span>${c.queued} waiting</span><span>${c.failed} failed</span>${c.followup_count ? `<span>${c.followups_sent} follow-ups sent</span><span>${c.followups_waiting} scheduled</span>` : ''}<span><strong>${c.replies} replied</strong></span>
         <span class="spacer"></span>

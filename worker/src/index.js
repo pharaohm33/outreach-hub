@@ -485,6 +485,40 @@ function dealSchedule(s, deal, total, dripBody, now = new Date()) {
   return { on: true, known: true, open: w.open, tz_name: w.tz_name, local_now: w.local_now, window_text: w.window_text, today, later, text };
 }
 
+/** H74: the moment `ms` of sending time from `from` is used up, counting only the deal's texting hours and skipping its no-texting days. */
+function sendingEnd(s, deal, from, ms) {
+  let t = from, left = ms;
+  for (let i = 0; i < 800 && deal; i++) {
+    const w = dealWindow(s, deal, new Date(t));
+    if (!w.on || !w.known) break;
+    if (!w.open) { t += ((!w.blocked_day && w.minutes_now < w.start ? 0 : 1440) + w.start - w.minutes_now) * 60000; continue; }
+    const room = w.minutes_left * 60000;
+    if (left <= room) break;
+    left -= room; t += room;
+  }
+  return t + left;
+}
+/** H74: rough cost and finish time of one campaign, from its tally (one row per step and status). Spent and left are priced like H51; the finish is when the last follow-up would go if nobody replied. */
+function campaignEstimate(s, deal, c, rows, now = Date.now()) {
+  const rate = Number(s.sms_rate_est ?? 0.0085), is = (sts) => (t) => sts.includes(t.status), isWaiting = is(['queued', 'sending']);
+  const sum = (list, k) => list.reduce((a, t) => a + (t[k] || 0), 0), top = (list, k) => Math.max(0, ...list.map((t) => t[k] || 0));
+  const waiting = rows.filter(isWaiting);
+  const spent = sum(rows.filter(is(['sent', 'delivered', 'undelivered'])), 'segs') * rate, left = sum(waiting, 'segs') * rate;
+  const est = { spent, left, total: spent + left, waiting: sum(waiting, 'n'), finish_at: null, last_sent: top(rows, 'last_sent') || null, held: !!deal && dealGone(deal) };
+  if (!est.waiting || est.held || !['running', 'paused'].includes(c.status)) return est;
+  const from = c.start_at > now ? c.start_at : now;
+  const pace = c.drip_seconds ? c.drip_seconds * 1000 : 60000 / (Number(s.sms_per_minute) || 20);
+  let before = from;   // when the last text of the step before goes out: a parked follow-up waits its delay after that
+  for (const step of [...new Set(rows.map((t) => t.step))].sort((a, b) => a - b)) {
+    const q = waiting.filter((t) => t.step === step);
+    if (!q.length) { before = from; continue; }
+    const due = Math.max(from, top(q, 'due'), sum(q, 'parked') ? before + top(q, 'delay') : 0);
+    before = Math.max(sendingEnd(s, deal, from, sum(q, 'n') * pace), sendingEnd(s, deal, due, 0));
+    est.finish_at = Math.max(est.finish_at, before);
+  }
+  return est;
+}
+
 /* ---------- settings ---------- */
 async function getSettings(env) {
   const rows = await all(env, 'SELECT key, value FROM settings');
@@ -4060,10 +4094,12 @@ const ROUTES = [
       FROM campaigns ca ORDER BY ca.id DESC LIMIT 50`);
     const ids = rows.map((c) => c.id);
     // one pass over each campaign's texts (instead of six separate counts)
-    const tally = ids.length ? await all(env, `SELECT campaign_id AS id, step > 0 AS fu, status, count(*) AS n FROM messages WHERE campaign_id IN (${ids.map(() => '?').join(',')}) GROUP BY campaign_id, fu, status`, ...ids) : [];
+    const tally = ids.length ? await all(env, `SELECT campaign_id AS id, step, step > 0 AS fu, status, count(*) AS n, sum(CASE WHEN length(body) <= 160 THEN 1 ELSE (length(body) + 152) / 153 END) AS segs,
+        max(CASE WHEN send_at < ${NOT_YET} THEN send_at END) AS due, sum(send_at >= ${NOT_YET}) AS parked, max(delay_ms) AS delay, max(sent_at) AS last_sent
+      FROM messages WHERE campaign_id IN (${ids.map(() => '?').join(',')}) GROUP BY campaign_id, step, status`, ...ids) : [];
     const count = (id, fu, ...sts) => tally.filter((t) => t.id === id && !!t.fu === fu && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
     const s = await getSettings(env);
-    const deals = new Map((await all(env, 'SELECT id, state, nudge_mode, nudge_set FROM deals')).map((d) => [d.id, d]));
+    const deals = new Map((await all(env, 'SELECT id, state, status, available, nudge_mode, nudge_set FROM deals')).map((d) => [d.id, d]));
     // Touch-point follow-ups, kept apart from the campaign's own numbers: shown once per deal, on its newest campaign.
     const dealIds = [...new Set(rows.map((c) => c.deal_id).filter(Boolean))];
     const tp = dealIds.length ? await all(env, `SELECT nudge_deal_id AS id, status, count(*) AS n FROM messages WHERE nudge_deal_id IN (${dealIds.map(() => '?').join(',')}) GROUP BY nudge_deal_id, status`, ...dealIds) : [];
@@ -4077,6 +4113,7 @@ const ROUTES = [
       queued: count(c.id, false, 'queued', 'sending'), sent: count(c.id, false, 'sent', 'delivered'), delivered: count(c.id, false, 'delivered'), failed: count(c.id, false, 'failed', 'undelivered'),
       followups_waiting: count(c.id, true, 'queued', 'sending'), followups_sent: count(c.id, true, 'sent', 'delivered'),
       deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null,
+      est: campaignEstimate(s, deals.get(c.deal_id), c, tally.filter((t) => t.id === c.id)),
     }));
   }],
   ['POST', /^\/campaigns$/, async ({ env, body, origin }) => {

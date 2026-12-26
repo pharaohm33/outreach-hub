@@ -2622,6 +2622,28 @@ try {
   const saved = await call('PUT', `/campaigns/${camp}/notes`, { notes: 'partner wants 10k more' });
   const listedCa = (await call('GET', '/campaigns')).data.find((c) => c.id === camp);
   t('campaign notes: a note saves on a finished campaign too, shows on both screens and sends nothing', saved.status === 200 && listedCa.notes === 'partner wants 10k more' && (await call('GET', '/dispo')).data.campaigns.find((c) => c.id === camp).notes === listedCa.notes && be.sdb.exec('SELECT count(*) FROM messages')[0].values[0][0] === before, { saved: saved.data, listedCa });
+  // H74: cost and finish time on each campaign (made-up rows in the test's in-memory database, taken out again after)
+  {
+    const now = Date.now(), made = [], DAY = 86400000, NEVER = 9000000000000000;
+    const mk = (status, drip, dealId) => { be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES('est', 'x', 'all', '${status}', 3, ${drip}, 1, 1, ${now}, '', ${dealId || 'NULL'})`); made.push(be.sdb.exec('SELECT max(id) FROM campaigns')[0].values[0][0]); return made[made.length - 1]; };
+    const msg = (ca, step, status, at, delay = 0, body = 'x') => be.sdb.run(`INSERT INTO messages(contact_id, campaign_id, step, direction, body, status, created_at, send_at, delay_ms, sent_at) VALUES(1, ${ca}, ${step}, 'out', ?, '${status}', ${now}, ${at}, ${delay}, ${status === 'queued' ? 'NULL' : now})`, [body]);
+    const run = mk('running', 60);
+    msg(run, 0, 'delivered', now); msg(run, 0, 'queued', now + 60000); msg(run, 0, 'queued', now + 120000, 0, 'y'.repeat(200));
+    msg(run, 1, 'queued', now + DAY, 5 * DAY); msg(run, 1, 'queued', NEVER, 5 * DAY);
+    const done = mk('done', 60); msg(done, 0, 'delivered', now);
+    const ny = (await call('POST', '/deals', { name: 'NY-90 (SFH)' })).data.id;
+    be.sdb.run(`UPDATE deals SET state = 'NY' WHERE id = ${ny}`);
+    const slow = mk('running', 3600, ny); for (let i = 0; i < 40; i++) msg(slow, 0, 'queued', now + i * 3600000);
+    await call('PUT', '/settings', { deal_hours: true, deal_window_start: 420, deal_window_end: 1230 });
+    const list = (await call('GET', '/campaigns')).data, est = (id) => list.find((c) => c.id === id).est, near = (a, b) => Math.abs(a - b) < 1e-9;
+    const local = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: 'numeric', hourCycle: 'h23' }).formatToParts(est(slow).finish_at), mins = Number(local.find((p) => p.type === 'hour').value) * 60 + Number(local.find((p) => p.type === 'minute').value);
+    t('campaign estimate: spent, left and total count long texts twice, and the finish waits for the last follow-up', near(est(run).spent, 0.0085) && near(est(run).left, 5 * 0.0085) && near(est(run).total, 6 * 0.0085) && est(run).finish_at >= now + 5 * DAY && est(run).finish_at < now + 5 * DAY + 600000, est(run));
+    t('campaign estimate: a finished campaign shows its total cost and no finish date', est(done).finish_at === null && est(done).left === 0 && near(est(done).total, 0.0085) && est(done).last_sent === now, est(done));
+    t('campaign estimate: the finish only counts the deal’s texting hours', est(slow).finish_at > now + 2.5 * DAY && mins >= 420 && mins <= 1230, { finish: new Date(est(slow).finish_at).toISOString(), mins });
+    await call('PUT', '/settings', { deal_hours: false });
+    for (const [table, col] of [['messages', 'campaign_id'], ['campaigns', 'id']]) be.sdb.run(`DELETE FROM ${table} WHERE ${col} IN (${made.join(',')})`);
+    be.sdb.run(`DELETE FROM deals WHERE id = ${ny}`);
+  }
   // H73: live numbers and the buyer summary
   const bid = (await call('POST', '/contacts', { phone: '+14155550988', first_name: 'Fay' })).data.id;
   be.sdb.run(`INSERT INTO deal_buyers(deal_id, contact_id, added_at) VALUES(${deal}, ${bid}, ${Date.now()})`);
