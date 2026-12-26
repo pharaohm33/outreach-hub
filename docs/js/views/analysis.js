@@ -38,8 +38,9 @@ async function summarize() {
 /** The numbers across every live deal, and when they were read. */
 function totals() {
   const k = st.ranked.map((r) => st.kpis[r.deal.id]).filter(Boolean), sum = (f) => k.reduce((n, x) => n + (x[f] || 0), 0);
+  const held = k.filter((x) => x.campaign === 'paused').reduce((n, x) => n + x.texts_waiting, 0);
   const box = (label, value) => `<div class="card" style="padding:10px"><div style="font-size:20px;font-weight:700">${value}</div><div class="small muted">${label}</div></div>`;
-  return `<div class="grid cols-4" style="margin-bottom:6px">${box('texted', sum('texted').toLocaleString('en-US'))}${box('replied', `${sum('replied').toLocaleString('en-US')} <span class="small muted">+${sum('replied_24h')} today</span>`)}${box('interested', `${sum('interested')} <span class="small muted">${sum('hot_walkthrough_or_offer')} ⭐</span>`)}${box('texts waiting', sum('texts_waiting').toLocaleString('en-US'))}</div>
+  return `<div class="grid cols-4" style="margin-bottom:6px">${box('texted', sum('texted').toLocaleString('en-US'))}${box('replied', `${sum('replied').toLocaleString('en-US')} <span class="small muted">+${sum('replied_24h')} today</span>`)}${box('interested', `${sum('interested')} <span class="small muted">${sum('hot_walkthrough_or_offer')} ⭐</span>`)}${box('texts waiting', `${(sum('texts_waiting') - held).toLocaleString('en-US')}${held ? ` <span class="small muted">+${held.toLocaleString('en-US')} held, paused</span>` : ''}`)}</div>
     <div class="small muted" style="margin-bottom:12px">Counted at ${new Date(st.countedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}. It updates itself when a new text comes in, at most every 5 minutes; Refresh counts again now. Spent on texts to these deals: about $${sum('cost').toFixed(2)}.</div>`;
 }
 
@@ -47,7 +48,7 @@ function kpiLine(r) {
   const k = st.kpis[r.deal.id];
   if (!k) return '';
   if (!k.texted) return `<div class="small" style="margin-top:4px">${k.buyers} buyer${k.buyers === 1 ? '' : 's'}, none texted yet &middot; campaign ${k.campaign}</div>`;
-  return `<div class="small" style="margin-top:4px">Texted <strong>${k.texted}</strong> of ${k.buyers} &middot; replied <strong>${k.replied}</strong> (${k.reply_pct}%, ${k.replied_24h} today) &middot; interested <strong>${k.interested}</strong> &middot; ⭐ ${k.hot_walkthrough_or_offer} &middot; passed ${k.passed} &middot; opted out ${k.opted_out} &middot; failed ${k.failed_pct}% &middot; waiting ${k.texts_waiting} &middot; $${k.cost.toFixed(2)} &middot; day ${k.days_running} &middot; campaign ${k.campaign}</div>`;
+  return `<div class="small" style="margin-top:4px">Texted <strong>${k.texted}</strong> of ${k.buyers} &middot; replied <strong>${k.replied}</strong> (${k.reply_pct}%, ${k.replied_24h} today) &middot; interested <strong>${k.interested}</strong> &middot; ⭐ ${k.hot_walkthrough_or_offer} &middot; passed ${k.passed} &middot; opted out ${k.opted_out} &middot; failed ${k.failed_pct}% &middot; ${k.campaign === 'paused' ? 'held' : 'waiting'} ${k.texts_waiting} &middot; $${k.cost.toFixed(2)} &middot; day ${k.days_running} &middot; campaign ${k.campaign}</div>`;
 }
 
 /** Not promoting a deal only moves it down this list. If texts would still go out for it, say so and offer to switch them off. */
@@ -56,7 +57,7 @@ function stillSending(r) {
   if (!r.skip) return '';
   const fu = f.mode && f.mode !== 'off' && f.waiting;
   if (!k?.texts_waiting && !fu) return '';
-  return `<div class="alert" style="margin-top:6px">Texts can still go out for this deal: ${[k?.texts_waiting ? `${k.texts_waiting} waiting in a campaign (<a href="#/campaigns">pause it</a>)` : '', fu ? `follow-ups ${f.mode === 'auto' ? 'sending by themselves' : 'that ask for your OK first'} for ${f.waiting} buyer${f.waiting === 1 ? '' : 's'} <button class="btn sm" data-act="fu-off">Turn follow-ups off</button>` : ''].filter(Boolean).join(' and ')}.</div>`;
+  return `<div class="alert" style="margin-top:6px">Texts can still go out for this deal: ${[k?.texts_waiting ? (k.campaign === 'paused' ? `${k.texts_waiting} held in a paused campaign, which would go if you press Resume (<a href="#/campaigns">Cancel it</a> to drop them)` : `${k.texts_waiting} waiting in a campaign (<a href="#/campaigns">pause it</a>)`) : '', fu ? `follow-ups ${f.mode === 'auto' ? 'sending by themselves' : 'that ask for your OK first'} for ${f.waiting} buyer${f.waiting === 1 ? '' : 's'} <button class="btn sm" data-act="fu-off">Turn follow-ups off</button>` : ''].filter(Boolean).join(' and ')}.</div>`;
 }
 
 function compRow(c, i) {
