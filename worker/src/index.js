@@ -196,6 +196,7 @@ const INDEXES = [
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
 const COLUMNS = [
   ['price_asks', 'told', "TEXT NOT NULL DEFAULT ''"],   // phones already texted about this price
+  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
   ['messages', 'send_at', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'step', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'delay_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
@@ -675,9 +676,11 @@ async function dealKpis(env, s) {
   for (const d of await all(env, "SELECT * FROM deals WHERE status = 'active' AND available != 0 ORDER BY id DESC")) {
     const b = await first(env, `WITH m AS (SELECT m.* FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = ?1 AND m.direction = 'out'),
         t AS (SELECT contact_id, min(COALESCE(sent_at, created_at)) AS at FROM m WHERE status IN ('sent', 'delivered') GROUP BY contact_id),
-        r AS (SELECT t.contact_id FROM t WHERE EXISTS (SELECT 1 FROM messages i WHERE i.contact_id = t.contact_id AND i.direction = 'in' AND i.created_at >= t.at))
+        r AS (SELECT t.contact_id FROM t WHERE EXISTS (SELECT 1 FROM messages i WHERE i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= t.at))
       SELECT (SELECT count(*) FROM deal_buyers WHERE deal_id = ?1) AS buyers,
         (SELECT count(*) FROM t) AS texted, (SELECT count(*) FROM r) AS replied,
+        (SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM messages i WHERE i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= max(t.at, ?2))) AS replied_24h,
+        (SELECT count(DISTINCT x.contact_id) FROM deal_replies x JOIN campaigns cx ON cx.id = x.campaign_id WHERE cx.deal_id = ?1 AND x.status = 'declined') AS passed,
         (SELECT count(*) FROM m WHERE status IN ('sent', 'delivered', 'undelivered')) AS sent_texts,
         (SELECT count(*) FROM m WHERE status IN ('failed', 'undelivered')) AS failed_texts,
         (SELECT count(*) FROM m WHERE status IN ('queued', 'sending')) AS waiting_texts,
@@ -685,14 +688,14 @@ async function dealKpis(env, s) {
         (SELECT count(*) FROM deal_buyers x JOIN contacts c ON c.id = x.contact_id WHERE x.deal_id = ?1 AND c.starred = 1) AS hot,
         (SELECT count(*) FROM t JOIN contacts c ON c.id = t.contact_id WHERE c.sms_opt_out = 1 OR c.dnc = 1) AS opted_out,
         (SELECT count(*) FROM deal_buyers x WHERE x.deal_id = ?1 AND x.contact_id NOT IN (SELECT contact_id FROM m)) AS not_texted,
-        (SELECT min(at) FROM t) AS first_at`, d.id);
+        (SELECT min(at) FROM t) AS first_at`, d.id, Date.now() - 86400000);
     const camps = await all(env, 'SELECT status FROM campaigns WHERE deal_id = ?', d.id);
     const price = Number(d.price) || 0, arv = Number(d.arv) || 0;
     out.push({
       id: d.id, code: dealCode(d), type: d.asset_type || '', city: d.city || '', state: d.state || '', asking: price, arv: arv || undefined, rehab: Number(d.rehab) || undefined,
       spread: arv && price ? arv - price - (Number(d.rehab) || 0) : undefined,
       buyers: b.buyers, texted: b.texted, not_texted: b.not_texted, texts_waiting: b.waiting_texts,
-      reply_pct: b.texted ? Math.round((b.replied / b.texted) * 1000) / 10 : 0, replied: b.replied, interested: b.interested, hot_walkthrough_or_offer: b.hot,
+      reply_pct: b.texted ? Math.round((b.replied / b.texted) * 1000) / 10 : 0, replied: b.replied, replied_24h: b.replied_24h, passed: b.passed, interested: b.interested, hot_walkthrough_or_offer: b.hot,
       opted_out: b.opted_out, failed_pct: b.sent_texts + b.failed_texts ? Math.round((b.failed_texts / (b.sent_texts + b.failed_texts)) * 100) : 0,
       cost: Math.round(b.sent_texts * rate * 100) / 100, days_running: b.first_at ? Math.floor((Date.now() - b.first_at) / 86400000) : 0,
       campaign: camps.some((c) => c.status === 'running') ? 'running' : camps.some((c) => c.status === 'scheduled') ? 'scheduled' : camps.some((c) => c.status === 'paused') ? 'paused' : camps.length ? 'finished' : 'none',
@@ -1288,15 +1291,16 @@ async function syncSmbDeals(env, list) {
     }
     for (const k of ['price', 'arv', 'rehab']) if (has(k)) det[k] = Number(d[k]) > 0 ? Number(d[k]) : 0;
     if (has('offer_deadline')) det.offer_deadline = /^\d{4}-\d{2}-\d{2}$/.test(clip(d.offer_deadline, 10)) ? clip(d.offer_deadline, 10) : '';
+    if (has('added') && Date.parse(d.added)) det.site_added = new Date(Date.parse(d.added)).toISOString();
     if (has('photos')) det.photos = Math.max(0, Math.min(Math.round(Number(d.photos)) || 0, 999));
     const row = await first(env, 'SELECT * FROM deals WHERE smb_id = ?', id);
     if (!row) {
       if (!live) { out.skipped++; continue; }
       const price = Number(d.price) > 0 ? `Asking $${Math.round(Number(d.price)).toLocaleString('en-US')}` : '';
-      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos, offer_deadline)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos, offer_deadline, site_added)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active', nums || '',
-        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0, det.offer_deadline || '');
+        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0, det.offer_deadline || '', det.site_added || '');
       out.created++;
       continue;
     }
@@ -1403,7 +1407,7 @@ function siteRows(deals) {
     if (!d || !d.DealID) continue;
     const row = { id: String(d.DealID), code: String(d.DealCode || ''), city: String(d.City || ''), state: String(d.State || ''), county: String(d.County || ''),
       address: siteAddress(d), link: sitePageLink(d), arv: siteNum(d.ARV), rehab: siteNum(d.RehabEstimate), photos: sitePhotos(d), status: String(d.Status || ''),
-      type: String(d.AssetType || d.AssetCategory || ''), price: siteNum(d.Price) };
+      type: String(d.AssetType || d.AssetCategory || ''), price: siteNum(d.Price), added: String(d.CreatedAt || '') };
     const buyer = d.BuyerNumbers ? siteBuyerSummary(d.BuyerNumbers) : null;
     if (buyer) row.buyer = buyer;
     rows.push(row);
@@ -1582,6 +1586,82 @@ async function noticeFeeLinks(env, ctx) {
   await saveSettings(env, { fee_links_seen: Object.fromEntries(links.map((l) => [l.repPageId, l.fee])) });
 }
 
+function compShape(r, full) {
+  return { id: r.id, deal_code: r.deal_code, pulled_at: r.pulled_at, engine: r.engine, arv_low: r.arv_low, arv_high: r.arv_high, arv_estimate: r.arv_estimate,
+    adjusted_arv: r.adjusted_arv, adjusted_note: r.adjusted_note, adjusted_at: r.adjusted_at, arv_used: r.adjusted_arv || r.arv_estimate, ...(full ? { record: JSON.parse(r.data || '{}') } : {}) };
+}
+/** H71: apply your edit to a deal's saved analysis. Returns the new JSON text ('' when nothing of yours is left). */
+function editAnalysis(stored, patch) {
+  let a = {}; try { a = JSON.parse(stored || '{}') || {}; } catch { a = {}; }
+  const amount = (v) => Math.max(0, Number(String(v).replace(/[$,\s]/g, '')) || 0);
+  const words = (v, n) => String(v ?? '').trim().slice(0, n);
+  for (const [k, v] of Object.entries(patch || {})) {
+    const empty = v === null || v === '';
+    if (['price', 'value', 'rehab', 'score'].includes(k)) {
+      if (empty) { delete a[k]; continue; }
+      if (!/\d/.test(String(v))) throw new ApiError(400, `${k === 'value' ? 'The value' : 'The ' + k} must be a number.`);
+      a[k] = k === 'score' ? Math.min(100, Math.round(amount(v))) : amount(v);
+    } else if (k === 'listed_on' || k === 'closes_on') {
+      if (empty) delete a[k]; else if (/^\d{4}-\d{2}-\d{2}$/.test(v)) a[k] = v; else throw new ApiError(400, 'A date looks like 2026-12-31.');
+    } else if (k === 'note') {
+      if (words(v, 4000)) a.note = words(v, 4000); else delete a.note;
+    } else if (k === 'comps') {
+      if (v === null) { delete a.comps; delete a.comps_from; continue; }
+      if (!Array.isArray(v) || v.length > 60) throw new ApiError(400, 'Keep the comp list to 60 or fewer.');
+      a.comps = v.map((c) => ({ kind: ['sold', 'active', 'pending', 'built'].includes(c?.kind) ? c.kind : 'sold', address: words(c?.address, 160), price: amount(c?.price), sqft: amount(c?.sqft), acres: amount(c?.acres),
+        distance_mi: amount(c?.distance_mi), date_sold: words(c?.date_sold, 40), days_on_market: words(c?.days_on_market, 40), beds: words(c?.beds, 10), baths: words(c?.baths, 10), note: words(c?.note, 200), excluded: !!c?.excluded }));
+    } else if (k === 'skip') {
+      if (v) a.skip = true; else delete a.skip;
+    } else if (k === 'comps_from') {
+      if (words(v, 40)) a.comps_from = words(v, 40); else delete a.comps_from;
+    }
+  }
+  const out = JSON.stringify(a);
+  return out === '{}' ? '' : out;
+}
+/* H73: what buyers say about a deal, summed up by DeepSeek into that deal's notes. Only the replies go out, with addresses, codes, emails, numbers and links taken out. */
+const FEEDBACK_EVERY = 3 * 3600000;
+const FEEDBACK_PROMPT = `You sum up what investor buyers texted back about one property a real estate wholesaler offered them. Use only their replies; do not invent. Plain English, at most 80 words, exactly three short lines starting "Interest:", "Objections:" and "Asked for:". No names, phone numbers or addresses. If the replies say little, say that.`;
+async function buyerFeedback(env, deal, force) {
+  let prev = {}; try { prev = JSON.parse(deal.feedback_ai || '{}') || {}; } catch { prev = {}; }
+  const noteOf = (row) => { try { return JSON.parse(row.analysis || '{}').note || ''; } catch { return ''; } };
+  const no = (why) => ({ changed: false, why });
+  // you rewrote or removed the summary: it stays yours until you ask for a new one
+  if (!force && prev.text && !noteOf(deal).includes(prev.text)) return no('You edited the summary, so it is left alone.');
+  if (!force && prev.at > Date.now() - FEEDBACK_EVERY) return no('Summed up recently.');
+  // replies to this deal: after our first text about it, and before any later text about a different deal
+  const rows = (await all(env, `WITH t AS (SELECT o.contact_id, min(o.sent_at) AS at FROM messages o JOIN campaigns ca ON ca.id = o.campaign_id WHERE ca.deal_id = ?1 AND o.direction = 'out' AND o.sent_at IS NOT NULL GROUP BY o.contact_id)
+    SELECT i.id, i.body FROM t JOIN messages i ON i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= t.at
+    WHERE NOT EXISTS (SELECT 1 FROM messages o JOIN campaigns cb ON cb.id = o.campaign_id WHERE o.contact_id = i.contact_id AND +o.direction = 'out' AND cb.deal_id != ?1 AND o.sent_at > t.at AND o.sent_at <= i.created_at)
+    ORDER BY i.id DESC LIMIT 150`, deal.id)).filter((r) => !/^\W*(stop|quit|unsubscribe|end|cancel)\W*$/i.test(r.body));
+  if (!rows.length) return no('No replies to sum up yet.');
+  if (!force && rows[0].id <= (prev.upto || 0)) return no('Nothing new since the last summary.');
+  if (!env.DEEPSEEK_API_KEY) return no('DeepSeek is not set up on the Worker.');
+  const s = await getSettings(env), cap = Number(s.deepseek_daily_cap ?? 100);
+  if (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap) return no('DeepSeek daily limit reached. Try again tomorrow.');
+  let said = '';
+  try {
+    const r = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0.2, max_tokens: 300, thinking: { type: 'disabled' }, messages: [
+        { role: 'system', content: FEEDBACK_PROMPT },
+        { role: 'user', content: `${deal.asset_type || 'Property'} in ${deal.city || '?'}, ${deal.state || '?'}. Buyer replies, newest first:\n${rows.map((x) => '- ' + redact(x.body, deal).slice(0, 200)).join('\n')}` }] }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0);
+    said = String(d?.choices?.[0]?.message?.content || '').trim().slice(0, 700);
+  } catch { said = ''; }
+  if (!said) return no('DeepSeek did not answer. Try again later.');
+  const day = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: dealTz(deal) || 'America/New_York' });
+  const text = `Buyers (DeepSeek, ${day}, ${rows.length} repl${rows.length === 1 ? 'y' : 'ies'}):\n${said}`;
+  // read the note again right before writing, so words you saved in the meantime are kept
+  const row = await first(env, 'SELECT analysis FROM deals WHERE id = ?', deal.id), note = noteOf(row);
+  const next = prev.text && note.includes(prev.text) ? note.replace(prev.text, () => text) : [note, text].filter(Boolean).join('\n\n');
+  if (next.length > 4000) return no('The notes are full. Trim them, then update the summary.');
+  const analysis = editAnalysis(row.analysis, { note: next });
+  await run(env, 'UPDATE deals SET analysis = ?, feedback_ai = ? WHERE id = ?', analysis, JSON.stringify({ text, upto: rows[0].id, at: Date.now() }), deal.id);
+  return { changed: true, analysis };
+}
 /** Deals: a named group of buyers (a property you are selling). A buyer can be on many deals. */
 const dealsOf = async (env, contactId) => (await all(env, 'SELECT deal_id FROM deal_buyers WHERE contact_id = ?', contactId)).map((r) => r.deal_id);
 async function setDealMember(env, dealId, contactId, on) {
@@ -3845,14 +3925,41 @@ const ROUTES = [
         on_deal: !!r.c.on_deal, score: r.score, why: r.why }));
     return { deal: { id: deal.id, name: deal.name }, matches: out, total: out.length };
   }],
+  /* H71: the Deal Analysis screen. The latest comps of each live deal and that deal's campaigns with their notes; the deals themselves come from GET /deals. */
+  ['GET', /^\/dispo$/, async ({ env }) => {
+    const rows = await all(env, "SELECT * FROM deal_comps WHERE id IN (SELECT max(id) FROM deal_comps GROUP BY deal_id) AND deal_id IN (SELECT id FROM deals WHERE status = 'active')");
+    const campaigns = await all(env, "SELECT id, deal_id, name, status, notes FROM campaigns WHERE deal_id IN (SELECT id FROM deals WHERE status = 'active') ORDER BY id DESC");
+    const s = await getSettings(env);
+    const kpis = Object.fromEntries((await dealKpis(env, s)).map((k) => [k.id, k]));
+    const onSchedule = new Map((await all(env, "SELECT deal_id, count(*) AS n FROM deal_nudges WHERE status IN ('active', 'draft') GROUP BY deal_id")).map((r) => [r.deal_id, r.n]));
+    const followups = Object.fromEntries((await all(env, "SELECT * FROM deals WHERE status = 'active'")).map((d) => [d.id, { mode: dealMode(d, s), waiting: onSchedule.get(d.id) || 0 }]));
+    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis, followups };
+  }],
+  // your own numbers, comps, score and note on one deal: only what you send changes, and an empty value goes back to the source's
+  ['PUT', /^\/deals\/(\d+)\/analysis$/, async ({ env, args, body }) => {
+    const id = Number(args[0]);
+    const deal = need(await first(env, 'SELECT analysis FROM deals WHERE id = ?', id), 'Deal not found');
+    const analysis = editAnalysis(deal.analysis, body);
+    await run(env, 'UPDATE deals SET analysis = ? WHERE id = ?', analysis, id);
+    return { ok: true, analysis: JSON.parse(analysis || '{}') };
+  }],
+  // H73: bring the buyer summary in the deal's notes up to date (the screen asks by itself; force = you pressed the button)
+  ['POST', /^\/deals\/(\d+)\/feedback$/, async ({ env, args, body }) => {
+    const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
+    return buyerFeedback(env, deal, !!body.force);
+  }],
+  // H72: an internal note on a campaign, running or finished. It is only ever shown to you: no text reads it.
+  ['PUT', /^\/campaigns\/(\d+)\/notes$/, async ({ env, args, body }) => {
+    need(await first(env, 'SELECT id FROM campaigns WHERE id = ?', Number(args[0])), 'Campaign not found');
+    await run(env, 'UPDATE campaigns SET notes = ? WHERE id = ?', String(body.notes || '').slice(0, 4000), Number(args[0]));
+    return { ok: true };
+  }],
   // Comp records (rule H42): the comps behind a deal's ARV, kept for record keeping and so one number can be adjusted. Admin only: behind the hub password like every route.
   ['GET', /^\/deals\/(\d+)\/comps$/, async ({ env, args }) => {
     const id = Number(args[0]);
     need(await first(env, 'SELECT id FROM deals WHERE id = ?', id), 'Deal not found');
     const rows = await all(env, 'SELECT * FROM deal_comps WHERE deal_id = ? ORDER BY id DESC LIMIT 20', id);
-    const shape = (r, full) => ({ id: r.id, deal_code: r.deal_code, pulled_at: r.pulled_at, engine: r.engine, arv_low: r.arv_low, arv_high: r.arv_high, arv_estimate: r.arv_estimate,
-      adjusted_arv: r.adjusted_arv, adjusted_note: r.adjusted_note, adjusted_at: r.adjusted_at, arv_used: r.adjusted_arv || r.arv_estimate, ...(full ? { record: JSON.parse(r.data || '{}') } : {}) });
-    return { latest: rows[0] ? shape(rows[0], true) : null, history: rows.map((r) => shape(r, false)) };
+    return { latest: rows[0] ? compShape(rows[0], true) : null, history: rows.map((r) => compShape(r, false)) };
   }],
   ['POST', /^\/deals\/(\d+)\/comps$/, async ({ env, args, body }) => {
     const id = Number(args[0]);

@@ -2582,10 +2582,86 @@ try {
   await tap(); await tap(); await new Promise((r) => setTimeout(r, 100));
   t('flood reply: one tap sends exactly that answer, once', mine().length === 1 && mine()[0] === 'Hi Flora, this is what I found about the flood map.', mine());
 } catch (e) { fail++; out.textContent += 'EXCEPTION H70 ' + (e.stack || e) + '\n'; }
+// H71 / H72: deal analysis and campaign notes
+try {
+  const { rankDeals, scoreDeal, worth, listing, compStats } = await import('../docs/js/dispo.js');
+  const now = new Date('2026-12-26T12:00:00').getTime(), day = 86400000, iso = (n) => new Date(now - n * day).toISOString();
+  const base = { status: 'active', available: 1, asset_type: 'Single Family', smb_numbers: '', analysis: '', site_added: iso(2), texted: 0, replied: 0, engaged: 0, rehab: 0, price: 0, arv: 0 };
+  const good = { ...base, id: 1, name: 'good', price: 60000, rehab: 30000, engaged: 12, texted: 100, replied: 20 };
+  const thin = { ...base, id: 2, name: 'thin', price: 220000, rehab: 34000, arv: 340000 };
+  const gone = { ...base, id: 3, name: 'gone', price: 1000, arv: 500000, available: 0 };
+  const pulls = { 1: { arv_used: 180000, pulled_at: '2026-12-18', record: {} }, 2: { arv_used: 240000, pulled_at: '2026-12-18', record: {} } };
+  const order = rankDeals([gone, thin, good, { ...base, id: 4, name: 'closed', status: 'closed' }], pulls, now);
+  t('deal analysis: live deals come best first, a gone one last and a closed one not at all', order.map((r) => r.deal.name).join() === 'good,thin,gone' && order[0].score === 100 && order[0].label === 'Strong' && order[2].label === 'Gone', order.map((r) => [r.deal.name, r.score, r.label]));
+  t('deal analysis: comps decide what it is worth, the poster’s ARV only when there are none', worth(thin, pulls[2]).value === 240000 && worth(thin, null).from === "poster's ARV" && scoreDeal(thin, null, now).flags.some((f) => /poster/.test(f)), [worth(thin, pulls[2]), worth(thin, null)]);
+  const land = { ...base, id: 5, name: 'NC-1 (Land)', asset_type: '', price: 23000 };
+  const lp = { arv_used: 259000, record: { land: { analysis: { land_value: 38000 } } } };
+  t('deal analysis: land is worth its land value, never the value after building', worth(land, lp).value === 38000, worth(land, lp));
+  const listed = listing({ ...base, smb_numbers: JSON.stringify({ listed: '5 days ago', listed_days: 5 }) }, now);
+  t('deal analysis: the listing date is worked back from what the source said when the deal was added', listed.days === 7 && /5 days ago/.test(listed.how), listed);
+  const comps = [{ kind: 'sold', price: 100000, sqft: 1000 }, { kind: 'sold', price: 200000, sqft: 1000 }, { kind: 'sold', price: 900000, excluded: true }, { kind: 'active', price: 5 }];
+  t('deal analysis: a struck-out comp does not count', compStats(comps).sold === 2 && compStats(comps).price === 150000 && compStats(comps).active === 1, compStats(comps));
+
+  const deal = (await call('POST', '/deals', { name: 'DA-1 (SFH) test' })).data.id;
+  await call('PUT', `/deals/${deal}`, { price: 90000, arv: 200000 });
+  await call('POST', `/deals/${deal}/comps`, { pulled_at: '2026-12-18 10:00:00', engine: 'deepseek', arv: { estimate: 180000 }, comps: [{ kind: 'sold', address: '1 Elm', price: 180000, date_sold: 'May 2026' }] });
+  const save = await call('PUT', `/deals/${deal}/analysis`, { price: '$75,000', value: '', note: 'partner says flexible', score: '140', listed_on: '2026-12-01', comps: [{ kind: 'sold', address: '2 Oak', price: '150,000', date_sold: 'Jun 2026', note: 'walked it', hack: 'x' }], comps_from: '2026-12-18 10:00:00' });
+  await call('PUT', `/deals/${deal}`, { price: 95000 });   // what a sync does: the source's number changes
+  const row = (await call('GET', '/deals')).data.find((d) => d.id === deal), mine = JSON.parse(row.analysis);
+  t('deal analysis: your edits are kept apart, so a changed source price does not overwrite them', row.price === 95000 && mine.price === 75000 && mine.note === 'partner says flexible' && mine.score === 100 && !('value' in mine) && mine.comps[0].price === 150000 && !('hack' in mine.comps[0]), { save: save.data, mine });
+  const dispo = (await call('GET', '/dispo')).data;
+  t('deal analysis: the screen gets each live deal’s latest comps with their dates', dispo.comps[deal]?.record.comps[0].date_sold === 'May 2026' && dispo.comps[deal].arv_used === 180000, dispo.comps[deal]);
+  await call('PUT', `/deals/${deal}/analysis`, { price: '', note: '', score: '', listed_on: '', comps: null });
+  t('deal analysis: an emptied box goes back to the source', (await call('GET', '/deals')).data.find((d) => d.id === deal).analysis === '', (await call('GET', '/deals')).data.find((d) => d.id === deal).analysis);
+  const bad = await call('PUT', `/deals/${deal}/analysis`, { listed_on: 'soon' });
+  t('deal analysis: a date that is not a date is refused', bad.status === 400, bad);
+
+  be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id, reply_mode, reply_body) VALUES('h72', 'x', 'all', 'finished', 1, 1, 0, 1, ${Date.now()}, '', ${deal}, 'off', '')`);
+  const camp = be.sdb.exec('SELECT max(id) FROM campaigns')[0].values[0][0];
+  const before = be.sdb.exec('SELECT count(*) FROM messages')[0].values[0][0];
+  const saved = await call('PUT', `/campaigns/${camp}/notes`, { notes: 'partner wants 10k more' });
+  const listedCa = (await call('GET', '/campaigns')).data.find((c) => c.id === camp);
+  t('campaign notes: a note saves on a finished campaign too, shows on both screens and sends nothing', saved.status === 200 && listedCa.notes === 'partner wants 10k more' && (await call('GET', '/dispo')).data.campaigns.find((c) => c.id === camp).notes === listedCa.notes && be.sdb.exec('SELECT count(*) FROM messages')[0].values[0][0] === before, { saved: saved.data, listedCa });
+  // H73: live numbers and the buyer summary
+  const bid = (await call('POST', '/contacts', { phone: '+14155550988', first_name: 'Fay' })).data.id;
+  be.sdb.run(`INSERT INTO deal_buyers(deal_id, contact_id, added_at) VALUES(${deal}, ${bid}, ${Date.now()})`);
+  be.sdb.run(`INSERT INTO messages(contact_id, campaign_id, step, direction, body, status, created_at, sent_at) VALUES(${bid}, ${camp}, 0, 'out', 'x', 'delivered', ${Date.now() - 5000}, ${Date.now() - 5000})`);
+  const reply = (text) => be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at) VALUES(${bid}, 'in', ?, 'received', ${Date.now()})`, [text]);
+  reply('Too high for me, code is 4455, call 415-555-0101');
+  const k = (await call('GET', '/dispo')).data.kpis[deal];
+  t('live numbers: the screen gets texted, replied and today’s replies for the deal', k.texted === 1 && k.replied === 1 && k.replied_24h === 1 && k.buyers === 1 && k.passed === 0, k);
+  const key = be.env.DEEPSEEK_API_KEY, was = be.dsAnswer.text, noteNow = async () => JSON.parse((await call('GET', '/deals')).data.find((d) => d.id === deal).analysis || '{}').note || '';
+  be.env.DEEPSEEK_API_KEY = 'ds-test-key';
+  be.dsAnswer.text = 'Interest: little.\nObjections: price.\nAsked for: nothing.';
+  await call('PUT', '/settings', { deepseek_daily_cap: 100000 });
+  await call('PUT', `/deals/${deal}/analysis`, { note: 'seller will not move' });
+  const n0 = be.dsLog.length;
+  const made = await call('POST', `/deals/${deal}/feedback`, {});
+  const sentOut = JSON.stringify(be.dsLog.at(-1)?.messages || []);
+  t('buyer feedback: the summary is added to your notes and keeps your words', made.data.changed && /^seller will not move\n\nBuyers \(DeepSeek/.test(await noteNow()) && /Objections: price/.test(await noteNow()), { made: made.data, note: await noteNow() });
+  t('buyer feedback: DeepSeek gets the replies without numbers or codes, and never your notes', /Too high for me/.test(sentOut) && !/4455|555-0101|seller will not move/.test(sentOut), sentOut);
+  await call('POST', `/deals/${deal}/feedback`, {});
+  t('buyer feedback: it does not ask again straight away', be.dsLog.length === n0 + 1, be.dsLog.length - n0);
+  be.dsAnswer.text = 'Interest: none.\nObjections: price again.\nAsked for: photos.';
+  reply('Still too high');
+  await call('POST', `/deals/${deal}/feedback`, { force: true });
+  t('buyer feedback: an update replaces the old summary instead of piling up', (await noteNow()).split('Buyers (DeepSeek').length === 2 && /price again/.test(await noteNow()), await noteNow());
+  await call('PUT', `/deals/${deal}/analysis`, { note: 'my own words only' });
+  be.sdb.run(`UPDATE deals SET feedback_ai = json_set(feedback_ai, '$.at', 0) WHERE id = ${deal}`);
+  reply('Any photos?');
+  const left = await call('POST', `/deals/${deal}/feedback`, {});
+  t('buyer feedback: once you edit it, your words are left alone', !left.data.changed && (await noteNow()) === 'my own words only', { left: left.data, note: await noteNow() });
+  be.env.DEEPSEEK_API_KEY = key; be.dsAnswer.text = was;
+  await call('PUT', '/settings', { deepseek_daily_cap: 100 });
+  const mk = (id, name, mine) => ({ id, name, status: 'active', available: 1, asset_type: '', smb_numbers: '', analysis: mine ? JSON.stringify(mine) : '', price: 100, arv: 1000, rehab: 0, texted: 0, replied: 0, engaged: 0 });
+  const ranked = rankDeals([mk(1, 'skipped', { skip: true }), mk(2, 'kept')], {}, now);
+  t('buyer feedback: a deal you are not promoting goes to the bottom', ranked.map((r) => r.deal.name).join() === 'kept,skipped' && ranked[1].label === 'Not promoting', ranked.map((r) => r.label));
+  await call('DELETE', `/deals/${deal}`);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H71 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
-  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js'];
+  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js', '../docs/js/dispo.js', '../docs/js/views/analysis.js'];
   const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
   const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
   t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);

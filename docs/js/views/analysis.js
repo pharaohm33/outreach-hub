@@ -1,0 +1,228 @@
+// Deal Analysis (rule H71): every live deal, best first, with its comps, listing date and notes. Everything here is for you only.
+import { get, post, put } from '../api.js';
+import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand } from '../dispo.js';
+import { $, $$, esc, toast } from '../util.js';
+
+let root, st, timer;
+
+const KINDS = ['sold', 'active', 'pending', 'built'];
+const BADGE = { Strong: 'green', Possible: 'blue', Weak: 's-negotiation', 'Long shot': 'red', Gone: 'red', 'Not promoting': '', 'Needs numbers': '' };
+
+async function load() {
+  const [deals, more] = await Promise.all([get('/deals'), get('/dispo')]);
+  st.pulls = more.comps || {};
+  st.campaigns = more.campaigns || [];
+  st.kpis = more.kpis || {};
+  st.followups = more.followups || {};
+  st.ranked = rankDeals(deals, st.pulls, Date.now(), st.kpis);
+  st.loadedAt = Date.now();
+  render();
+}
+
+const typedIn = (id) => !!root.querySelector(`.deal-row[data-id="${id}"][data-dirty]`);
+/** H73: let DeepSeek bring each deal's buyer summary up to date, one deal at a time. The server decides whether there is anything new. */
+async function summarize() {
+  if (st.busy) return;
+  st.busy = true;
+  try {
+    for (const r of st.ranked.filter((x) => !x.skip && !x.gone && st.kpis[x.deal.id]?.replied)) {
+      if (!root.isConnected || !st.alive) return;
+      if (typedIn(r.deal.id)) continue;
+      const out = await post(`/deals/${r.deal.id}/feedback`);
+      if (out.changed && !typedIn(r.deal.id)) { r.deal.analysis = out.analysis; render(); }
+    }
+  } catch { /* the summary is a bonus: the screen works without it */ } finally { st.busy = false; }
+}
+
+/** The numbers across every live deal, and when they were read. */
+function totals() {
+  const k = Object.values(st.kpis), sum = (f) => k.reduce((n, x) => n + (x[f] || 0), 0);
+  const box = (label, value) => `<div class="card" style="padding:10px"><div style="font-size:20px;font-weight:700">${value}</div><div class="small muted">${label}</div></div>`;
+  return `<div class="grid cols-4" style="margin-bottom:6px">${box('texted', sum('texted').toLocaleString('en-US'))}${box('replied', `${sum('replied').toLocaleString('en-US')} <span class="small muted">+${sum('replied_24h')} today</span>`)}${box('interested', `${sum('interested')} <span class="small muted">${sum('hot_walkthrough_or_offer')} ⭐</span>`)}${box('texts waiting', sum('texts_waiting').toLocaleString('en-US'))}</div>
+    <div class="small muted" style="margin-bottom:12px">Updated ${new Date(st.loadedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}. It updates itself when a new text comes in. Spent on texts to these deals: about $${sum('cost').toFixed(2)}.</div>`;
+}
+
+function kpiLine(r) {
+  const k = st.kpis[r.deal.id];
+  if (!k) return '';
+  if (!k.texted) return `<div class="small" style="margin-top:4px">${k.buyers} buyer${k.buyers === 1 ? '' : 's'}, none texted yet &middot; campaign ${k.campaign}</div>`;
+  return `<div class="small" style="margin-top:4px">Texted <strong>${k.texted}</strong> of ${k.buyers} &middot; replied <strong>${k.replied}</strong> (${k.reply_pct}%, ${k.replied_24h} today) &middot; interested <strong>${k.interested}</strong> &middot; ⭐ ${k.hot_walkthrough_or_offer} &middot; passed ${k.passed} &middot; opted out ${k.opted_out} &middot; failed ${k.failed_pct}% &middot; waiting ${k.texts_waiting} &middot; $${k.cost.toFixed(2)} &middot; day ${k.days_running} &middot; campaign ${k.campaign}</div>`;
+}
+
+/** Not promoting a deal only moves it down this list. If texts would still go out for it, say so and offer to switch them off. */
+function stillSending(r) {
+  const k = st.kpis[r.deal.id], f = st.followups[r.deal.id] || {};
+  if (!r.skip) return '';
+  const fu = f.mode && f.mode !== 'off' && f.waiting;
+  if (!k?.texts_waiting && !fu) return '';
+  return `<div class="alert" style="margin-top:6px">Texts can still go out for this deal: ${[k?.texts_waiting ? `${k.texts_waiting} waiting in a campaign (<a href="#/campaigns">pause it</a>)` : '', fu ? `follow-ups ${f.mode === 'auto' ? 'sending by themselves' : 'that ask for your OK first'} for ${f.waiting} buyer${f.waiting === 1 ? '' : 's'} <button class="btn sm" data-act="fu-off">Turn follow-ups off</button>` : ''].filter(Boolean).join(' and ')}.</div>`;
+}
+
+function compRow(c, i) {
+  const f = (name, value, width, extra = '') => `<input data-c="${name}" aria-label="${name}" value="${esc(value ?? '')}" style="width:${width};margin:0" ${extra}>`;
+  const ppsf = c.sqft && c.price ? '$' + Math.round(c.price / c.sqft) : '', ppa = c.acres && c.price ? money(c.price / c.acres) : '';
+  return `<tr data-i="${i}">
+    <td><input type="checkbox" data-c="counted" aria-label="Count this comp" ${c.excluded ? '' : 'checked'}></td>
+    <td><select data-c="kind" aria-label="kind" style="width:92px;margin:0">${KINDS.map((k) => `<option ${k === c.kind ? 'selected' : ''}>${k}</option>`).join('')}</select></td>
+    <td>${f('address', c.address, '230px')}</td>
+    <td>${f('price', c.price || '', '95px', 'inputmode="numeric"')}</td>
+    <td>${f('when', c.date_sold || c.days_on_market, '105px')}</td>
+    <td>${f('sqft', c.sqft || '', '75px', 'inputmode="numeric"')}</td>
+    <td>${f('acres', c.acres || '', '65px', 'inputmode="decimal"')}</td>
+    <td>${f('distance_mi', c.distance_mi || '', '60px', 'inputmode="decimal"')}</td>
+    <td class="small muted" style="white-space:nowrap">${[ppsf && ppsf + '/sqft', ppa && ppa + '/ac'].filter(Boolean).join('<br>')}</td>
+    <td>${f('note', c.note, '150px')}</td>
+    <td><button class="btn sm" data-act="comp-del" aria-label="Delete this comp">&times;</button></td></tr>`;
+}
+
+function detail(r) {
+  const d = r.deal, mine = mineOf(d), comps = compsOf(d, r.pull), s = compStats(comps), land = isLand(d), pull = r.pull;
+  const src = { ...d, analysis: '' }, srcWorth = worth(src, pull), srcListed = listing(src);
+  const box = (key, label, hint, type = 'text') => `<label>${label}${hint ? ` <small>${esc(hint)}</small>` : ''}<input data-k="${key}" type="${type}" value="${esc(mine[key] ?? '')}" ${type === 'text' ? 'inputmode="numeric"' : ''}></label>`;
+  const cas = st.campaigns.filter((c) => c.deal_id === d.id);
+  const newer = mine.comps && pull && mine.comps_from && pull.pulled_at > mine.comps_from;
+  return `<div style="margin-top:12px;border-top:1px solid var(--line);padding-top:12px">
+    <div class="small" style="margin-bottom:8px">${r.why.map(esc).join('<br>')}${r.yours ? `<br><strong>You set the score to ${r.score}</strong> (worked out: ${r.auto}).` : ''}</div>
+    <label>Notes <small>Only you see these. DeepSeek adds a buyer summary here; change or delete anything.</small><textarea data-k="note" rows="8">${esc(mine.note || '')}</textarea></label>
+    <div class="row" style="gap:8px;margin-bottom:12px;flex-wrap:wrap"><label class="inline small" style="margin:0"><input type="checkbox" data-k="skip" ${mine.skip ? 'checked' : ''}> I am not promoting this one</label><span class="spacer"></span><button class="btn sm" data-act="summary">Update buyer summary</button><button class="btn sm primary" data-act="save">Save</button></div>
+    <h3 style="margin:0 0 6px">Your numbers <span class="muted small">leave a box empty to use the source</span></h3>
+    <div class="field-row">${box('price', 'Asking price', d.price ? `Source: ${money(d.price)}` : '')}${box('value', land ? 'Land value' : 'After-repair value (ARV)', srcWorth.value ? `Without your edit: ${money(srcWorth.value)} (${srcWorth.from})${d.arv && !land ? `. Poster says ${money(d.arv)}` : ''}` : '')}${box('rehab', 'Rehab', d.rehab ? `Source: ${money(d.rehab)}` : '')}</div>
+    <div class="field-row">${box('listed_on', 'Listed on', srcListed.at ? `Source: ${shortDate(srcListed.at)}` : '', 'date')}${box('closes_on', 'Closing / offer date', d.offer_deadline ? `Source: ${d.offer_deadline}` : '', 'date')}${box('score', 'My score, 0 to 100', `Worked out: ${r.auto}`)}</div>
+    <div class="small muted" style="margin-bottom:8px">${esc(r.listed.how)}</div>
+    <h3 style="margin:12px 0 4px">Comps</h3>
+    <div class="small muted" style="margin-bottom:6px">${pull ? `Pulled ${esc(pull.pulled_at.slice(0, 10))} by ${pull.engine === 'google' ? 'Google AI' : 'DeepSeek'} (AI research: check a comp before you rely on it).` : 'No comps pulled for this deal yet. You can add your own below.'}
+      ${mine.comps ? ' <strong>This is your edited list.</strong>' : ''}${newer ? ' <strong>A newer pull is in.</strong>' : ''}
+      ${comps.length ? `<br>${s.sold} sold${s.price ? `, middle price ${money(s.price)} (${money(s.low)} to ${money(s.high)})` : ''}${s.ppsf ? `, $${Math.round(s.ppsf)}/sqft` : ''}${s.ppa && land ? `, ${money(s.ppa)}/acre` : ''} &middot; ${s.active} active or pending` : ''}</div>
+    <div style="overflow-x:auto"><table class="comps"><thead><tr><th>Count</th><th>Kind</th><th>Address</th><th>Price</th><th>Sold date / days on market</th><th>Sqft</th><th>Acres</th><th>Miles</th><th></th><th>Note</th><th></th></tr></thead>
+      <tbody>${comps.map(compRow).join('')}</tbody></table></div>
+    <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn sm" data-act="comp-add">Add a comp</button>${mine.comps && pull ? '<button class="btn sm" data-act="comp-reset">Use the pulled comps again</button>' : ''}<span class="spacer"></span><a class="btn sm" href="#/deals?d=${d.id}">Open the deal</a><button class="btn sm primary" data-act="save">Save</button></div>
+    <h3 style="margin:14px 0 6px">Campaign notes</h3>
+    ${cas.length ? cas.map((c) => `<label>${esc(c.name)} <small>${esc(c.status)}</small><textarea data-ca="${c.id}" rows="2" placeholder="Internal notes on this campaign">${esc(c.notes || '')}</textarea></label><button class="btn sm" data-act="note-save" data-ca="${c.id}" style="margin-bottom:10px">Save note</button>`).join('') : '<div class="small muted">No campaign for this deal yet.</div>'}
+  </div>`;
+}
+
+function card(r, i) {
+  const d = r.deal, open = st.open.has(d.id), comps = compsOf(d, r.pull), mine = mineOf(d);
+  return `<div class="card deal-row" data-id="${d.id}" style="margin-bottom:12px">
+    <div class="row" style="gap:8px;flex-wrap:wrap"><strong><span class="rank">#${i + 1}</span> ${esc(d.name)}</strong><span class="badge ${BADGE[r.label]}">${esc(r.label)}${r.skip || r.gone ? '' : ` &middot; ${r.score}${r.yours ? ' (yours)' : ''}`}</span><span class="spacer"></span>
+      <button class="btn sm" data-act="toggle" aria-expanded="${open}">${open ? 'Close' : 'Numbers, comps and notes'}</button></div>
+    <div class="small" style="margin-top:6px">Ask <strong>${money(r.price) || '?'}</strong> &middot; Worth <strong>${money(r.value) || '?'}</strong>${r.from ? ` <span class="muted">(${esc(r.from)})</span>` : ''}${r.rehab ? ` &middot; Rehab ${money(r.rehab)}` : ''}${r.room !== null ? ` &middot; Room <strong>${Math.round(r.room * 100)}%</strong>` : ''}</div>
+    <div class="small muted" style="margin-top:2px">${r.listed.days === null ? 'Listing date unknown' : `Listed about ${shortDate(r.listed.at)} (${r.listed.days} day${r.listed.days === 1 ? '' : 's'})`} &middot; ${d.engaged || 0} interested, ${d.texted || 0} texted &middot; ${comps.length} comp${comps.length === 1 ? '' : 's'}${r.pull ? `, pulled ${esc(r.pull.pulled_at.slice(0, 10))}` : ''}${r.closes ? ` &middot; closes / offers ${esc(r.closes)}` : ''}</div>
+    ${r.flags.length ? `<div class="small" style="margin-top:4px">⚠️ ${r.flags.map(esc).join(' &middot; ')}</div>` : ''}
+    ${kpiLine(r)}
+    ${stillSending(r)}
+    ${mine.note && !open ? `<div class="small" style="margin-top:6px;white-space:pre-line;max-height:8.5em;overflow:hidden">📝 ${esc(mine.note)}</div>` : ''}
+    ${open ? detail(r) : ''}</div>`;
+}
+
+function render() {
+  // a card with something typed but not saved is kept as it is, so saving another deal never throws it away
+  const typed = $$('.deal-row[data-dirty]', root);
+  $('#body', root).innerHTML = totals() + (st.ranked.length ? st.ranked.map(card).join('') : '<div class="card empty">No live deals.</div>');
+  for (const el of typed) {
+    const now = root.querySelector(`.deal-row[data-id="${el.dataset.id}"]`);
+    if (now) { el.querySelector('.rank').textContent = now.querySelector('.rank').textContent; now.replaceWith(el); }
+  }
+}
+
+/** The comp rows as they stand on screen, over the ones they came from (so fields that are not shown are kept). */
+function readComps(el, from) {
+  return $$('table.comps tbody tr', el).map((tr) => {
+    const v = (n) => tr.querySelector(`[data-c="${n}"]`).value.trim(), old = from[Number(tr.dataset.i)] || {}, kind = v('kind');
+    const when = v('when'), past = kind === 'sold' || kind === 'built';
+    return { ...old, kind, address: v('address'), price: v('price'), date_sold: past ? when : '', days_on_market: past ? '' : when,
+      sqft: v('sqft'), acres: v('acres'), distance_mi: v('distance_mi'), note: v('note'), excluded: !tr.querySelector('[data-c="counted"]').checked };
+  }).filter((c) => c.address || c.price);
+}
+
+async function onClick(e) {
+  const b = e.target.closest('[data-act]');
+  if (!b) return;
+  const el = b.closest('.deal-row'), id = Number(el?.dataset.id), r = st.ranked.find((x) => x.deal.id === id), act = b.dataset.act;
+  try {
+    if (act === 'toggle') {
+      if (el.dataset.dirty && st.open.has(id)) return toast('Press Save first, so what you typed is kept.', 'error');
+      if (!st.open.delete(id)) st.open.add(id);
+      el.outerHTML = card(r, st.ranked.indexOf(r));
+      return;
+    }
+    if (act === 'comp-add') {
+      $('table.comps tbody', el).insertAdjacentHTML('beforeend', compRow({ kind: 'sold' }, -1));
+      el.dataset.comps = el.dataset.dirty = 'changed';
+      return;
+    }
+    if (act === 'comp-del') { b.closest('tr').remove(); el.dataset.comps = el.dataset.dirty = 'changed'; return; }
+    if (act === 'comp-reset') { await put(`/deals/${id}/analysis`, { comps: null }); delete el.dataset.dirty; toast('Back to the pulled comps', 'success'); await load(); return; }
+    if (act === 'summary') {
+      if (el.dataset.dirty) return toast('Press Save first, so what you typed is kept.', 'error');
+      b.disabled = true;
+      const out = await post(`/deals/${id}/feedback`, { force: true });
+      if (!out.changed) { b.disabled = false; return toast(out.why, 'error'); }
+      toast('Summary updated', 'success');
+      await load();
+      return;
+    }
+    if (act === 'fu-off') {
+      await put(`/deals/${id}/nudges`, { mode: 'off' });
+      toast('Follow-ups are off for this deal', 'success');
+      await load();
+      return;
+    }
+    if (act === 'refresh') { await load(); summarize(); return; }
+    if (act === 'note-save') {
+      await put(`/campaigns/${b.dataset.ca}/notes`, { notes: el.querySelector(`textarea[data-ca="${b.dataset.ca}"]`).value });
+      const ca = st.campaigns.find((c) => c.id === Number(b.dataset.ca));
+      if (ca) ca.notes = el.querySelector(`textarea[data-ca="${b.dataset.ca}"]`).value;
+      toast('Note saved', 'success');
+      return;
+    }
+    if (act === 'save') {
+      const changed = (x) => (x.type === 'checkbox' ? x.checked !== x.defaultChecked : x.value !== x.defaultValue);
+      const body = Object.fromEntries($$('[data-k]', el).filter(changed).map((x) => [x.dataset.k, x.type === 'checkbox' ? x.checked : x.value.trim()]));
+      if (el.dataset.comps === 'changed') { body.comps = readComps(el, compsOf(r.deal, r.pull)); body.comps_from = r.pull?.pulled_at || ''; }
+      // campaign notes typed but not saved yet go along, so Save never throws them away
+      for (const t of $$('textarea[data-ca]', el)) {
+        const ca = st.campaigns.find((c) => c.id === Number(t.dataset.ca));
+        if (ca && t.value !== (ca.notes || '')) await put(`/campaigns/${ca.id}/notes`, { notes: t.value });
+      }
+      await put(`/deals/${id}/analysis`, body);
+      delete el.dataset.dirty;
+      toast('Saved', 'success');
+      await load();
+    }
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+export default {
+  async mount(r) {
+    root = r;
+    st = { ranked: [], pulls: {}, campaigns: [], kpis: {}, followups: {}, open: new Set(), alive: true, seen: null };
+    root.innerHTML = `<div class="page-head"><div><h1>Deal Analysis</h1><div class="sub">Live deals, best chance to close first. Only you see this.</div></div><button class="btn" data-act="refresh">Refresh</button></div>
+      <details style="margin-bottom:12px"><summary class="small muted">How the order is worked out</summary><div class="small" style="margin-top:6px">Each deal gets a score out of 100.
+        <br><strong>Price room, up to 60:</strong> how far price plus rehab sits under what it is worth. Full marks at 35% under (land: 40%). Half marks if the only value is the poster's ARV.
+        <br><strong>Buyer interest, up to 30:</strong> 2 for each interested buyer (up to 20), plus up to 10 for the share who replied (full at 15%).
+        <br><strong>Freshness, up to 10:</strong> listed 14 days or less gets 10, then 7, 4 and 1.
+        <br>65 and up is Strong, 45 Possible, 25 Weak, under 25 Long shot. A deal you tick as not promoting goes to the bottom. It is a guide, not a promise. Type your own score on a deal to move it.</div></details>
+      <div id="body"><div class="card empty">Loading&hellip;</div></div>`;
+    root.onclick = onClick;
+    root.oninput = root.onchange = (e) => {
+      const el = e.target.closest('.deal-row');
+      if (!el) return;
+      el.dataset.dirty = 'changed';
+      if (e.target.matches('[data-c]')) el.dataset.comps = 'changed';
+    };
+    await load();
+    summarize();
+    // live: a tiny check every 30 seconds; the numbers are read again only when a new text is in, at most once a minute, and never while you are typing
+    timer = setInterval(async () => {
+      if (document.hidden || root.querySelector('input:focus, textarea:focus, select:focus')) return;
+      const p = await get('/pulse').catch(() => null);
+      if (!p || !st.alive) return;
+      const fresh = st.seen !== null && p.msg_max !== st.seen;
+      if (st.seen === null || (fresh && Date.now() - st.loadedAt > 60000)) st.seen = p.msg_max;
+      else return;
+      if (fresh) { await load().catch(() => {}); summarize(); }
+    }, 30000);
+  },
+  unmount() { clearInterval(timer); st.alive = false; root.onclick = root.oninput = root.onchange = null; },
+};

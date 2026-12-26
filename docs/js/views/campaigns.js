@@ -214,12 +214,14 @@ async function loadList(force = false) {
   const all = await get('/campaigns');
   const el = $('#list', root);
   if (!el) return;
-  if (!force && el.querySelector('.sched-panel:not([hidden])')) { clearTimeout(timer); timer = setTimeout(() => loadList().catch(() => {}), 10000); return; }   // do not redraw under a start time you are typing
+  if (!force && (el.querySelector('.sched-panel:not([hidden])') || document.activeElement?.matches('.cnote'))) { clearTimeout(timer); timer = setTimeout(() => loadList().catch(() => {}), 10000); return; }   // do not redraw under a start time you are typing
   const counts = Object.fromEntries(GROUPS.map(([k]) => [k, k === 'all' ? all.length : all.filter((c) => groupOf(c) === k).length]));
   if (campFilter !== 'all' && !counts[campFilter]) campFilter = 'all';
   const list = (campFilter === 'all' ? all : all.filter((c) => groupOf(c) === campFilter))
     .slice().sort((a, b) => (campFilter === 'all' ? GROUP_RANK[groupOf(a)] - GROUP_RANK[groupOf(b)] : 0) || (groupOf(a) === 'scheduled' && groupOf(b) === 'scheduled' ? a.start_at - b.start_at : b.id - a.id));
   const bar = `<div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:12px" id="camp-filters">${GROUPS.map(([k, l]) => `<button class="btn sm${campFilter === k ? ' primary' : ''}" data-act="filter" data-f="${k}"${k !== 'all' && !counts[k] ? ' disabled' : ''}>${l} (${counts[k]})</button>`).join('')}</div>`;
+  const openNotes = new Set([...el.querySelectorAll('details[data-note][open]')].map((x) => x.dataset.note));
+  const typedNotes = [...el.querySelectorAll('.cnote[data-dirty]')].map((x) => [x.dataset.id, x.value]);   // typed but not saved: put back after the redraw
   const openNudges = new Set([...el.querySelectorAll('details[data-nudge-deal][open]')].map((x) => x.dataset.nudgeDeal)), shownDeals = new Set();
   el.innerHTML = bar + (list.length ? list.map((c) => {
     const pct = (n) => (c.total ? (n / c.total) * 100 : 0);
@@ -238,10 +240,12 @@ async function loadList(force = false) {
         ${c.status === 'running' || c.status === 'paused' ? `<button class="btn sm danger" data-act="cancel" data-id="${c.id}">Cancel</button>` : ''}</div>
       ${c.status === 'running' || c.status === 'paused' ? `<div class="sched-panel row" data-sched="${c.id}" hidden style="gap:8px;flex-wrap:wrap;margin-top:8px;padding:8px 10px;background:var(--panel-2);border-radius:6px"><label style="margin:0">Start sending at <input type="datetime-local" class="sched-at" value="${c.start_at > 0 ? localInput(c.start_at) : ''}" min="${localInput(Date.now() + 120000)}"></label><span class="muted small">your time; the deal's own texting hours still apply${c.status === 'running' ? '. Scheduling pauses this running campaign until then' : ''}</span><span class="spacer"></span><button class="btn sm primary" data-act="sched-save" data-id="${c.id}">Save</button>${c.start_at > 0 ? `<button class="btn sm" data-act="sched-clear" data-id="${c.id}">Clear schedule</button>` : ''}<button class="btn sm" data-act="sched-open" data-id="${c.id}">Close</button></div>` : ''}
       ${c.touch ? `<div class="small" style="margin-top:10px;padding:8px 10px;border-left:3px solid var(--accent, #7c8cf8);background:var(--panel-2);border-radius:6px"><div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:8px;padding:10px 12px;border-radius:8px;border:2px solid ${c.touch.mode === 'off' ? '#f59e0b' : '#22c55e'};background:${c.touch.mode === 'off' ? 'rgba(245,158,11,.16)' : 'rgba(34,197,94,.16)'}"><div style="flex:1;min-width:150px"><div style="font-size:15px;font-weight:700">${c.touch.mode === 'off' ? '\u23F8 Touch-point follow-ups are OFF' : '\u2705 Touch-point follow-ups are ON'}</div><div class="muted small">${c.touch.mode === 'off' ? 'Nothing goes out. Waiting buyers are paused.' : c.touch.mode === 'auto' ? 'They send by themselves.' : 'Each one asks you in Telegram first.'}</div></div><button class="btn ${c.touch.mode === 'off' ? 'primary' : ''}" data-act="touch-toggle" data-deal="${c.deal_id}" data-mode="${c.touch.mode}">${c.touch.mode === 'off' ? 'Turn ON' : 'Turn OFF'}</button></div><strong>Follow-ups sent: ${c.touch.sent}</strong><span class="muted"> &middot; ${c.touch.delivered} delivered &middot; ${c.touch.waiting} waiting to go out &middot; ${c.touch.failed} failed &middot; ${c.touch.on_schedule} buyer${c.touch.on_schedule === 1 ? '' : 's'} on the schedule${c.touch.needs_ok ? ` &middot; <strong>${c.touch.needs_ok} need${c.touch.needs_ok === 1 ? 's' : ''} your OK</strong>` : ''}</span><div class="muted small">Separate from the ${c.total} above: these are the touch-point texts to interested buyers who went quiet.</div></div>` : ''}
+      <details data-note="${c.id}" ${openNotes.has(String(c.id)) ? 'open' : ''} style="margin-top:8px"><summary class="small ${c.notes ? '' : 'muted'}">${c.notes ? `📝 ${esc(c.notes.length > 90 ? c.notes.slice(0, 90) + '…' : c.notes)}` : 'Internal notes'}</summary><textarea class="cnote" data-id="${c.id}" rows="3" aria-label="Internal notes on this campaign" placeholder="Only you see this. It is never texted." style="margin-top:6px">${esc(c.notes || '')}</textarea><button class="btn sm" data-act="note-save" data-id="${c.id}">Save note</button></details>
       <details style="margin-top:8px"><summary class="small muted">Message</summary><div class="bubble-preview" style="margin-top:6px">${esc(c.body)}</div></details>
       ${c.deal_id && !shownDeals.has(c.deal_id) && shownDeals.add(c.deal_id) ? `<details data-nudge-deal="${c.deal_id}" ${openNudges.has(String(c.deal_id)) ? 'open' : ''} style="margin-top:8px"><summary class="small muted">Touch-point follow-ups for interested buyers</summary><div class="nudge-slot" style="margin-top:6px"></div></details>` : ''}
     </div>`;
   }).join('') : '<div class="card empty">' + (all.length ? 'No campaigns in this group.' : 'No campaigns yet.') + '</div>');
+  for (const [id, text] of typedNotes) { const t = el.querySelector(`.cnote[data-id="${id}"]`); if (t) { t.value = text; t.dataset.dirty = '1'; } }
   for (const d of el.querySelectorAll('details[data-nudge-deal]')) {
     const slot = d.querySelector('.nudge-slot'), mount = () => { if (!slot.dataset.on) { slot.dataset.on = '1'; mountNudges(slot, Number(d.dataset.nudgeDeal)); } };
     if (d.open) mount(); else d.addEventListener('toggle', () => { if (d.open) mount(); });
@@ -412,6 +416,12 @@ export default {
           await put(`/deals/${b.dataset.deal}/nudges`, { mode: turnOn ? on : 'off' });
           toast(turnOn ? 'Touch-point follow-ups are on' : 'Touch-point follow-ups are off (waiting ones are paused)', 'success');
           await loadList(true);
+        } else if (act === 'note-save') {
+          const box = root.querySelector(`.cnote[data-id="${b.dataset.id}"]`);
+          await put(`/campaigns/${b.dataset.id}/notes`, { notes: box.value });
+          delete box.dataset.dirty;
+          toast('Note saved', 'success');
+          await loadList(true);
         } else if (act === 'settings') {
           await openSettings(Number(b.dataset.id));
         } else if (['pause', 'resume', 'cancel'].includes(act)) {
@@ -438,7 +448,7 @@ export default {
       sel.value = ready.some((d) => String(d.id) === String(cur)) ? cur : '';
     };
     fillDeals(String(params?.get?.('deal') || ''));
-    root.oninput = (e) => { if (['body', 'footer', 'drip', 'drip-s', 'reply-body'].includes(e.target.id)) later(); };
+    root.oninput = (e) => { if (e.target.matches('.cnote')) e.target.dataset.dirty = '1'; if (['body', 'footer', 'drip', 'drip-s', 'reply-body'].includes(e.target.id)) later(); };
     root.onchange = async (e) => {
       if (e.target.id === 'sender' || e.target.id === 'company') {
         try { await put('/settings', { sender_name: $('#sender', root).value.trim(), company_name: $('#company', root).value.trim() }); s.sender_name = $('#sender', root).value.trim(); s.company_name = $('#company', root).value.trim(); later(); } catch (x) { toast(x.message, 'error'); }
