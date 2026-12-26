@@ -2652,6 +2652,29 @@ try {
     const now = (await call('GET', `/campaigns/${pub}/settings`)).data.campaign;
     t('template on a published campaign: saving the follow-up keeps it paused and sends nothing', put.status === 200 && now.status === 'paused' && now.reply_mode === 'manual' && now.reply_body === 'Thanks {{first_name}}! Saved template.' && texts() === had, { put: put.data, now });
   }
+  // H76: a cancelled deal remembers when and why
+  {
+    const key = be.env.DEEPSEEK_API_KEY, was = be.dsAnswer.text;
+    be.env.DEEPSEEK_API_KEY = 'ds-test-key'; be.dsAnswer.text = 'Likely stopped: the deal is closing. Check it is still for sale.';
+    await call('PUT', '/settings', { deepseek_daily_cap: 100000 });
+    const cd = (await call('POST', '/deals', { name: 'CX-1 (SFH)' })).data.id;
+    const add = (name) => { be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES('${name}', 'x', 'all', 'paused', 0, 60, 0, 1, ${Date.now()}, '', ${cd})`); return be.sdb.exec('SELECT max(id) FROM campaigns')[0].values[0][0]; };
+    const one = add('CX one'), before = Date.now();
+    await call('POST', `/campaigns/${one}/cancel`, {});
+    const row = async (id) => (await call('GET', '/campaigns')).data.find((c) => c.id === id).cancel;
+    const auto = await row(one);
+    t('cancel warning: cancelling a campaign records the date on the deal and DeepSeek says why', auto.at >= before && auto.by === 'deepseek' && /closing/.test(auto.why), auto);
+    const mine = (await call('PUT', `/deals/${cd}/cancel-why`, { why: 'Under contract with my buyer.' })).data.cancel;
+    const two = add('CX again'), seen = (await call('POST', '/campaigns/preview', { body: 'Hi', deal: cd })).data;
+    t('cancel warning: your own words replace the guess, keep the date, and a new campaign for the deal shows both', mine.by === 'you' && mine.at === auto.at && (await row(two)).why === 'Under contract with my buyer.' && /cancelled on .*Under contract with my buyer\. \(your words\)|cancelled on .*Under contract with my buyer\./.test(seen.warnings[0] || ''), { mine, seen: seen.warnings });
+    be.dsAnswer.text = 'Another guess.';
+    const asked = (await call('POST', `/deals/${cd}/cancel-why`, {})).data.cancel;
+    const cleared = (await call('PUT', `/deals/${cd}/cancel-why`, { clear: true })).data.cancel;
+    t('cancel warning: Ask DeepSeek writes a new one, and you can remove the warning', asked.why === 'Another guess.' && asked.at === auto.at && cleared === null && (await row(two)) === null, { asked, cleared });
+    await call('PUT', `/deals/${cd}`, { status: 'closed' });
+    t('cancel warning: closing a deal records it too', (await row(two))?.why === 'Another guess.', await row(two));
+    be.env.DEEPSEEK_API_KEY = key; be.dsAnswer.text = was;
+  }
   // H73: live numbers and the buyer summary
   const bid = (await call('POST', '/contacts', { phone: '+14155550988', first_name: 'Fay' })).data.id;
   be.sdb.run(`INSERT INTO deal_buyers(deal_id, contact_id, added_at) VALUES(${deal}, ${bid}, ${Date.now()})`);

@@ -230,6 +230,19 @@ function estimateLine(c) {
   else text = `Should finish about <strong>${on(e.finish_at)}</strong> (your time) &middot; ${money}`;
   return `<div class="small" style="margin-bottom:6px" title="Rough. Buyers who reply get no more follow-ups, so it often ends sooner and costs less. Replies and touch-point texts are not counted.">\u{1F3C1} ${text}</div>`;
 }
+/** H76: this deal was cancelled before: the date, and why (your words, or DeepSeek's guess you can rewrite). */
+const cancelDay = (at) => new Date(at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' });
+function cancelBox(c, firstOfDeal) {
+  const x = c.cancel, again = x && c.created_at > x.at;
+  if (!x || !(firstOfDeal || again)) return '';
+  return `<div class="alert" style="margin-bottom:8px">\u26A0\uFE0F <strong>Deal cancelled ${esc(cancelDay(x.at))}</strong>${again ? ' &middot; this campaign was made after that' : ''}<br>Why: ${x.why ? `${esc(x.why)} <span class="muted small">(${x.by === 'you' ? 'your words' : 'DeepSeek\u2019s guess'})</span>` : '<span class="muted">not written yet</span>'}
+    <div class="row" style="gap:6px;margin-top:6px"><button class="btn sm" data-act="why-edit" data-deal="${c.deal_id}" data-why="${esc(x.why || '')}">Write it myself</button><button class="btn sm" data-act="why-ai" data-deal="${c.deal_id}">Ask DeepSeek</button></div></div>`;
+}
+function editWhy(dealId, why) {
+  const save = async (m, body) => { try { await put(`/deals/${dealId}/cancel-why`, body); await loadList(true); } catch (err) { toast(err.message, 'error'); return false; } };
+  modal({ title: 'Why this deal was cancelled', body: `<label>Reason <textarea id="why-text" rows="4" maxlength="500">${esc(why)}</textarea></label>`,
+    actions: [{ label: 'Save', kind: 'primary', onClick: (m) => save(m, { why: m.$('#why-text').value }) }, { label: 'Remove the warning', onClick: (m) => save(m, { clear: true }) }, { label: 'Close' }] });
+}
 async function loadList(force = false) {
   const all = await get('/campaigns');
   const el = $('#list', root);
@@ -242,7 +255,7 @@ async function loadList(force = false) {
   const bar = `<div class="row" style="gap:6px;flex-wrap:wrap;margin-bottom:12px" id="camp-filters">${GROUPS.map(([k, l]) => `<button class="btn sm${campFilter === k ? ' primary' : ''}" data-act="filter" data-f="${k}"${k !== 'all' && !counts[k] ? ' disabled' : ''}>${l} (${counts[k]})</button>`).join('')}</div>`;
   const openNotes = new Set([...el.querySelectorAll('details[data-note][open]')].map((x) => x.dataset.note));
   const typedNotes = [...el.querySelectorAll('.cnote[data-dirty]')].map((x) => [x.dataset.id, x.value]);   // typed but not saved: put back after the redraw
-  const openNudges = new Set([...el.querySelectorAll('details[data-nudge-deal][open]')].map((x) => x.dataset.nudgeDeal)), shownDeals = new Set();
+  const openNudges = new Set([...el.querySelectorAll('details[data-nudge-deal][open]')].map((x) => x.dataset.nudgeDeal)), shownDeals = new Set(), warned = new Set();
   el.innerHTML = bar + (list.length ? list.map((c) => {
     const pct = (n) => (c.total ? (n / c.total) * 100 : 0);
     return `<div class="card" style="margin-bottom:12px">
@@ -250,6 +263,7 @@ async function loadList(force = false) {
       ${groupOf(c) === 'scheduled' ? `<div class="small" style="margin:4px 0">\u{1F4C5} <strong>Starts ${esc(new Date(c.start_at).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }))}</strong> <span class="muted">(in ${inWords(c.start_at - Date.now())}, your time)</span></div>` : ''}
       <div class="muted small" style="margin:4px 0 8px">${c.from_number ? `From ${c.from_number === 'rotate' ? 'auto-rotate' : c.from_number === 'deal' ? "the deal's number" : c.from_number.includes(',') ? `${c.from_number.split(',').length} numbers, spread evenly` : esc(fmtPhone(c.from_number))} &middot; ` : ''}Audience: ${esc(c.audience)} &middot; ${c.drip_seconds ? `drip: 1 text every ${c.drip_seconds}s` : 'fast send'}${c.followup_count ? ` &middot; ${c.followup_count} follow-up${c.followup_count === 1 ? '' : 's'}${c.stop_on_reply ? ' (stop on reply)' : ''}` : ''}</div>
       ${c.deal_time ? `<div class="small" style="margin-bottom:6px">\u{1F552} <strong>${esc(c.deal_time.local_now)} ${esc(c.deal_time.tz_name)}</strong> where the deal is (${esc(new Date().toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }).replace(' ', '').toLowerCase())} for you)${c.deal_time.rule ? (c.deal_time.open ? ` &middot; inside texting hours (${esc(c.deal_time.window_text)})` : ` &middot; outside texting hours, texts wait until ${esc(c.deal_time.opens)} (${esc(c.deal_time.window_text)})`) : ' &middot; texting-hours rule is off'}</div>` : ''}
+      ${cancelBox(c, !warned.has(c.deal_id) && !!warned.add(c.deal_id))}
       ${estimateLine(c)}
       <div class="progress" title="${c.sent} sent, ${c.queued} queued, ${c.failed} failed"><i style="width:${pct(c.sent)}%"></i><i class="f" style="width:${pct(c.failed)}%"></i><i class="q" style="width:${pct(c.queued)}%"></i></div>
       <div class="row small muted" style="margin-top:8px"><span>${c.total} total</span><span>${c.sent} sent</span><span>${c.delivered} delivered</span><span>${c.queued} waiting</span><span>${c.failed} failed</span>${c.followup_count ? `<span>${c.followups_sent} follow-ups sent</span><span>${c.followups_waiting} scheduled</span>` : ''}<span><strong>${c.replies} replied</strong></span>
@@ -299,8 +313,9 @@ async function launch() {
   const hours = s.enforce_hours && s.timezone ? ` Sending only happens between ${s.window_start}:00 and ${s.window_end}:00 (${s.timezone}).` : '';
   const rp = replyPayload();
   const replyText = rp.reply_mode === 'manual' ? ' When someone answers, a follow-up is drafted and waits for your OK.' : rp.reply_mode === 'auto' ? ' When someone says yes, the follow-up goes out by itself.' : '';
+  const was = $('#deal', root).value && st.shown?.cancel;
   const ok = await confirmDialog('Send this campaign?',
-    `About ${n.toLocaleString()} text${n === 1 ? '' : 's'} will be queued and sent at ${pace}${startAt ? `, starting ${new Date(startAt).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} (your time); the campaign waits as Scheduled until then` : ''}.${hours} ${fuText}${replyText} You can pause or cancel any time. Only send to people who agreed to receive texts from you.`,
+    `${was ? `\u26A0\uFE0F This deal was cancelled on ${cancelDay(was.at)}${was.why ? `: ${was.why.replace(/\.+$/, '')}` : ''}. ` : ''}About ${n.toLocaleString()} text${n === 1 ? '' : 's'} will be queued and sent at ${pace}${startAt ? `, starting ${new Date(startAt).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })} (your time); the campaign waits as Scheduled until then` : ''}.${hours} ${fuText}${replyText} You can pause or cancel any time. Only send to people who agreed to receive texts from you.`,
     'Queue and send');
   if (!ok) return;
   const btn = $('[data-act=launch]', root);
@@ -436,6 +451,11 @@ export default {
           const turnOn = b.dataset.mode === 'off', on = s.nudge_default_mode && s.nudge_default_mode !== 'off' ? s.nudge_default_mode : 'manual';
           await put(`/deals/${b.dataset.deal}/nudges`, { mode: turnOn ? on : 'off' });
           toast(turnOn ? 'Touch-point follow-ups are on' : 'Touch-point follow-ups are off (waiting ones are paused)', 'success');
+          await loadList(true);
+        } else if (act === 'why-edit') {
+          editWhy(b.dataset.deal, b.dataset.why);
+        } else if (act === 'why-ai') {
+          await post(`/deals/${b.dataset.deal}/cancel-why`);
           await loadList(true);
         } else if (act === 'note-save') {
           const box = root.querySelector(`.cnote[data-id="${b.dataset.id}"]`);

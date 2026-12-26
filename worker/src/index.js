@@ -196,7 +196,7 @@ const INDEXES = [
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
 const COLUMNS = [
   ['price_asks', 'told', "TEXT NOT NULL DEFAULT ''"],   // phones already texted about this price
-  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
+  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"], ['deals', 'cancel_info', "TEXT NOT NULL DEFAULT ''"],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
   ['messages', 'send_at', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'step', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'delay_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
@@ -1653,6 +1653,53 @@ function editAnalysis(stored, patch) {
 /* H73: what buyers say about a deal, summed up by DeepSeek into that deal's notes. Only the replies go out, with addresses, codes, emails, numbers and links taken out. */
 const FEEDBACK_EVERY = 3 * 3600000, KPI_KEEP = 5 * 60000;
 const FEEDBACK_PROMPT = `You sum up what investor buyers texted back about one property a real estate wholesaler offered them. Use only their replies; do not invent. Plain English, at most 80 words, exactly three short lines starting "Interest:", "Objections:" and "Asked for:". No names, phone numbers or addresses. If the replies say little, say that.`;
+async function dealReplies(env, dealId) {
+  // replies to this deal: after our first text about it, and before any later text about a different deal
+  return (await all(env, `WITH t AS MATERIALIZED (SELECT o.contact_id, min(o.sent_at) AS at FROM campaigns ca CROSS JOIN messages o ON o.campaign_id = ca.id WHERE ca.deal_id = ?1 AND +o.direction = 'out' AND o.sent_at IS NOT NULL GROUP BY o.contact_id)
+    SELECT i.id, i.body FROM t JOIN messages i ON i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= t.at
+    WHERE NOT EXISTS (SELECT 1 FROM messages o JOIN campaigns cb ON cb.id = o.campaign_id WHERE o.contact_id = i.contact_id AND +o.direction = 'out' AND cb.deal_id != ?1 AND o.sent_at > t.at AND o.sent_at <= i.created_at)
+    ORDER BY i.id DESC LIMIT 150`, dealId)).filter((r) => !/^\W*(stop|quit|unsubscribe|end|cancel)\W*$/i.test(r.body));
+}
+/** One short DeepSeek answer as text; '' when it does not answer. The caller checks the key and the daily limit. */
+async function deepseekSay(env, system, user, max_tokens) {
+  try {
+    const r = await fetch('https://api.deepseek.com/chat/completions', {
+      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0.2, max_tokens, thinking: { type: 'disabled' }, messages: [{ role: 'system', content: system }, { role: 'user', content: user }] }),
+    });
+    const d = await r.json().catch(() => ({}));
+    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0);
+    return String(d?.choices?.[0]?.message?.content || '').trim().slice(0, 700);
+  } catch { return ''; }
+}
+
+/* ---------- H76: a cancelled deal remembers when and why ---------- */
+const CANCEL_PROMPT = `A real estate wholesaler stopped the text campaign for one property. From the campaign names and what buyers texted back, say in at most 40 words, plain English, why it was most likely stopped and what to check before campaigning it again. Do not invent. If you cannot tell, say so. No names, phone numbers or addresses.`;
+const cancelInfo = (deal) => { try { const x = JSON.parse(deal?.cancel_info || ''); return x?.at ? x : null; } catch { return null; } };
+const saveCancel = (env, dealId, info) => run(env, 'UPDATE deals SET cancel_info = ? WHERE id = ?', info ? JSON.stringify(info) : '', dealId);
+const cancelLine = (c) => `\u26A0\uFE0F A campaign for this deal was cancelled on ${new Date(c.at).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric', timeZone: 'America/New_York' })}. Why: ${c.why ? `${c.why} (${c.by === 'you' ? 'your words' : 'DeepSeek\u2019s guess'})` : 'not written yet'}. Check this before you text anyone again.`;
+/** DeepSeek's short reason. Your own words are never replaced unless you ask (force). Only campaign names and redacted buyer replies go to it, never your notes. */
+async function cancelWhy(env, dealId, force) {
+  const deal = await first(env, 'SELECT * FROM deals WHERE id = ?', dealId), info = cancelInfo(deal);
+  if (!info || (info.by === 'you' && !force) || !env.DEEPSEEK_API_KEY) return info;
+  const s = await getSettings(env), cap = Number(s.deepseek_daily_cap ?? 100);
+  if (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap) return info;
+  const names = (await all(env, 'SELECT name, status FROM campaigns WHERE deal_id = ? ORDER BY id DESC LIMIT 6', dealId)).map((c) => `${redact(c.name, deal)} (${c.status})`);
+  const replies = (await dealReplies(env, dealId)).slice(0, 60).map((x) => '- ' + redact(x.body, deal).slice(0, 200));
+  const why = (await deepseekSay(env, CANCEL_PROMPT, `${deal.asset_type || 'Property'} in ${deal.city || '?'}, ${deal.state || '?'}. Campaigns: ${names.join('; ')}.\nBuyer replies, newest first:\n${replies.join('\n') || '(none)'}`, 150)).slice(0, 500);
+  if (!why) return info;
+  // read again: you may have written your own while DeepSeek was thinking
+  const now = cancelInfo(await first(env, 'SELECT cancel_info FROM deals WHERE id = ?', dealId));
+  if (!now || (now.by === 'you' && !force)) return now;
+  const next = { at: now.at, why, by: 'deepseek' };
+  await saveCancel(env, dealId, next);
+  return next;
+}
+async function markCancelled(env, dealId) {
+  await saveCancel(env, dealId, { at: Date.now(), why: '', by: '' });
+  await cancelWhy(env, dealId).catch((e) => console.error('cancel reason:', e));
+}
+
 async function buyerFeedback(env, deal, force) {
   let prev = {}; try { prev = JSON.parse(deal.feedback_ai || '{}') || {}; } catch { prev = {}; }
   const noteOf = (row) => { try { return JSON.parse(row.analysis || '{}').note || ''; } catch { return ''; } };
@@ -1660,28 +1707,13 @@ async function buyerFeedback(env, deal, force) {
   // you rewrote or removed the summary: it stays yours until you ask for a new one
   if (!force && prev.text && !noteOf(deal).includes(prev.text)) return no('You edited the summary, so it is left alone.');
   if (!force && prev.at > Date.now() - FEEDBACK_EVERY) return no('Summed up recently.');
-  // replies to this deal: after our first text about it, and before any later text about a different deal
-  const rows = (await all(env, `WITH t AS MATERIALIZED (SELECT o.contact_id, min(o.sent_at) AS at FROM campaigns ca CROSS JOIN messages o ON o.campaign_id = ca.id WHERE ca.deal_id = ?1 AND +o.direction = 'out' AND o.sent_at IS NOT NULL GROUP BY o.contact_id)
-    SELECT i.id, i.body FROM t JOIN messages i ON i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= t.at
-    WHERE NOT EXISTS (SELECT 1 FROM messages o JOIN campaigns cb ON cb.id = o.campaign_id WHERE o.contact_id = i.contact_id AND +o.direction = 'out' AND cb.deal_id != ?1 AND o.sent_at > t.at AND o.sent_at <= i.created_at)
-    ORDER BY i.id DESC LIMIT 150`, deal.id)).filter((r) => !/^\W*(stop|quit|unsubscribe|end|cancel)\W*$/i.test(r.body));
+  const rows = await dealReplies(env, deal.id);
   if (!rows.length) return no('No replies to sum up yet.');
   if (!force && rows[0].id <= (prev.upto || 0)) return no('Nothing new since the last summary.');
   if (!env.DEEPSEEK_API_KEY) return no('DeepSeek is not set up on the Worker.');
   const s = await getSettings(env), cap = Number(s.deepseek_daily_cap ?? 100);
   if (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap) return no('DeepSeek daily limit reached. Try again tomorrow.');
-  let said = '';
-  try {
-    const r = await fetch('https://api.deepseek.com/chat/completions', {
-      method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(20000),
-      body: JSON.stringify({ model: 'deepseek-chat', temperature: 0.2, max_tokens: 300, thinking: { type: 'disabled' }, messages: [
-        { role: 'system', content: FEEDBACK_PROMPT },
-        { role: 'user', content: `${deal.asset_type || 'Property'} in ${deal.city || '?'}, ${deal.state || '?'}. Buyer replies, newest first:\n${rows.map((x) => '- ' + redact(x.body, deal).slice(0, 200)).join('\n')}` }] }),
-    });
-    const d = await r.json().catch(() => ({}));
-    if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0);
-    said = String(d?.choices?.[0]?.message?.content || '').trim().slice(0, 700);
-  } catch { said = ''; }
+  const said = await deepseekSay(env, FEEDBACK_PROMPT, `${deal.asset_type || 'Property'} in ${deal.city || '?'}, ${deal.state || '?'}. Buyer replies, newest first:\n${rows.map((x) => '- ' + redact(x.body, deal).slice(0, 200)).join('\n')}`, 300);
   if (!said) return no('DeepSeek did not answer. Try again later.');
   const day = new Date().toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: dealTz(deal) || 'America/New_York' });
   const text = `Buyers (DeepSeek, ${day}, ${rows.length} repl${rows.length === 1 ? 'y' : 'ies'}):\n${said}`;
@@ -3871,7 +3903,9 @@ const ROUTES = [
     for (const k of ['price', 'arv', 'rehab']) if (k in body) { const p = Number(String(body[k] ?? '').replace(/[$,\s]/g, '')); sets.push(`${k} = ?`); b.push(p > 0 ? p : 0); }
     if ('photos' in body) { sets.push('photos = ?'); b.push(Math.max(0, Math.min(Math.round(Number(body.photos)) || 0, 999))); }
     if ('offer_deadline' in body) { const v = String(body.offer_deadline ?? '').trim(); if (v && !/^\d{4}-\d{2}-\d{2}$/.test(v)) throw new ApiError(400, 'The offer deadline must look like 2026-12-18'); sets.push('offer_deadline = ?'); b.push(v); }
+    const closing = body.status === 'closed' && (await first(env, 'SELECT status FROM deals WHERE id = ?', Number(args[0])))?.status !== 'closed';
     if (sets.length) await run(env, `UPDATE deals SET ${sets.join(', ')} WHERE id = ?`, ...b, Number(args[0]));
+    if (closing) await markCancelled(env, Number(args[0]));
     return first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0]));
   }],
   // The follow-up schedule for interested buyers on one deal: its mode, texts, who is on it, and who would start if you turn it on.
@@ -4099,7 +4133,7 @@ const ROUTES = [
       FROM messages WHERE campaign_id IN (${ids.map(() => '?').join(',')}) GROUP BY campaign_id, step, status`, ...ids) : [];
     const count = (id, fu, ...sts) => tally.filter((t) => t.id === id && !!t.fu === fu && sts.includes(t.status)).reduce((a, t) => a + t.n, 0);
     const s = await getSettings(env);
-    const deals = new Map((await all(env, 'SELECT id, state, status, available, nudge_mode, nudge_set FROM deals')).map((d) => [d.id, d]));
+    const deals = new Map((await all(env, 'SELECT id, state, status, available, nudge_mode, nudge_set, cancel_info FROM deals')).map((d) => [d.id, d]));
     // Touch-point follow-ups, kept apart from the campaign's own numbers: shown once per deal, on its newest campaign.
     const dealIds = [...new Set(rows.map((c) => c.deal_id).filter(Boolean))];
     const tp = dealIds.length ? await all(env, `SELECT nudge_deal_id AS id, status, count(*) AS n FROM messages WHERE nudge_deal_id IN (${dealIds.map(() => '?').join(',')}) GROUP BY nudge_deal_id, status`, ...dealIds) : [];
@@ -4114,6 +4148,7 @@ const ROUTES = [
       followups_waiting: count(c.id, true, 'queued', 'sending'), followups_sent: count(c.id, true, 'sent', 'delivered'),
       deal_time: c.deal_id && deals.has(c.deal_id) ? dealTime(s, deals.get(c.deal_id)) : null,
       est: campaignEstimate(s, deals.get(c.deal_id), c, tally.filter((t) => t.id === c.id)),
+      cancel: cancelInfo(deals.get(c.deal_id)),
     }));
   }],
   ['POST', /^\/campaigns$/, async ({ env, body, origin }) => {
@@ -4199,6 +4234,14 @@ const ROUTES = [
     return { id, total };
   }],
   // The first few texts exactly as they would go out (greeting, deal words, opt-out line), and the follow-up a "yes" would get. Sends nothing.
+  ['PUT', /^\/deals\/(\d+)\/cancel-why$/, async ({ env, args, body }) => {
+    const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found'), was = cancelInfo(deal);
+    const why = String(body.why || '').trim().slice(0, 500);
+    const next = body.clear ? null : { at: Number(body.at) > 0 ? Math.round(Number(body.at)) : was?.at || Date.now(), why, by: why ? 'you' : '' };
+    await saveCancel(env, deal.id, next);
+    return { cancel: next };
+  }],
+  ['POST', /^\/deals\/(\d+)\/cancel-why$/, async ({ env, args }) => ({ cancel: await cancelWhy(env, need(await first(env, 'SELECT id FROM deals WHERE id = ?', Number(args[0])), 'Deal not found').id, true) })],
   ['POST', /^\/campaigns\/preview$/, async ({ env, body }) => {
     const s = await getSettings(env);
     let text = String(body.body || '').trim();
@@ -4206,7 +4249,8 @@ const ROUTES = [
     const { where, b } = audienceWhere({ tag: body.tag, status: body.status, deal: deal ? deal.id : undefined, allowRetext: body.allow_retext === true });
     const total = (await first(env, `SELECT count(*) AS n FROM contacts c ${where}`, ...b)).n;
     if (!text) return { total, previews: [], warnings: [], reply_preview: '' }; // just the audience size
-    const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal, s) : [];
+    const warnings = deal ? dealWarnings(text + ' ' + String(body.reply_body || ''), deal, s) : [], cancel = cancelInfo(deal);
+    if (cancel) warnings.unshift(cancelLine(cancel));
     if (deal) text = fillDeal(text, deal, s);
     text = addFooter(text, s, body.append_footer ?? s.append_footer);
     const rows = await all(env, `SELECT c.* FROM contacts c ${where} ORDER BY c.id LIMIT ?`, ...b, Math.max(1, Math.min(Number(body.limit) || 3, 10)));
@@ -4215,7 +4259,7 @@ const ROUTES = [
     const fu = String(body.reply_body || '').trim();
     const touches = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => String(f?.body || '').trim()).filter(Boolean)   // the touch points exactly as a campaign queues them (H46: no street address)
       .map((x) => mergeContact(addFooter(deal ? fillDeal(x, deal, s, 'follow', { noAddress: true }) : x, s, body.append_footer ?? s.append_footer), rows[0] || { first_name: 'Alex' }));
-    return { total, previews, warnings, touch_previews: touches, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '', schedule: deal ? dealSchedule(s, deal, total, body.drip_seconds) : null };
+    return { total, previews, warnings, cancel, touch_previews: touches, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '', schedule: deal ? dealSchedule(s, deal, total, body.drip_seconds) : null };
   }],
   /* buyer answers to deal texts: follow-ups waiting for your OK */
   ['POST', /^\/suggestions\/run$/, async ({ env, ctx }) => suggestReplies(env, ctx, 20)],
@@ -4358,6 +4402,8 @@ const ROUTES = [
         prep(env, "UPDATE messages SET status = 'cancelled' WHERE campaign_id = ? AND status = 'queued'", id),
         prep(env, "UPDATE campaigns SET status = 'cancelled', start_at = 0 WHERE id = ?", id),
       ]);
+      const ca = await first(env, 'SELECT deal_id FROM campaigns WHERE id = ?', id);
+      if (ca?.deal_id) await markCancelled(env, ca.deal_id);
     } else {
       await run(env, 'UPDATE campaigns SET status = ?, start_at = 0 WHERE id = ? AND status IN (\'running\', \'paused\')', args[1] === 'pause' ? 'paused' : 'running', id);   // pausing or resuming by hand drops a schedule
       if (args[1] === 'resume') {
