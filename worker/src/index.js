@@ -674,21 +674,18 @@ const dealCode = (d) => String(d?.name || '').split(/[\s(]/)[0].toUpperCase();
 async function dealKpis(env, s) {
   const rate = Number(s.sms_rate_est) || 0, out = [];
   for (const d of await all(env, "SELECT * FROM deals WHERE status = 'active' AND available != 0 ORDER BY id DESC")) {
-    const b = await first(env, `WITH m AS (SELECT m.* FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = ?1 AND m.direction = 'out'),
+    const b = await first(env, `WITH m AS MATERIALIZED (SELECT x.contact_id, x.status, x.sent_at, x.created_at FROM campaigns ca CROSS JOIN messages x ON x.campaign_id = ca.id WHERE ca.deal_id = ?1 AND +x.direction = 'out'),
+        s AS (SELECT sum(status IN ('sent', 'delivered', 'undelivered')) AS sent_texts, sum(status IN ('failed', 'undelivered')) AS failed_texts, sum(status IN ('queued', 'sending')) AS waiting_texts FROM m),
         t AS (SELECT contact_id, min(COALESCE(sent_at, created_at)) AS at FROM m WHERE status IN ('sent', 'delivered') GROUP BY contact_id),
-        r AS (SELECT t.contact_id FROM t WHERE EXISTS (SELECT 1 FROM messages i WHERE i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= t.at))
-      SELECT (SELECT count(*) FROM deal_buyers WHERE deal_id = ?1) AS buyers,
-        (SELECT count(*) FROM t) AS texted, (SELECT count(*) FROM r) AS replied,
-        (SELECT count(*) FROM t WHERE EXISTS (SELECT 1 FROM messages i WHERE i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= max(t.at, ?2))) AS replied_24h,
-        (SELECT count(DISTINCT x.contact_id) FROM deal_replies x JOIN campaigns cx ON cx.id = x.campaign_id WHERE cx.deal_id = ?1 AND x.status = 'declined') AS passed,
-        (SELECT count(*) FROM m WHERE status IN ('sent', 'delivered', 'undelivered')) AS sent_texts,
-        (SELECT count(*) FROM m WHERE status IN ('failed', 'undelivered')) AS failed_texts,
-        (SELECT count(*) FROM m WHERE status IN ('queued', 'sending')) AS waiting_texts,
-        (SELECT count(*) FROM r JOIN contacts c ON c.id = r.contact_id WHERE c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS interested,
-        (SELECT count(*) FROM deal_buyers x JOIN contacts c ON c.id = x.contact_id WHERE x.deal_id = ?1 AND c.starred = 1) AS hot,
-        (SELECT count(*) FROM t JOIN contacts c ON c.id = t.contact_id WHERE c.sms_opt_out = 1 OR c.dnc = 1) AS opted_out,
-        (SELECT count(*) FROM deal_buyers x WHERE x.deal_id = ?1 AND x.contact_id NOT IN (SELECT contact_id FROM m)) AS not_texted,
-        (SELECT min(at) FROM t) AS first_at`, d.id, Date.now() - 86400000);
+        r AS MATERIALIZED (SELECT t.contact_id, t.at, (SELECT max(i.created_at) FROM messages i INDEXED BY idx_messages_contact_dir WHERE i.contact_id = t.contact_id AND i.direction = 'in') AS last_in FROM t),
+        k AS (SELECT count(*) AS texted, sum(r.last_in >= r.at) AS replied, sum(r.last_in >= max(r.at, ?2)) AS replied_24h,
+          sum(r.last_in >= r.at AND c.status IN ('buyer_interested', 'negotiation', 'offer_accepted', 'under_contract', 'closed')) AS interested,
+          sum(c.sms_opt_out = 1 OR c.dnc = 1) AS opted_out, min(r.at) AS first_at FROM r LEFT JOIN contacts c ON c.id = r.contact_id),
+        q AS (SELECT count(*) AS buyers, sum(c.starred = 1) AS hot, sum(x.contact_id NOT IN (SELECT contact_id FROM m)) AS not_texted FROM deal_buyers x LEFT JOIN contacts c ON c.id = x.contact_id WHERE x.deal_id = ?1)
+      SELECT q.buyers, COALESCE(q.hot, 0) AS hot, COALESCE(q.not_texted, 0) AS not_texted, k.texted, k.first_at, COALESCE(k.replied, 0) AS replied, COALESCE(k.replied_24h, 0) AS replied_24h,
+        COALESCE(k.interested, 0) AS interested, COALESCE(k.opted_out, 0) AS opted_out, COALESCE(s.sent_texts, 0) AS sent_texts, COALESCE(s.failed_texts, 0) AS failed_texts, COALESCE(s.waiting_texts, 0) AS waiting_texts,
+        (SELECT count(DISTINCT x.contact_id) FROM deal_replies x JOIN campaigns cx ON cx.id = x.campaign_id WHERE cx.deal_id = ?1 AND x.status = 'declined') AS passed
+      FROM s, k, q`, d.id, Date.now() - 86400000);
     const camps = await all(env, 'SELECT status FROM campaigns WHERE deal_id = ?', d.id);
     const price = Number(d.price) || 0, arv = Number(d.arv) || 0;
     out.push({
@@ -1620,7 +1617,7 @@ function editAnalysis(stored, patch) {
   return out === '{}' ? '' : out;
 }
 /* H73: what buyers say about a deal, summed up by DeepSeek into that deal's notes. Only the replies go out, with addresses, codes, emails, numbers and links taken out. */
-const FEEDBACK_EVERY = 3 * 3600000;
+const FEEDBACK_EVERY = 3 * 3600000, KPI_KEEP = 5 * 60000;
 const FEEDBACK_PROMPT = `You sum up what investor buyers texted back about one property a real estate wholesaler offered them. Use only their replies; do not invent. Plain English, at most 80 words, exactly three short lines starting "Interest:", "Objections:" and "Asked for:". No names, phone numbers or addresses. If the replies say little, say that.`;
 async function buyerFeedback(env, deal, force) {
   let prev = {}; try { prev = JSON.parse(deal.feedback_ai || '{}') || {}; } catch { prev = {}; }
@@ -1630,7 +1627,7 @@ async function buyerFeedback(env, deal, force) {
   if (!force && prev.text && !noteOf(deal).includes(prev.text)) return no('You edited the summary, so it is left alone.');
   if (!force && prev.at > Date.now() - FEEDBACK_EVERY) return no('Summed up recently.');
   // replies to this deal: after our first text about it, and before any later text about a different deal
-  const rows = (await all(env, `WITH t AS (SELECT o.contact_id, min(o.sent_at) AS at FROM messages o JOIN campaigns ca ON ca.id = o.campaign_id WHERE ca.deal_id = ?1 AND o.direction = 'out' AND o.sent_at IS NOT NULL GROUP BY o.contact_id)
+  const rows = (await all(env, `WITH t AS MATERIALIZED (SELECT o.contact_id, min(o.sent_at) AS at FROM campaigns ca CROSS JOIN messages o ON o.campaign_id = ca.id WHERE ca.deal_id = ?1 AND +o.direction = 'out' AND o.sent_at IS NOT NULL GROUP BY o.contact_id)
     SELECT i.id, i.body FROM t JOIN messages i ON i.contact_id = t.contact_id AND +i.direction = 'in' AND i.created_at >= t.at
     WHERE NOT EXISTS (SELECT 1 FROM messages o JOIN campaigns cb ON cb.id = o.campaign_id WHERE o.contact_id = i.contact_id AND +o.direction = 'out' AND cb.deal_id != ?1 AND o.sent_at > t.at AND o.sent_at <= i.created_at)
     ORDER BY i.id DESC LIMIT 150`, deal.id)).filter((r) => !/^\W*(stop|quit|unsubscribe|end|cancel)\W*$/i.test(r.body));
@@ -3926,14 +3923,19 @@ const ROUTES = [
     return { deal: { id: deal.id, name: deal.name }, matches: out, total: out.length };
   }],
   /* H71: the Deal Analysis screen. The latest comps of each live deal and that deal's campaigns with their notes; the deals themselves come from GET /deals. */
-  ['GET', /^\/dispo$/, async ({ env }) => {
+  ['GET', /^\/dispo$/, async ({ env, query }) => {
     const rows = await all(env, "SELECT * FROM deal_comps WHERE id IN (SELECT max(id) FROM deal_comps GROUP BY deal_id) AND deal_id IN (SELECT id FROM deals WHERE status = 'active')");
     const campaigns = await all(env, "SELECT id, deal_id, name, status, notes FROM campaigns WHERE deal_id IN (SELECT id FROM deals WHERE status = 'active') ORDER BY id DESC");
     const s = await getSettings(env);
-    const kpis = Object.fromEntries((await dealKpis(env, s)).map((k) => [k.id, k]));
+    // counting every deal reads many rows, so the answer is kept for 5 minutes (30 seconds when you press Refresh)
+    let kept = null; try { kept = JSON.parse((await first(env, "SELECT value FROM meta WHERE key = 'kpi_cache'"))?.value || 'null'); } catch { kept = null; }
+    if (!kept || Date.now() - kept.at >= (query.fresh ? 30000 : KPI_KEEP)) {
+      kept = { at: Date.now(), kpis: Object.fromEntries((await dealKpis(env, s)).map((k) => [k.id, k])) };
+      await run(env, "INSERT INTO meta(key, value) VALUES('kpi_cache', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(kept));
+    }
     const onSchedule = new Map((await all(env, "SELECT deal_id, count(*) AS n FROM deal_nudges WHERE status IN ('active', 'draft') GROUP BY deal_id")).map((r) => [r.deal_id, r.n]));
     const followups = Object.fromEntries((await all(env, "SELECT * FROM deals WHERE status = 'active'")).map((d) => [d.id, { mode: dealMode(d, s), waiting: onSchedule.get(d.id) || 0 }]));
-    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis, followups };
+    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis: kept.kpis, kpis_at: kept.at, followups };
   }],
   // your own numbers, comps, score and note on one deal: only what you send changes, and an empty value goes back to the source's
   ['PUT', /^\/deals\/(\d+)\/analysis$/, async ({ env, args, body }) => {

@@ -8,14 +8,15 @@ let root, st, timer;
 const KINDS = ['sold', 'active', 'pending', 'built'];
 const BADGE = { Strong: 'green', Possible: 'blue', Weak: 's-negotiation', 'Long shot': 'red', Gone: 'red', 'Not promoting': '', 'Needs numbers': '' };
 
-async function load() {
-  const [deals, more] = await Promise.all([get('/deals'), get('/dispo')]);
+async function load(fresh) {
+  const [deals, more] = await Promise.all([get('/deals'), get(fresh ? '/dispo?fresh=1' : '/dispo')]);
   st.pulls = more.comps || {};
   st.campaigns = more.campaigns || [];
   st.kpis = more.kpis || {};
   st.followups = more.followups || {};
   st.ranked = rankDeals(deals, st.pulls, Date.now(), st.kpis);
   st.loadedAt = Date.now();
+  st.countedAt = more.kpis_at || st.loadedAt;
   render();
 }
 
@@ -36,10 +37,10 @@ async function summarize() {
 
 /** The numbers across every live deal, and when they were read. */
 function totals() {
-  const k = Object.values(st.kpis), sum = (f) => k.reduce((n, x) => n + (x[f] || 0), 0);
+  const k = st.ranked.map((r) => st.kpis[r.deal.id]).filter(Boolean), sum = (f) => k.reduce((n, x) => n + (x[f] || 0), 0);
   const box = (label, value) => `<div class="card" style="padding:10px"><div style="font-size:20px;font-weight:700">${value}</div><div class="small muted">${label}</div></div>`;
   return `<div class="grid cols-4" style="margin-bottom:6px">${box('texted', sum('texted').toLocaleString('en-US'))}${box('replied', `${sum('replied').toLocaleString('en-US')} <span class="small muted">+${sum('replied_24h')} today</span>`)}${box('interested', `${sum('interested')} <span class="small muted">${sum('hot_walkthrough_or_offer')} ⭐</span>`)}${box('texts waiting', sum('texts_waiting').toLocaleString('en-US'))}</div>
-    <div class="small muted" style="margin-bottom:12px">Updated ${new Date(st.loadedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}. It updates itself when a new text comes in. Spent on texts to these deals: about $${sum('cost').toFixed(2)}.</div>`;
+    <div class="small muted" style="margin-bottom:12px">Counted at ${new Date(st.countedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })}. It updates itself when a new text comes in, at most every 5 minutes; Refresh counts again now. Spent on texts to these deals: about $${sum('cost').toFixed(2)}.</div>`;
 }
 
 function kpiLine(r) {
@@ -168,7 +169,7 @@ async function onClick(e) {
       await load();
       return;
     }
-    if (act === 'refresh') { await load(); summarize(); return; }
+    if (act === 'refresh') { await load(true); summarize(); return; }
     if (act === 'note-save') {
       await put(`/campaigns/${b.dataset.ca}/notes`, { notes: el.querySelector(`textarea[data-ca="${b.dataset.ca}"]`).value });
       const ca = st.campaigns.find((c) => c.id === Number(b.dataset.ca));
@@ -219,7 +220,7 @@ export default {
       const p = await get('/pulse').catch(() => null);
       if (!p || !st.alive) return;
       const fresh = st.seen !== null && p.msg_max !== st.seen;
-      if (st.seen === null || (fresh && Date.now() - st.loadedAt > 60000)) st.seen = p.msg_max;
+      if (st.seen === null || (fresh && Date.now() - st.countedAt > 300000)) st.seen = p.msg_max;
       else return;
       if (fresh) { await load().catch(() => {}); summarize(); }
     }, 30000);

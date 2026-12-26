@@ -2628,8 +2628,15 @@ try {
   be.sdb.run(`INSERT INTO messages(contact_id, campaign_id, step, direction, body, status, created_at, sent_at) VALUES(${bid}, ${camp}, 0, 'out', 'x', 'delivered', ${Date.now() - 5000}, ${Date.now() - 5000})`);
   const reply = (text) => be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at) VALUES(${bid}, 'in', ?, 'received', ${Date.now()})`, [text]);
   reply('Too high for me, code is 4455, call 415-555-0101');
+  be.sdb.run("DELETE FROM meta WHERE key = 'kpi_cache'");
   const k = (await call('GET', '/dispo')).data.kpis[deal];
   t('live numbers: the screen gets texted, replied and today’s replies for the deal', k.texted === 1 && k.replied === 1 && k.replied_24h === 1 && k.buyers === 1 && k.passed === 0, k);
+  reply('one more');
+  be.sdb.run(`INSERT INTO messages(contact_id, campaign_id, step, direction, body, status, created_at) VALUES(${bid}, ${camp}, 1, 'out', 'y', 'queued', ${Date.now()})`);
+  t('live numbers: the count is kept for 5 minutes instead of being read again on every open', (await call('GET', '/dispo')).data.kpis[deal].texts_waiting === 0 && (await call('GET', '/dispo')).data.kpis_at > 0);
+  be.sdb.run("DELETE FROM meta WHERE key = 'kpi_cache'");
+  t('live numbers: waiting and sent texts are counted', (await call('GET', '/dispo')).data.kpis[deal].texts_waiting === 1 && (await call('GET', '/dispo')).data.kpis[deal].texted === 1);
+  be.sdb.run(`DELETE FROM messages WHERE contact_id = ${bid} AND status = 'queued'`);
   const key = be.env.DEEPSEEK_API_KEY, was = be.dsAnswer.text, noteNow = async () => JSON.parse((await call('GET', '/deals')).data.find((d) => d.id === deal).analysis || '{}').note || '';
   be.env.DEEPSEEK_API_KEY = 'ds-test-key';
   be.dsAnswer.text = 'Interest: little.\nObjections: price.\nAsked for: nothing.';
