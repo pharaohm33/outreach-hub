@@ -24,7 +24,7 @@ const fmtSpan = (sec) => (sec < 90 ? `${Math.round(sec)} seconds` : sec < 5400 ?
 
 /** Everything a running or paused campaign is using right now, loaded fresh from the hub, and the parts you can change while it keeps going. */
 async function openSettings(id) {
-  const d = await get(`/campaigns/${id}/settings`);
+  const [d, snippets] = await Promise.all([get(`/campaigns/${id}/settings`), get('/snippets').catch(() => [])]);
   const c = d.campaign, g = d.global, dl = d.deal;
   const hm = (n) => `${String(Math.floor(n / 60)).padStart(2, '0')}:${String(n % 60).padStart(2, '0')}`;
   const toMin = (v) => { const [h, mi] = String(v).split(':').map(Number); return (h || 0) * 60 + (mi || 0); };
@@ -41,6 +41,8 @@ async function openSettings(id) {
       <div class="field-row"><label>When a buyer replies
           <select id="cs-mode"><option value="off" ${c.reply_mode === 'off' ? 'selected' : ''}>Do nothing</option><option value="manual" ${c.reply_mode === 'manual' ? 'selected' : ''}>Draft the follow-up for me to approve</option><option value="auto" ${c.reply_mode === 'auto' ? 'selected' : ''}>Send the follow-up by itself on a clear yes</option></select></label>
         <label>Seconds between texts <small>Drip. Re-spaces the waiting texts from now.</small><input id="cs-drip" type="number" min="0" value="${c.drip_seconds}"></label></div>
+      <label>Fill the follow-up from a template <small>Nothing is saved until you press Save changes. Read it first: a saved snippet keeps the numbers written in it.</small>
+        <select id="cs-pick"><option value="">Pick one&hellip;</option><option value="tpl">My follow-up template (numbers come from the deal)</option>${snippets.map((x, i) => `<option value="${i}">${esc(x.name)}</option>`).join('')}</select></label>
       <label>Follow-up text <small>Goes out when a buyer asks for details. It includes the full address, the deadline and the opt-out line automatically.</small>
         <textarea id="cs-reply" rows="8">${esc(c.reply_body)}</textarea></label>
       <label>Send from <small>Leave empty for your default number (${esc(g.default_from_number || 'none set')}). Or: rotate, deal, or numbers like +12525551234 separated by commas.</small><input id="cs-from" value="${esc(from)}"></label>
@@ -72,6 +74,11 @@ async function openSettings(id) {
       } catch (err) { toast(err.message, 'error'); return false; }
     } }, { label: 'Close' }],
   });
+  m.$('#cs-pick').onchange = (e) => {   // H75
+    if (!e.target.value) return;
+    m.$('#cs-reply').value = e.target.value === 'tpl' ? ctx.status.settings.deal_followup_template : snippets[e.target.value].body;
+    if (m.$('#cs-mode').value === 'off') m.$('#cs-mode').value = 'manual';   // "Do nothing" would drop the text on save: ask-first is the safe choice
+  };
 }
 
 const STATUS_BADGE = { running: 'green', paused: '', scheduled: 'blue', done: '', cancelled: 'red' };

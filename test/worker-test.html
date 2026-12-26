@@ -2644,6 +2644,14 @@ try {
     for (const [table, col] of [['messages', 'campaign_id'], ['campaigns', 'id']]) be.sdb.run(`DELETE FROM ${table} WHERE ${col} IN (${made.join(',')})`);
     be.sdb.run(`DELETE FROM deals WHERE id = ${ny}`);
   }
+  // H75: a template put on a published campaign
+  {
+    be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id) VALUES('pub', 'x', 'all', 'paused', 0, 60, 0, 1, ${Date.now()}, '', ${deal})`);
+    const pub = be.sdb.exec('SELECT max(id) FROM campaigns')[0].values[0][0], texts = () => be.sdb.exec('SELECT count(*) FROM messages')[0].values[0][0], had = texts();
+    const put = await call('PUT', `/campaigns/${pub}`, { reply_mode: 'manual', reply_body: 'Thanks {{first_name}}! Saved template.' });
+    const now = (await call('GET', `/campaigns/${pub}/settings`)).data.campaign;
+    t('template on a published campaign: saving the follow-up keeps it paused and sends nothing', put.status === 200 && now.status === 'paused' && now.reply_mode === 'manual' && now.reply_body === 'Thanks {{first_name}}! Saved template.' && texts() === had, { put: put.data, now });
+  }
   // H73: live numbers and the buyer summary
   const bid = (await call('POST', '/contacts', { phone: '+14155550988', first_name: 'Fay' })).data.id;
   be.sdb.run(`INSERT INTO deal_buyers(deal_id, contact_id, added_at) VALUES(${deal}, ${bid}, ${Date.now()})`);
