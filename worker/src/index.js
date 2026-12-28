@@ -862,7 +862,7 @@ async function takeJob(env, busy, can = []) {
   if (j.type === 'land') {
     const leads = [];
     for (const id of args.leads || []) { const l = await first(env, 'SELECT id, address, city, state, zip, county, acres, zoning, asking, value_override FROM land_leads WHERE id = ?', id); if (l) leads.push(l); }
-    return { job: { id: j.id, type: j.type, engine: args.engine, leads, deals: [] } };
+    return { job: { id: j.id, type: j.type, engine: args.engine, depth: args.depth, leads, deals: [] } };
   }
   const deals = [];
   for (const id of ids) { const d = await first(env, "SELECT id, name, city, state, asset_type, price, arv, link FROM deals WHERE id = ? AND status = 'active'", id); if (d) deals.push(d); }
@@ -4200,7 +4200,7 @@ const ROUTES = [
     for (const n of (Array.isArray(body.ids) ? body.ids : []).slice(0, 25)) if (await first(env, 'SELECT id FROM land_leads WHERE id = ?', Number(n))) ids.push(Number(n));
     if (!ids.length) throw new ApiError(400, 'Pick at least one lot.');
     if (await first(env, "SELECT 1 AS x FROM agent_jobs WHERE type = 'land' AND status IN ('queued', 'taken') AND created_at > ?", Date.now() - 6 * 3600000)) throw new ApiError(400, 'Comps are already lined up or running.');
-    await queueJob(env, 'land', 0, { leads: ids, engine: body.engine === 'deepseek' ? 'deepseek' : 'auto' });
+    await queueJob(env, 'land', 0, { leads: ids, engine: body.engine === 'deepseek' ? 'deepseek' : 'auto', depth: body.depth === 'deep' ? 'deep' : 'quick' });
     return { ok: true, lots: ids.length, panel: panelAlive(await getSettings(env)) };
   }],
   ['DELETE', /^\/land\/comps$/, async ({ env }) => ({ cancelled: (await run(env, "UPDATE agent_jobs SET status = 'failed', note = 'cancelled', done_at = ? WHERE type = 'land' AND status = 'queued'", Date.now())).meta.changes })],
@@ -4209,7 +4209,7 @@ const ROUTES = [
     const lead = need(await first(env, 'SELECT id, data, log, zoning FROM land_leads WHERE id = ?', Number(args[0])), 'Lot not found');
     let kept = {};
     try { kept = JSON.parse(lead.data || '{}'); } catch { /* replaced */ }
-    for (const k of ['comps', 'check', 'flood', 'wetlands', 'engine', 'model']) if (body[k] !== undefined && body[k] !== null) kept[k] = body[k];
+    for (const k of ['comps', 'check', 'flood', 'wetlands', 'engine', 'model', 'depth']) if (body[k] !== undefined && body[k] !== null) kept[k] = body[k];
     kept.at = Date.now();
     const json = JSON.stringify(kept);
     if (json.length > 60000) throw new ApiError(400, 'That record is too big.');

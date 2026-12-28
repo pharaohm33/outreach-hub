@@ -2787,6 +2787,8 @@ try {
   t('land offer: a hot market raises what the builder pays to 75 percent', L.analyzeLot(lot({ hot: 1 }), {}, now).resale === 30000);
   const dry = lot(); dry.data = JSON.stringify({ comps: [comp(38000), comp(40000), comp(42000)], flood: { at_point: 'not in a high-risk flood zone', nearby: 'not in a high-risk flood zone' } });
   t('land offer: a lot outside the flood zone is not flagged for flood', !L.analyzeLot(dry, {}, now).flags.some((f) => /Flood/.test(f)), L.analyzeLot(dry, {}, now).flags);
+  const big = L.analyzeLot(lot({ acres: 0.23 }, [comp(33000, 0.46), comp(32000, 0.46), comp(31000, 0.45)]), {}, now);
+  t('land offer: bigger sold lots are adjusted down by less than half, and you are told they differ in size', big.value > 22000 && big.value < 23000 && big.why.some((w) => /much bigger or smaller/.test(w)), big);
   const cut = new Date(now - 120 * 86400000).toISOString().slice(0, 10);
   t('land offer: cheap and unsold 100 days after a price cut is skipped, and without a cut date you are told to check', L.analyzeLot(lot({ asking: 27000, reduced_on: cut }), {}, now).verdict.startsWith('Skip') && L.analyzeLot(lot({ asking: 27000, dom: 130, listed_seen_at: now }), {}, now).flags.some((f) => /when the price was last cut/.test(f)));
   const odd = L.analyzeLot(lot({}, [comp(40000), comp(400000, 3), comp(90000, 0.25, { zoning: 'C-2 commercial' }), comp(20000, 0.25, { excluded: true })]), {}, now);
@@ -2810,12 +2812,17 @@ try {
   await call('POST', '/land/comps', { ids: [pine().id] });
   const old = (await call('POST', '/agent/jobs/take', { busy: false, can: ['research'] })).data.job;
   const job = (await call('POST', '/agent/jobs/take', { busy: false, can: ['research', 'land'] })).data.job;
+  t('land offer: comps are quick unless you ask for the full analysis', job?.depth === 'quick', job);
   t('land offer: only a panel that knows land gets the job, with the lot and its size', !old && job?.type === 'land' && job.leads[0].acres === 0.25 && job.leads[0].zip === '33971' && !('agent_phone' in job.leads[0]), { old, job });
   await call('POST', `/land/${pine().id}/found`, { comps: [comp(38000), comp(40000), comp(42000)], flood: { at_point: 'floodway', nearby: 'floodway' }, wetlands: { near: true, types: ['Freshwater Pond'] }, log: 'Comps: 3 sold lots kept', job_id: job.id, step: '1 of 1' });
   await call('POST', `/agent/jobs/${job.id}/done`, { ok: true, note: '1 of 1 lot done' });
   all = (await call('GET', '/land')).data.leads;
   const found = L.analyzeLot(pine(), {});
   t('land offer: comps, flood and wetlands come back onto the lot and are flagged', found.value === 40000 && found.flags.some((f) => /floodway/.test(f)) && found.flags.some((f) => /Freshwater Pond/.test(f)) && /3 sold lots kept/.test(pine().log), found);
+  await call('POST', '/land/comps', { ids: [pine().id], depth: 'deep' });
+  const deeper = (await call('POST', '/agent/jobs/take', { busy: false, can: ['land'] })).data.job;
+  await call('POST', `/agent/jobs/${deeper.id}/done`, { ok: true });
+  t('land offer: a full analysis is asked for one lot at a time when you want it', deeper.depth === 'deep' && deeper.leads.length === 1, deeper);
   const who = (await call('POST', `/land/${pine().id}/contact`)).data.contact_id;
   t('land offer: opening the chat adds the agent as a contact and sends nothing', who > 0 && texts() === before, who);
   const reach = async (tag) => (await call('POST', '/campaigns/preview', { tag })).data.total;

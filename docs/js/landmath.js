@@ -29,7 +29,8 @@ export function zoneGroup(z) {
   return '';
 }
 
-/** What the lot is worth as it is: the middle price per acre of sold lots like it (same kind of zoning, half to double the size, sold within 2 years) x its acres. */
+/** What the lot is worth as it is: sold lots like it (same kind of zoning, half to double the size, sold within 2 years), each adjusted to this lot's size, then the middle one.
+ *  A lot twice the size does not sell for twice the price, so the adjustment is the square root of the size difference (price per acre alone valued a $25,000 lot at $15,000). */
 export function landValue(lead, now = Date.now()) {
   const acres = num(lead.acres), zone = zoneGroup(lead.zoning), data = dataOf(lead), why = [];
   if (num(lead.value_override)) return { value: num(lead.value_override), grade: 'yours', used: [], why: ['Your own value'] };
@@ -40,13 +41,14 @@ export function landValue(lead, now = Date.now()) {
     return size >= 0.5 && size <= 2 && (!zone || !zoneGroup(c.zoning) || zoneGroup(c.zoning) === zone) && !(sold && now - sold > 730 * DAY);
   });
   if (!used.length) return { value: 0, grade: 'C', used, why: [all.length ? 'No sold lot is close enough in size, zoning and date' : 'No sold lots found yet'] };
-  const per = used.map((c) => num(c.price) / num(c.acres)), mid = median(per), onMap = used.filter((c) => c.verified).length;
+  const per = used.map((c) => num(c.price) * Math.sqrt(acres / num(c.acres))), mid = median(per), onMap = used.filter((c) => c.verified).length;
   const wide = Math.max(...per) > 3 * Math.min(...per);
   const grade = used.length >= 3 && onMap >= 2 && !wide ? 'A' : (used.length >= 2 && !wide ? 'B' : 'C');
-  why.push(`${used.length} sold lot${used.length === 1 ? '' : 's'} used, ${onMap} found on the map, middle ${money(mid)} per acre`);
+  why.push(`${used.length} sold lot${used.length === 1 ? '' : 's'} used, ${onMap} found on the map, adjusted to this size`);
+  if (used.every((c) => num(c.acres) > acres * 1.4) || used.every((c) => num(c.acres) < acres / 1.4)) why.push('All the sold lots are much bigger or smaller than this one, so the value is less sure');
   if (wide) why.push('The sold lots disagree a lot (more than 3 times apart)');
   if (!zone) why.push('Zoning of this lot is not confirmed');
-  return { value: Math.round(mid * acres), grade, used, why };
+  return { value: Math.round(mid), grade, used, why };
 }
 
 const roundOffer = (n) => Math.floor(n / (n < 20000 ? 100 : 500)) * (n < 20000 ? 100 : 500);

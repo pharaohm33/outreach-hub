@@ -39,7 +39,7 @@ function detail({ lead: l, a }) {
     ${a.why.length ? `<div class="small muted" style="margin:4px 0">${a.why.map(esc).join(' · ')}${d.model?.post_value ? ` · AI says a finished home here is worth about ${money(d.model.post_value)}` : ''}</div>` : ''}
     <div class="field-row">${field('asking', 'Asking price', 'inputmode="decimal"')}${field('dom', 'Days on market', 'inputmode="numeric"')}${field('reduced_on', 'Last price cut', 'type="date"')}${field('acres', 'Acres', 'inputmode="decimal"')}${field('zoning', 'Zoning')}</div>
     <div class="field-row">${field('agent_name', 'Agent name')}${field('agent_phone', 'Agent mobile')}${field('agent_email', 'Agent email')}${field('value_override', 'Your own value', 'inputmode="decimal"')}<label class="inline" style="margin-top:22px"><input type="checkbox" data-k="hot" ${Number(l.hot) ? 'checked' : ''}> Hot market</label></div>
-    <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-act="save">Save</button>${l.listing_url ? `<a class="btn sm" target="_blank" rel="noopener" href="${esc(/^https?:/i.test(l.listing_url) ? l.listing_url : '#')}">Open listing</a>` : ''}<span class="spacer"></span><button class="btn sm" data-act="remove">Remove lot</button></div>
+    <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-act="save">Save</button><button class="btn sm" data-act="deep" title="Also new-home sales and finished-home value. Costs more: for a lot under contract.">${d.depth === 'deep' ? 'Run full analysis again' : 'Full analysis'}</button>${l.listing_url ? `<a class="btn sm" target="_blank" rel="noopener" href="${esc(/^https?:/i.test(l.listing_url) ? l.listing_url : '#')}">Open listing</a>` : ''}<span class="spacer"></span><button class="btn sm" data-act="remove">Remove lot</button></div>
     ${d.comps?.length ? `<h3 style="margin:14px 0 4px">Comps <span class="muted small">untick one to leave it out</span></h3>${d.comps.filter((c) => c.kind !== 'built').map((c, i) => `<label class="inline small" style="display:flex;gap:6px;margin:2px 0"><input type="checkbox" data-comp="${d.comps.indexOf(c)}" ${c.excluded ? '' : 'checked'}> <span>${c.kind === 'sold' ? 'Sold' : 'For sale'} ${money(Number(c.price))} · ${esc(c.acres)} ac · ${esc(c.address)} ${c.distance_mi ? `· ${c.distance_mi} mi` : ''} ${c.date_sold ? `· ${esc(c.date_sold)}` : ''} ${c.zoning ? `· ${esc(c.zoning)}` : ''} ${c.note ? `<span class="muted">(${esc(c.note)})</span>` : ''}</span></label>`).join('')}` : ''}
     ${a.first ? `<h3 style="margin:14px 0 4px">Text the agent <span class="muted small">opens the inbox with the text in the box; you press Send</span></h3>
     ${TEXTS.map((t) => `<div class="card small" style="padding:8px;margin-bottom:6px;white-space:pre-wrap"><strong>${esc(t.name)}</strong>\n${esc(fillText(t.body, l, a.first))}\n<button class="btn sm" data-act="text" data-t="${t.id}">Use this one</button></div>`).join('')}
@@ -58,6 +58,7 @@ function buyerBlock({ lead: l, a }) {
   let p = {};
   try { p = JSON.parse(l.packet || '{}'); } catch { /* none yet */ }
   return `<h3 style="margin:14px 0 4px">For your buyers <span class="muted small">one private page: the lot, sold comps, map checks and your price. Your offer and the agent are never on it.</span></h3>
+    ${dataOf(l).depth === 'deep' ? '' : '<div class="small">⚠️ Run <strong>Full analysis</strong> first, so buyers get the full numbers.</div>'}
     <div class="field-row"><label>Price to buyers<input data-buyer="price" inputmode="decimal" value="${esc(p.price || packetOf(l, a).price || '')}"></label><label>Note to buyers<input data-buyer="note" value="${esc(p.note || '')}"></label><label class="inline" style="margin-top:22px"><input type="checkbox" data-buyer="address" ${p.address ? 'checked' : ''}> Show the street address</label></div>
     <div class="row" style="gap:8px;flex-wrap:wrap"><button class="btn sm primary" data-act="page">${l.share_token ? 'Update the page' : 'Make buyer link'}</button>${l.share_token ? `<a class="btn sm" target="_blank" rel="noopener" href="${esc(pageUrl(l))}">Look at it</a><button class="btn sm" data-act="copy" data-copy="${esc(`Vacant lot in ${l.city}${l.acres ? `, ${l.acres} ac` : ''}, ${money(p.price)} cash. Sold comps and details: ${pageUrl(l)}`)}">Copy text for buyers</button><button class="btn sm" data-act="page-off">Switch off</button>` : ''}</div>`;
 }
@@ -117,6 +118,11 @@ async function onClick(e) {
     toast(`Lined up ${r.lots} lot${r.lots === 1 ? '' : 's'}${r.panel ? '' : '. Open the agent panel on your Mac.'}`, 'success');
     return load();
   }
+  if (act === 'deep') {
+    await post('/land/comps', { ids: [id], depth: 'deep', engine: $('#land-engine', root).value });
+    toast('Full analysis lined up', 'success');
+    return load();
+  }
   if (act === 'cancel-comps') { await del('/land/comps'); return load(); }
   if (act === 'rules') {
     const rules = {};
@@ -165,7 +171,7 @@ export default {
       <details style="margin-bottom:12px"><summary class="small muted">Offer rules</summary><div class="card" style="margin-top:6px"><div class="field-row" style="flex-wrap:wrap" id="land-rules"></div><button class="btn sm primary" data-act="rules">Save rules</button></div></details>
       <details style="margin-bottom:12px"><summary class="small muted">Which first text works better?</summary><div class="small" id="land-scores" style="margin-top:6px"></div></details>
       <div class="card" style="margin-bottom:12px"><div class="row" style="gap:8px;flex-wrap:wrap"><select id="land-filter" aria-label="Show" style="width:auto;margin:0"></select><span class="spacer"></span>
-        <select id="land-engine" aria-label="Who answers" style="width:auto;margin:0"><option value="auto">Agent panel setting (Claude plan if on, else paid DeepSeek)</option><option value="deepseek">DeepSeek only (a few cents a lot)</option></select><button class="btn sm primary" data-act="comps">Get comps for ticked (25 at most)</button></div><div class="small muted" id="land-job" style="margin-top:8px"></div></div>
+        <select id="land-engine" aria-label="Who answers" style="width:auto;margin:0"><option value="auto">Agent panel setting (Claude plan if on, else paid DeepSeek)</option><option value="deepseek">DeepSeek only (a few cents a lot)</option></select><button class="btn sm primary" data-act="comps">Quick comps for ticked (25 at most)</button></div><div class="small muted" id="land-job" style="margin-top:8px"></div></div>
       <div id="land-body"><div class="card empty">Loading&hellip;</div></div>`;
     root.onclick = (e) => { onClick(e).catch((x) => toast(x.message, 'error')); };
     root.oninput = (e) => { const el = e.target.closest('.land-row'); if (el && e.target.matches('[data-k]')) el.dataset.dirty = '1'; };
