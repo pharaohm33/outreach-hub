@@ -2776,6 +2776,18 @@ try {
   await call('DELETE', `/deals/${deal}`);
   t('history: deleting a deal removes its history', be.sdb.exec(`SELECT count(*) FROM deal_log WHERE deal_id = ${deal}`)[0].values[0][0] === 0);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H77 ' + (e.stack || e) + '\n'; }
+// H81: asking as a share of as-is value and ARV
+try {
+  const { askShares, worth } = await import('../docs/js/dispo.js');
+  const deal = (o) => ({ id: 1, name: 'X-1 (SFH)', asset_type: 'Single Family', analysis: '', research: '', price: 60000, rehab: 30000, arv: 150000, ...o });
+  const h = askShares(deal(), { arv_used: 120000, record: { check: { grade: 'A' } } });
+  t('asking share: a house is ARV from the comps, as is = ARV minus repairs, and the poster’s ARV beside it', h.asIs === 90000 && h.arv === 120000 && h.pctAsIs === 67 && h.pctArv === 50 && h.pctPosted === 40 && !h.unsure, h);
+  const land = deal({ name: 'L-1 (Land)', asset_type: 'Land', price: 20000, rehab: 0, arv: 0 });
+  const rec = (post) => ({ arv_used: 1, record: { check: { grade: 'A' }, land: { analysis: { land_value: 40000, post_build: post } } } });
+  t('asking share: land is the lot as is and a finished home as ARV, which is left out if under the lot', askShares(land, rec(200000)).pctAsIs === 50 && askShares(land, rec(200000)).pctArv === 10 && askShares(land, rec(30000)).pctArv === null && askShares(land, rec(30000)).posted === 0);
+  const never = worth(deal(), { arv_used: 120000, record: { comps: [{ kind: 'sold', price: 1 }] } });
+  t('asking share: comps never checked on the map are not treated as confirmed', never.from === 'comps, not confirmed' && askShares(deal(), { arv_used: 120000, record: { comps: [{}] } }).unsure, never);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H81 ' + (e.stack || e) + '\n'; }
 // H79: land offers
 try {
   const L = await import('../docs/js/landmath.js');
@@ -2798,6 +2810,7 @@ try {
   const redfin = 'ADDRESS,CITY,STATE OR PROVINCE,ZIP OR POSTAL CODE,PRICE,DAYS ON MARKET,LOT SIZE,PROPERTY TYPE,URL (SEE https://www.redfin.com FOR INFO)\n5 Pine Street,Lehigh Acres,FL,33971,"30,000",41,10890,Vacant Land,https://www.redfin.com/x';
   const p = L.lotsFromCsv(propwire), r = L.lotsFromCsv(redfin);
   t('land offer: reads a Propwire export and a Redfin file, leaving out houses and owner names', p.lots.length === 1 && p.buildings === 1 && p.has.asking === false && !JSON.stringify(p.lots).includes('Smith') && r.lots[0].asking === 30000 && r.lots[0].dom === 41 && r.lots[0].acres === 0.25 && r.lots[0].listing_url.includes('redfin'), { p, r });
+  t('land offer: a New Jersey ZIP keeps its leading zero', L.lotsFromCsv('Address,City,State,Zip\n1 A St,Toms River,NJ,8753').lots[0].zip === '08753');
   const first = L.fillText(L.TEXTS[0].body, lot({ agent_name: 'Ana Diaz' }), a.first), replies = L.replyTexts(lot(), a).map((x) => x.body).join(' ');
   t('land offer: the texts name your price and street, keep the quit line and never give away value or resale', /^Hi Ana,.*\$21,000 cash for 5 Pine St,/.test(first) && /Reply "quit" to opt out\.$/.test(first) && !/28,000|40,000 is|escrow|0% down|appraised/i.test(first + replies) && replies.includes('$24,000') && replies.includes('$38,000 to $42,000'), { first, replies });
   const q = new URL(L.loiLink(lot(), a.first, { loiEmail: 'x@example.com' }, now)).searchParams;

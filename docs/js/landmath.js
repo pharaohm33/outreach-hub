@@ -159,7 +159,7 @@ export function lotsFromCsv(text) {
     if (!get('address') || !/\d|\s/.test(get('address'))) continue;
     if (num(get('building')) && !/vacant|land|lot/i.test(get('type'))) { buildings++; continue; }
     const acres = num(get('acres')) || (num(get('lot_sqft')) ? num(get('lot_sqft')) / 43560 : 0);
-    lots.push({ address: get('address'), city: get('city'), state: get('state').toUpperCase().slice(0, 2), zip: get('zip').slice(0, 5), county: get('county'), apn: get('apn'), acres: acres ? Math.round(acres * 10000) / 10000 : '', zoning: get('zoning'),
+    lots.push({ address: get('address'), city: get('city'), state: get('state').toUpperCase().slice(0, 2), zip: get('zip').replace(/^(\d{3,4})$/, (z) => z.padStart(5, '0')).slice(0, 5), county: get('county'), apn: get('apn'), acres: acres ? Math.round(acres * 10000) / 10000 : '', zoning: get('zoning'),
       asking: num(get('asking')) || '', dom: get('dom') === '' ? '' : Number(get('dom').replace(/[^\d]/g, '')), reduced_on: isoDay(get('reduced_on')), listing_url: get('listing_url'), estimated_value: num(get('estimated_value')) || '',
       agent_name: get('agent_name'), agent_phone: get('agent_phone'), agent_email: get('agent_email') });
   }

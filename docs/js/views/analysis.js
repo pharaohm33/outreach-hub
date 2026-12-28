@@ -1,6 +1,6 @@
 // Deal Analysis (rule H71): every live deal, best first, with its comps, listing date and notes. Everything here is for you only.
 import { get, post, put, del } from '../api.js';
-import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people } from '../dispo.js';
+import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares } from '../dispo.js';
 import { $, $$, esc, toast } from '../util.js';
 
 let root, st, timer;
@@ -162,12 +162,20 @@ function detail(r) {
   </div>`;
 }
 
+function shares(r) {
+  const a = askShares(r.deal, r.pull);
+  const part = (pct, of, v) => (pct === null ? '' : `<strong>${pct}%</strong> of ${of} (${money(v)})`);
+  const list = [part(a.pctAsIs, a.land ? 'as-is value' : 'as-is (ARV minus repairs)', a.asIs), part(a.pctArv, a.land ? 'ARV, a finished new home' : 'ARV', a.arv), a.posted !== a.arv ? part(a.pctPosted, 'the poster’s ARV', a.posted) : ''].filter(Boolean);
+  return list.length ? `<div class="small" style="margin-top:2px">Asking is ${list.join(' &middot; ')}${a.unsure ? ' <span class="muted">(value not confirmed)</span>' : ''}</div>` : '';
+}
+
 function card(r, i) {
   const d = r.deal, open = st.open.has(d.id), comps = compsOf(d, r.pull), mine = mineOf(d);
   return `<div class="card deal-row" data-id="${d.id}" style="margin-bottom:12px">
     <div class="row" style="gap:8px;flex-wrap:wrap"><input type="checkbox" data-pick="${d.id}" aria-label="Pick ${esc(d.name)} for research" ${st.picked.has(d.id) ? 'checked' : ''} style="width:auto"><strong><span class="rank">#${i + 1}</span> ${esc(d.name)}</strong><span class="badge ${BADGE[r.label]}">${esc(r.label)}${r.skip || r.gone ? '' : ` &middot; ${r.score}${r.yours ? ' (yours)' : ''}`}</span><span class="spacer"></span>
       <button class="btn sm" data-act="toggle" aria-expanded="${open}">${open ? 'Close' : 'Numbers, comps and notes'}</button></div>
     <div class="small" style="margin-top:6px">Ask <strong>${money(r.price) || '?'}</strong> &middot; Worth <strong>${money(r.value) || '?'}</strong>${r.from ? ` <span class="muted">(${esc(r.from)})</span>` : ''}${r.rehab ? ` &middot; Rehab ${money(r.rehab)}` : ''}${r.room !== null ? ` &middot; Room <strong>${Math.round(r.room * 100)}%</strong>` : ''}</div>
+    ${shares(r)}
     <div class="small muted" style="margin-top:2px">${r.listed.days === null ? 'Listing date unknown' : `Listed about ${shortDate(r.listed.at)} (${r.listed.days} day${r.listed.days === 1 ? '' : 's'})`} &middot; ${d.engaged || 0} interested, ${d.texted || 0} texted &middot; ${comps.length} comp${comps.length === 1 ? '' : 's'}${r.pull ? `, pulled ${esc(r.pull.pulled_at.slice(0, 10))}` : ''}${r.closes ? ` &middot; closes / offers ${esc(r.closes)}` : ''}</div>
     ${r.flags.length ? `<div class="small" style="margin-top:4px">⚠️ ${r.flags.map(esc).join(' &middot; ')}</div>` : ''}
     ${researchLines(r)}

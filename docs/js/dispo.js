@@ -80,9 +80,28 @@ export function worth(d, pull) {
   // a land record's ARV is the value AFTER building a house, so land uses the land value instead
   const pulled = land ? num(rec.adjusted?.land_value) || num(rec.land?.analysis?.land_value) : num(pull?.arv_used);
   // H77: comps that could not be confirmed on the map count like a guess
-  if (pulled) return { value: pulled, from: rec.check?.grade === 'C' && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps' };
+  const unchecked = rec.check ? rec.check.grade === 'C' : !!rec.comps?.length;   // never checked on the map counts the same as failing the check
+  if (pulled) return { value: pulled, from: unchecked && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps' };
   if (!land && num(d.arv)) return { value: num(d.arv), from: "poster's ARV" };
   return { value: 0, from: '' };
+}
+
+/** What you are asking as a share of what the property is worth today (as is) and once fixed or built (ARV), for your buyers (rule H81).
+ *  Land: as is = the lot; ARV = a finished new home on it (an AI estimate). Houses and commercial: ARV = the comps; as is = ARV minus repairs. */
+export function askShares(d, pull) {
+  const mine = mineOf(d), land = isLand(d), { value, from } = worth(d, pull), price = num(mine.price) || num(d.price), rec = pull?.record || {}, res = researchOf(d);
+  let asIs = 0, arv = 0;
+  if (land) {
+    asIs = value;
+    arv = num(rec.land?.analysis?.post_build) || num(rec.land?.model?.post_estimate);
+    if (arv <= asIs) arv = 0;                                   // a finished home worth less than the bare lot is a bad estimate: leave it out
+  } else {
+    const rehab = mine.rehab !== undefined ? num(mine.rehab) : num(d.rehab) || (res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0);
+    arv = value;
+    asIs = rehab && arv > rehab ? arv - rehab : 0;
+  }
+  const posted = land ? 0 : num(d.arv), pct = (x) => (x && price ? Math.round((price / x) * 100) : null);
+  return { land, price, asIs, arv, posted, pctAsIs: pct(asIs), pctArv: pct(arv), pctPosted: pct(posted), unsure: from === 'comps, not confirmed' || from === "poster's ARV" };
 }
 
 /** How long it has been listed, and how we know. */
