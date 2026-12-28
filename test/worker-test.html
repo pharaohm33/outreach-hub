@@ -2718,6 +2718,64 @@ try {
   t('buyer feedback: a deal you are not promoting goes to the bottom', ranked.map((r) => r.deal.name).join() === 'kept,skipped' && ranked[1].label === 'Not promoting', ranked.map((r) => r.label));
   await call('DELETE', `/deals/${deal}`);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H71 ' + (e.stack || e) + '\n'; }
+// H77 / H78: research on the deals you pick, and the dated history
+try {
+  const { scoreDeal, factors, flipperMax } = await import('../docs/js/dispo.js');
+  const now = Date.now();
+  t('research: the flipper math matches your max-offer formula', flipperMax(300000, 40000) === 192991 && flipperMax(150000, 5000) === 111087 && flipperMax(900000, 300000, true) === 380588, [flipperMax(300000, 40000), flipperMax(150000, 5000), flipperMax(900000, 300000, true)]);
+  const base = { id: 1, name: 'R-1 (SFH)', status: 'active', available: 1, asset_type: 'Single Family', smb_numbers: '', analysis: '', research: '', price: 100000, rehab: 0, arv: 0, texted: 0, replied: 0, engaged: 0 };
+  const pull = { arv_used: 200000, pulled_at: '2026-12-27', record: {} };
+  const plain = scoreDeal(base, pull, now);
+  const res = (o) => ({ ...base, research: JSON.stringify(o) });
+  const good = scoreDeal(res({ market: { population: 300000, nearby: [{ name: 'Big', population: 400000, minutes: 30 }, { name: 'Far', population: 9000000, minutes: 200 }], flood: { level: 'low', at_point: 'not in a high-risk flood zone' } }, rent: { low: 1400, high: 1600 }, rehab: { low: 20000, high: 30000 } }), pull, now);
+  const wet = factors(res({ market: { flood: { level: 'high', at_point: 'floodway' } }, risks: { level: 'low', text: 'fine' } }), 100000, 0);
+  t('research: what is unknown changes nothing, and a flood zone costs points even when the AI says low risk', factors(base, 100000, 0).length === 0 && wet.find((f) => f.name === 'Risk').points === -15 && /FEMA/.test(wet[0].text), { wet });
+  t('research: a big market and strong rent add points, far cities do not count, and repairs fill in only when the deal has none', good.rehab === 25000 && good.why.some((w) => /Market size: \+8 \(700k/.test(w)) && good.why.some((w) => /Landlord math: \+6/.test(w)) && good.why.some((w) => /Flipper math/.test(w)) && plain.rehab === 0, good.why);
+  const mineSays = factors({ ...res({ market: { flood: { level: 'low', at_point: 'not in a high-risk flood zone' } } }), analysis: JSON.stringify({ facts: { flood: 'high' } }) }, 100000, 0);
+  t('research: your own flood check replaces the map lookup', mineSays.find((f) => f.name === 'Risk').points === -15 && /your own flood check/.test(mineSays[0].text), mineSays);
+  const unsure = scoreDeal(base, { ...pull, record: { check: { grade: 'C' } } }, now);
+  t('research: comps that could not be confirmed count half', unsure.from === 'comps, not confirmed' && unsure.score < plain.score && unsure.flags.some((f) => /could not be confirmed/.test(f)), [unsure.score, plain.score]);
+
+  const deal = (await call('POST', '/deals', { name: 'RS-1 (SFH) test' })).data.id;
+  const texts = () => be.sdb.exec('SELECT count(*) FROM messages')[0].values[0][0], before = texts();
+  const read = async () => (await call('GET', '/deals')).data.find((d) => d.id === deal);
+  const lined = await call('POST', '/research', { deals: [deal, 999999], what: ['market', 'comps', 'hack'], engine: 'deepseek' });
+  const again = await call('POST', '/research', { deals: [deal], what: ['market'] });
+  t('research: only live deals and known kinds are lined up, one run at a time', lined.data.deals === 1 && again.status === 400, { lined: lined.data, again: again.data });
+  const old = (await call('POST', '/agent/jobs/take', { busy: false })).data.job;
+  const job = (await call('POST', '/agent/jobs/take', { busy: false, can: ['research'] })).data.job;
+  t('research: a panel that cannot research is never handed the job', !old && job?.type === 'research' && job.what.join() === 'market,comps' && job.engine === 'deepseek' && job.deals[0].id === deal, { old, job });
+  await call('PUT', `/deals/${deal}`, { price: 90000, arv: 200000 });
+  await call('POST', `/deals/${deal}/research`, { rent: { low: 1400, high: 1600 }, log: 'Research: rent $1,400 to $1,600.', job_id: job.id, step: '1 of 1', price: 1, arv: 1 });
+  const d = await read(), dispo = (await call('GET', '/dispo')).data;
+  t('research: results are kept beside the deal, never over its price or ARV, and nothing is texted', JSON.parse(d.research).rent.low === 1400 && d.price === 90000 && d.arv === 200000 && texts() === before && dispo.job.note === '1 of 1' && dispo.panel === true, { d: d.research, job: dispo.job });
+  await call('POST', `/agent/jobs/${job.id}/done`, { ok: true, note: 'researched 1 of 1 deals' });
+  await call('POST', '/research', { deals: [deal], what: ['market'] });
+  t('research: a job still waiting can be cancelled', (await call('DELETE', '/research')).data.cancelled === 1 && (await call('GET', '/dispo')).data.job.status === 'failed');
+  await call('POST', `/deals/${deal}/research`, { score: { score: 62, paper: 48, value: 200000, price: 90000 } });
+  await call('POST', `/deals/${deal}/research`, { score: { score: 70, paper: 55, value: 200000, price: 90000 } });
+  const kept = JSON.parse((await read()).research);
+  t('research: the first score is kept so it can be checked later', kept.first_score.paper === 48 && kept.score.paper === 55, kept);
+
+  const log = async () => (await call('GET', '/dispo')).data.log[deal] || [];
+  be.sdb.run(`UPDATE deals SET analysis = '{"note":"old words"}' WHERE id = ${deal}`);
+  await call('PUT', `/deals/${deal}/analysis`, { note: 'old words\nseller wants 5k more', facts: { beds: '4', sqft: '1,500', condition: 'needs roof', flood: 'medium', junk: 1 } });
+  let lines = await log();
+  t('history: what you save in notes is dated, and what the box already said is kept', lines.map((x) => `${x.by}:${x.text}`).sort().join('|') === 'earlier:old words|research:Research: rent $1,400 to $1,600.|you:seller wants 5k more' && lines.every((x) => x.at > 0), lines);
+  t('history: property facts you type are kept for research', JSON.stringify(JSON.parse((await read()).analysis).facts) === '{"beds":4,"sqft":1500,"condition":"needs roof","flood":"medium"}', (await read()).analysis);
+  await call('PUT', `/deals/${deal}/analysis`, { note: '' });
+  t('history: clearing the notes box removes nothing', (await log()).length === 3, await log());
+  be.sdb.run(`INSERT INTO campaigns(name, body, audience, status, total, drip_seconds, followup_count, stop_on_reply, created_at, from_number, deal_id, notes) VALUES('RS camp', 'x', 'all', 'finished', 0, 1, 0, 1, ${now}, '', ${deal}, '')`);
+  const camp = be.sdb.exec('SELECT max(id) FROM campaigns')[0].values[0][0];
+  await call('PUT', `/campaigns/${camp}/notes`, { notes: 'partner is away Friday' });
+  await call('POST', `/deals/${deal}/log`, { text: 'quick one' });
+  lines = await log();
+  t('history: campaign notes and quick notes land there too', lines.some((x) => x.text === 'Campaign "RS camp": partner is away Friday') && lines[0].text === 'quick one' && (await call('POST', `/deals/${deal}/log`, { text: ' ' })).status === 400, lines);
+  await call('DELETE', `/deals/${deal}/log/${lines[0].id}`);
+  t('history: you can remove one line', (await log()).length === 4 && !(await log()).some((x) => x.text === 'quick one'), await log());
+  await call('DELETE', `/deals/${deal}`);
+  t('history: deleting a deal removes its history', be.sdb.exec(`SELECT count(*) FROM deal_log WHERE deal_id = ${deal}`)[0].values[0][0] === 0);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H77 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

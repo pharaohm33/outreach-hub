@@ -19,6 +19,45 @@ export const isLand = (d) => /\bland\b/i.test(`${d.asset_type || ''} ${d.name ||
 /** The comps in use: your edited list when you changed one, else the latest pull's. */
 export const compsOf = (d, pull) => mineOf(d).comps || pull?.record?.comps || [];
 
+/** H77: what the browser agent researched for this deal (public records and AI estimates, each with the time it arrived). */
+export const researchOf = (d) => { try { return JSON.parse(d.research || '{}') || {}; } catch { return {}; } };
+export const researchedAt = (d) => Math.max(0, ...['market', 'comps', 'rehab', 'rent', 'risks'].map((k) => researchOf(d)[k]?.at || 0));
+export const people = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1000 ? `${Math.round(n / 1000)}k` : String(n || 0));
+
+/** The most a flip buyer can pay at the target return (your SendMySeller max-offer formula, hard money with 10% down, before your fee comes off). Not for land. */
+export function flipperMax(value, rehab, commercial = false) {
+  if (!value) return 0;
+  const ratio = rehab / value;
+  const [months, cashReturn] = commercial ? (ratio < 0.1 ? [3.5, 0.18] : ratio < 0.25 ? [9, 0.22] : [15, 0.25]) : (ratio < 0.1 ? [2.5, 0.095] : ratio < 0.25 ? [5, 0.135] : [8.5, 0.18]);
+  const roi = commercial ? cashReturn : value < 250000 ? 0.25 : value < 500000 ? 0.2 : 0.15;
+  return Math.round((value - rehab - 0.09 * value - (commercial ? 0.03 : 0.02) * value * (1 + roi)) / (1 + 0.1 * (1 + roi) + 0.12 * (months / 12)));
+}
+
+/** H77: what the research adds to or takes from a score. Unknown counts as nothing, so a deal is never marked down for not being researched. */
+export function factors(d, price, rehab) {
+  const r = researchOf(d), m = r.market || {}, out = [];
+  if (m.population) {
+    const near = (m.nearby || []).filter((p) => (p.minutes ?? p.miles * 1.5) <= 60);
+    const reach = m.population + near.reduce((n, p) => n + p.population, 0);
+    out.push({ name: 'Market size', points: reach >= 500000 ? 8 : reach >= 200000 ? 5 : reach >= 75000 ? 2 : reach >= 30000 ? -2 : -6,
+      text: `${people(reach)} people in the city and its biggest neighbours within an hour (Census 2020)` });
+  }
+  const rent = r.rent ? (r.rent.low + r.rent.high) / 2 : 0, cost = price + rehab;
+  if (rent && cost) {
+    const pct = (rent / cost) * 100;
+    out.push({ name: 'Landlord math', points: pct >= 1.2 ? 6 : pct >= 1 ? 4 : pct >= 0.8 ? 1 : pct < 0.6 ? -3 : 0,
+      text: `rent about ${money(rent)} a month is ${pct.toFixed(2)}% of price plus repairs (rent is an AI estimate; landlords like 1% or more)` });
+  }
+  const own = mineOf(d).facts?.flood, flood = own || m.flood?.level, said = r.risks?.level, worst = ['high', 'medium', 'low'].find((l) => l === flood || l === said);
+  if (worst) {
+    out.push({ name: 'Risk', points: worst === 'high' ? -15 : worst === 'medium' ? -6 : 0,
+      text: `${worst}: ${flood !== worst ? `${r.risks.text} (AI)` : own ? 'your own flood check' : m.flood.nearby && m.flood.nearby !== m.flood.at_point ? `FEMA flood map shows ${m.flood.nearby} within 200 ft of the address point (the point itself: ${m.flood.at_point})` : `FEMA flood map: ${m.flood.at_point} (checked at the street address, not the whole lot)`}` });
+  }
+  const vacant = m.neighborhood?.vacant_pct;
+  if (vacant >= 15) out.push({ name: 'Vacancy', points: -3, text: `${Math.round(vacant)}% of homes in the neighbourhood are vacant (Census)` });
+  return out;
+}
+
 /** What the comps say, counting only the ones not struck out. */
 export function compStats(comps) {
   const live = (comps || []).filter((c) => !c.excluded), sold = live.filter((c) => c.kind === 'sold');
@@ -40,7 +79,8 @@ export function worth(d, pull) {
   }
   // a land record's ARV is the value AFTER building a house, so land uses the land value instead
   const pulled = land ? num(rec.adjusted?.land_value) || num(rec.land?.analysis?.land_value) : num(pull?.arv_used);
-  if (pulled) return { value: pulled, from: 'comps' };
+  // H77: comps that could not be confirmed on the map count like a guess
+  if (pulled) return { value: pulled, from: rec.check?.grade === 'C' && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps' };
   if (!land && num(d.arv)) return { value: num(d.arv), from: "poster's ARV" };
   return { value: 0, from: '' };
 }
@@ -59,10 +99,12 @@ export function listing(d, now = Date.now()) {
 /** One deal's score out of 100: room in the price (60), buyer interest (30), how fresh it is (10). Your own score replaces it. */
 export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   const mine = mineOf(d), land = isLand(d), { value, from } = worth(d, pull), flags = [], why = [];
-  const price = num(mine.price) || num(d.price), rehab = mine.rehab !== undefined ? num(mine.rehab) : land ? 0 : num(d.rehab);
+  const res = researchOf(d), guess = res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0;
+  const price = num(mine.price) || num(d.price), rehab = mine.rehab !== undefined ? num(mine.rehab) : land ? 0 : num(d.rehab) || guess;
   const cost = price + rehab, room = value && price ? (value - cost) / value : null;
   let margin = room === null ? 0 : clamp(room / (land ? 0.4 : 0.35)) * 60;
   if (from === "poster's ARV") { margin /= 2; flags.push('No comps: the value is the poster’s ARV, so room counts half'); }
+  if (from === 'comps, not confirmed') { margin /= 2; flags.push('The comps could not be confirmed on the map, so room counts half'); }
   why.push(room === null ? 'Price room: 0 of 60 (no asking price or no value yet)' : `Price room: ${Math.round(margin)} of 60 (${land ? 'price' : 'price plus rehab'} is ${Math.round(room * 100)}% ${room < 0 ? 'ABOVE' : 'under'} what it is worth)`.replace(/is -(\d+)%/, 'is $1%'));
   // the live numbers when the screen has them, else the deal list's
   const texted = kpi ? kpi.texted : d.texted || 0, engaged = kpi ? kpi.interested : d.engaged || 0, replied = kpi ? kpi.replied : d.replied || 0;
@@ -75,12 +117,25 @@ export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   if (closes && dayMs(closes) + DAY / 2 < now) flags.push('The closing or offer date has passed');
   const gone = d.available === 0;
   if (gone) flags.push('Reported gone from its source');
-  const auto = gone ? 0 : Math.round(margin + demand + time);
+  const extra = factors(d, price, rehab);
+  for (const f of extra) why.push(`${f.name}: ${f.points > 0 ? '+' : ''}${f.points} (${f.text})`);
+  const adjust = extra.reduce((n, f) => n + f.points, 0);
+  const commercial = /comm|multi|retail|office|industrial/i.test(`${d.asset_type || ''} ${d.name || ''}`);
+  if (!land && value && price) {
+    const max = flipperMax(value, rehab, commercial);
+    why.push(`Flipper math: a flip buyer can pay up to about ${money(Math.max(0, max)) || '$0'} (your max-offer formula); you ask ${money(price)}, ${max >= price ? `${money(max - price) || '$0'} to spare` : `${money(price - max)} too high for a flipper`}`);
+  }
+  const home = res.market?.neighborhood?.home_value, censusRent = res.market?.neighborhood?.rent;
+  if (!land && !commercial && home && value > 1.5 * home) flags.push(`The value is far above the neighbourhood’s median home (Census ${money(home)}): check the comps`);
+  if (censusRent && res.rent && (res.rent.low + res.rent.high) / 2 > 1.5 * censusRent) flags.push(`The rent estimate is far above the neighbourhood’s median rent (Census ${money(censusRent)})`);
+  if (guess && num(d.rehab) && Math.abs(guess - num(d.rehab)) > 0.35 * num(d.rehab)) flags.push(`Repairs disagree: the source says ${money(num(d.rehab))}, research guesses ${money(res.rehab.low)} to ${money(res.rehab.high)}`);
+  const fit = (n) => Math.max(0, Math.min(100, Math.round(n)));
+  const auto = gone ? 0 : fit(margin + demand + time + adjust), paper = gone ? 0 : fit(margin + time + adjust);   // paper = before any buyer replied
   const set = mine.score !== undefined && mine.score !== '' ? Math.round(Number(mine.score)) : null;
   const score = set === null || gone ? auto : set;
   const skip = !!mine.skip;
   const label = gone ? 'Gone' : skip ? 'Not promoting' : room === null && set === null ? 'Needs numbers' : score >= 65 ? 'Strong' : score >= 45 ? 'Possible' : score >= 25 ? 'Weak' : 'Long shot';
-  return { score, auto, yours: set !== null, label, price, value, from, rehab, cost, room, why, flags, listed, closes, gone, skip };
+  return { score, auto, paper, yours: set !== null, label, price, value, from, rehab, cost, room, why, flags, listed, closes, gone, skip };
 }
 
 /** Live deals, best first. Ones you stopped promoting go to the bottom, reported-gone ones last. */

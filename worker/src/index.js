@@ -152,6 +152,8 @@ const SCHEMA = [
     adjusted_arv INTEGER NOT NULL DEFAULT 0, adjusted_note TEXT NOT NULL DEFAULT '', adjusted_at INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
     UNIQUE (deal_id, pulled_at))`,
   // every email the hub put in your mailbox's Drafts folder (it only drafts: nothing here was ever sent by the hub)
+  // H78: the dated history of a deal: what you wrote, what research found, what buyers said. Lines are only ever added (you can remove one); nothing here is texted to anyone.
+  `CREATE TABLE IF NOT EXISTS deal_log (id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, at INTEGER NOT NULL, by_whom TEXT NOT NULL DEFAULT 'you', text TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS agent_jobs (id INTEGER PRIMARY KEY, type TEXT NOT NULL, deal_id INTEGER NOT NULL DEFAULT 0, args TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, taken_at INTEGER NOT NULL DEFAULT 0, done_at INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS email_drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL DEFAULT 0, deal_id INTEGER NOT NULL DEFAULT 0, to_addr TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
@@ -171,6 +173,7 @@ const SCHEMA = [
 
 const INDEXES = [
   `CREATE INDEX IF NOT EXISTS idx_deal_comps ON deal_comps(deal_id, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_deal_log ON deal_log(deal_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_contacts_msg ON contacts(last_message_at)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_contact ON messages(contact_id, id)`,
   `CREATE INDEX IF NOT EXISTS idx_messages_queue ON messages(status, send_at)`,
@@ -196,7 +199,7 @@ const INDEXES = [
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
 const COLUMNS = [
   ['price_asks', 'told', "TEXT NOT NULL DEFAULT ''"],   // phones already texted about this price
-  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"], ['deals', 'cancel_info', "TEXT NOT NULL DEFAULT ''"],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
+  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"], ['deals', 'cancel_info', "TEXT NOT NULL DEFAULT ''"], ['deals', 'research', "TEXT NOT NULL DEFAULT ''"],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
   ['messages', 'send_at', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'step', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'delay_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
@@ -844,16 +847,17 @@ async function kpiTap(env, kind, id, pick, say, edit) {
   return sendTelegram(env, await queuePull(env, d, 'nearby', o.count), undefined, 'deals');
 }
 /** The panel on your Mac asks for work once a minute. */
-async function takeJob(env, busy) {
+async function takeJob(env, busy, can = []) {
   const now = Date.now();
   await saveSettings(env, { panel_seen_at: now });
   if (busy) return { job: null };   // it is running something: it only says it is there
-  const j = await first(env, "SELECT * FROM agent_jobs WHERE status = 'queued' AND created_at > ? ORDER BY id LIMIT 1", now - JOB_WAIT_MS);
+  // H77: an older panel would mistake a research job for a buyer pull, so only one that says it can research gets it
+  const j = await first(env, "SELECT * FROM agent_jobs WHERE status = 'queued' AND created_at > ? AND (type != 'research' OR ? = 1) ORDER BY id LIMIT 1", now - JOB_WAIT_MS, can.includes('research') ? 1 : 0);
   if (!j || !(await run(env, "UPDATE agent_jobs SET status = 'taken', taken_at = ? WHERE id = ? AND status = 'queued'", now, j.id)).meta.changes) return { job: null };
   const args = JSON.parse(j.args || '{}'), ids = j.type === 'pull' ? [j.deal_id] : args.deals || [];
   const deals = [];
   for (const id of ids) { const d = await first(env, "SELECT id, name, city, state, asset_type, price, arv, link FROM deals WHERE id = ? AND status = 'active'", id); if (d) deals.push(d); }
-  return { job: { id: j.id, type: j.type, scope: args.scope, count: args.count, deals } };
+  return { job: { id: j.id, type: j.type, scope: args.scope, count: args.count, what: args.what, engine: args.engine, redo: args.redo, deals } };
 }
 async function jobDone(env, id, body) {
   const j = await first(env, 'SELECT * FROM agent_jobs WHERE id = ?', id);
@@ -863,7 +867,7 @@ async function jobDone(env, id, body) {
   if (j.status !== 'taken') return { ok: true };   // already given up on: the counts are kept, you are not told twice
   await run(env, 'UPDATE agent_jobs SET status = ?, note = ?, done_at = ? WHERE id = ?', ok ? 'done' : 'failed', note, Date.now(), id);
   if (j.type === 'count') await sendAdvice(env, id, ok ? '' : `⚠️ Xleads check: ${note}\n\n`);
-  else if (!ok) await sendTelegram(env, `⚠️ The buyer pull did not finish: ${note || 'see the agent panel.'}`, undefined, 'deals');
+  else if (!ok) await sendTelegram(env, `⚠️ ${j.type === 'research' ? 'Deal research did not fully finish' : 'The buyer pull did not finish'}: ${note || 'see the agent panel.'}`, undefined, 'deals');
   return { ok: true };
 }
 /** A job your Mac never picked up or never finished: say so instead of waiting in silence. */
@@ -874,7 +878,8 @@ async function expireJobs(env) {
       OR (status = 'taken' AND taken_at < CASE type WHEN 'count' THEN ?3 ELSE ?4 END) LIMIT 3`, now - 10 * 60000, now - JOB_WAIT_MS, now - 45 * 60000, now - 6 * 3600000)) {
     if (!(await run(env, "UPDATE agent_jobs SET status = 'failed', done_at = ? WHERE id = ? AND status = ?", now, j.id, j.status)).meta.changes) continue;
     if (j.type === 'count') await sendAdvice(env, j.id, '⚠️ Your Mac did not finish the Xleads check, so these use the last saved counts.\n\n');
-    else await sendTelegram(env, '⚠️ A buyer pull was not picked up or not finished by the agent panel on your Mac. Send /pullxleads again when it is open.', undefined, 'deals');
+    else await sendTelegram(env, j.type === 'research' ? '⚠️ Deal research was not picked up or not finished by the agent panel on your Mac. Open it (./run.sh ui) and press Research again.'
+      : '⚠️ A buyer pull was not picked up or not finished by the agent panel on your Mac. Send /pullxleads again when it is open.', undefined, 'deals');
   }
 }
 
@@ -1641,6 +1646,12 @@ function editAnalysis(stored, patch) {
       if (!Array.isArray(v) || v.length > 60) throw new ApiError(400, 'Keep the comp list to 60 or fewer.');
       a.comps = v.map((c) => ({ kind: ['sold', 'active', 'pending', 'built'].includes(c?.kind) ? c.kind : 'sold', address: words(c?.address, 160), price: amount(c?.price), sqft: amount(c?.sqft), acres: amount(c?.acres),
         distance_mi: amount(c?.distance_mi), date_sold: words(c?.date_sold, 40), days_on_market: words(c?.days_on_market, 40), beds: words(c?.beds, 10), baths: words(c?.baths, 10), note: words(c?.note, 200), excluded: !!c?.excluded }));
+    } else if (k === 'facts') {
+      const f = {};
+      for (const n of ['beds', 'baths', 'sqft', 'acres', 'year']) if (amount(v?.[n] ?? '')) f[n] = amount(v[n]);
+      if (words(v?.condition, 200)) f.condition = words(v.condition, 200);
+      if (['low', 'medium', 'high'].includes(v?.flood)) f.flood = v.flood;
+      if (Object.keys(f).length) a.facts = f; else delete a.facts;
     } else if (k === 'skip') {
       if (v) a.skip = true; else delete a.skip;
     } else if (k === 'comps_from') {
@@ -1650,6 +1661,24 @@ function editAnalysis(stored, patch) {
   const out = JSON.stringify(a);
   return out === '{}' ? '' : out;
 }
+/* ---------- H78: the dated history ---------- */
+const addLog = (env, dealId, by, text, at = Date.now()) => run(env, 'INSERT INTO deal_log(deal_id, at, by_whom, text) VALUES(?, ?, ?, ?)', dealId, at, by, String(text).trim().slice(0, 4000));
+const noteLines = (t) => String(t || '').split('\n').map((x) => x.trim()).filter(Boolean);
+/** The first time a note box changes, what it already said goes into the history, so nothing written before is lost. box = 'd<deal id>' or 'c<campaign id>'. */
+async function seedNote(env, dealId, box, before, prefix = '') {
+  const fresh = (await run(env, "INSERT INTO meta(key, value) VALUES(?, '1') ON CONFLICT(key) DO NOTHING", 'noted:' + box)).meta.changes;
+  if (fresh && noteLines(before).length) await addLog(env, dealId, 'earlier', prefix + noteLines(before).join('\n'));
+}
+/** When a note box is saved, the lines that are new in it are kept in the history with today's date. */
+async function logNote(env, dealId, box, before, after, prefix = '') {
+  const old = new Set(noteLines(before)), added = noteLines(after).filter((x) => !old.has(x));
+  await seedNote(env, dealId, box, before, prefix);
+  if (added.length) await addLog(env, dealId, 'you', prefix + added.join('\n'));
+}
+/** The research kinds the browser agent sends, each kept with the time it arrived. */
+const RESEARCH_KINDS = ['market', 'comps', 'rehab', 'rent', 'risks', 'facts'];
+const researchOf = (deal) => { try { return JSON.parse(deal?.research || '') || {}; } catch { return {}; } };
+
 /* H73: what buyers say about a deal, summed up by DeepSeek into that deal's notes. Only the replies go out, with addresses, codes, emails, numbers and links taken out. */
 const FEEDBACK_EVERY = 3 * 3600000, KPI_KEEP = 5 * 60000;
 const FEEDBACK_PROMPT = `You sum up what investor buyers texted back about one property a real estate wholesaler offered them. Use only their replies; do not invent. Plain English, at most 80 words, exactly three short lines starting "Interest:", "Objections:" and "Asked for:". No names, phone numbers or addresses. If the replies say little, say that.`;
@@ -1723,6 +1752,8 @@ async function buyerFeedback(env, deal, force) {
   if (next.length > 4000) return no('The notes are full. Trim them, then update the summary.');
   const analysis = editAnalysis(row.analysis, { note: next });
   await run(env, 'UPDATE deals SET analysis = ?, feedback_ai = ? WHERE id = ?', analysis, JSON.stringify({ text, upto: rows[0].id, at: Date.now() }), deal.id);
+  await seedNote(env, deal.id, 'd' + deal.id, note);
+  await addLog(env, deal.id, 'buyers', text);
   return { changed: true, analysis };
 }
 /** Deals: a named group of buyers (a property you are selling). A buyer can be on many deals. */
@@ -3910,7 +3941,7 @@ const ROUTES = [
   }],
   // The follow-up schedule for interested buyers on one deal: its mode, texts, who is on it, and who would start if you turn it on.
   // The daily deal check (H39). The browser agent on your Mac checks in here about once a minute; the answer lists the deals it is asked to check now (their texts are due and today's check is missing).
-  ['POST', /^\/agent\/jobs\/take$/, async ({ env, body }) => takeJob(env, body.busy === true)],
+  ['POST', /^\/agent\/jobs\/take$/, async ({ env, body }) => takeJob(env, body.busy === true, Array.isArray(body.can) ? body.can : [])],
   ['POST', /^\/agent\/jobs\/(\d+)\/done$/, async ({ env, args, body }) => jobDone(env, Number(args[0]), body)],
   ['GET', /^\/kpi$/, async ({ env }) => dealKpis(env, await getSettings(env))],
   ['POST', /^\/agent\/ping$/, async ({ env }) => {
@@ -4003,7 +4034,11 @@ const ROUTES = [
     }
     const onSchedule = new Map((await all(env, "SELECT deal_id, count(*) AS n FROM deal_nudges WHERE status IN ('active', 'draft') GROUP BY deal_id")).map((r) => [r.deal_id, r.n]));
     const followups = Object.fromEntries((await all(env, "SELECT * FROM deals WHERE status = 'active'")).map((d) => [d.id, { mode: dealMode(d, s), waiting: onSchedule.get(d.id) || 0 }]));
-    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis: kept.kpis, kpis_at: kept.at, followups };
+    const log = {};
+    for (const x of await all(env, "SELECT id, deal_id, at, by_whom AS by, text FROM deal_log WHERE deal_id IN (SELECT id FROM deals WHERE status = 'active') ORDER BY at DESC, id DESC")) if ((log[x.deal_id] ||= []).length < 40) log[x.deal_id].push(x);
+    const job = await first(env, "SELECT id, status, note, args, created_at FROM agent_jobs WHERE type = 'research' ORDER BY id DESC LIMIT 1");
+    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis: kept.kpis, kpis_at: kept.at, followups, log,
+      job: job ? { status: job.status, note: job.note, created_at: job.created_at, deals: (JSON.parse(job.args || '{}').deals || []).length } : null, panel: panelAlive(s) };
   }],
   // your own numbers, comps, score and note on one deal: only what you send changes, and an empty value goes back to the source's
   ['PUT', /^\/deals\/(\d+)\/analysis$/, async ({ env, args, body }) => {
@@ -4011,8 +4046,45 @@ const ROUTES = [
     const deal = need(await first(env, 'SELECT analysis FROM deals WHERE id = ?', id), 'Deal not found');
     const analysis = editAnalysis(deal.analysis, body);
     await run(env, 'UPDATE deals SET analysis = ? WHERE id = ?', analysis, id);
+    const noteIn = (t) => { try { return JSON.parse(t || '{}').note || ''; } catch { return ''; } };
+    if ('note' in body) await logNote(env, id, 'd' + id, noteIn(deal.analysis), noteIn(analysis));
     return { ok: true, analysis: JSON.parse(analysis || '{}') };
   }],
+  /* H77: research the deals you picked. The job waits for the browser agent panel on your Mac, which reads public records and asks the AI; nothing is sent to anyone. */
+  ['POST', /^\/research$/, async ({ env, body }) => {
+    const ids = [];
+    for (const n of Array.isArray(body.deals) ? body.deals : []) if (await first(env, "SELECT id FROM deals WHERE id = ? AND status = 'active'", Number(n))) ids.push(Number(n));
+    const what = (Array.isArray(body.what) ? body.what : []).filter((k) => RESEARCH_KINDS.includes(k) && k !== 'facts');
+    if (!ids.length || !what.length) throw new ApiError(400, 'Pick at least one live deal and one thing to research.');
+    if (await first(env, "SELECT 1 AS x FROM agent_jobs WHERE type = 'research' AND status IN ('queued', 'taken') AND created_at > ?", Date.now() - 6 * 3600000)) throw new ApiError(400, 'Research is already lined up or running.');
+    await queueJob(env, 'research', 0, { deals: ids, what, engine: body.engine === 'deepseek' ? 'deepseek' : 'auto', redo: !!body.redo });
+    return { ok: true, deals: ids.length, panel: panelAlive(await getSettings(env)) };
+  }],
+  ['DELETE', /^\/research$/, async ({ env }) => ({ cancelled: (await run(env, "UPDATE agent_jobs SET status = 'failed', note = 'cancelled', done_at = ? WHERE type = 'research' AND status = 'queued'", Date.now())).meta.changes })],
+  // what the agent found for one deal: kept beside the deal's own numbers, which it never changes
+  ['POST', /^\/deals\/(\d+)\/research$/, async ({ env, args, body }) => {
+    const id = Number(args[0]), deal = need(await first(env, 'SELECT research FROM deals WHERE id = ?', id), 'Deal not found');
+    const kept = researchOf(deal), now = Date.now();
+    for (const k of RESEARCH_KINDS) if (body[k] && typeof body[k] === 'object') kept[k] = { ...body[k], at: now };
+    if (body.score && typeof body.score === 'object') {
+      kept.score = { score: Number(body.score.score) || 0, paper: Number(body.score.paper) || 0, value: Number(body.score.value) || 0, price: Number(body.score.price) || 0, at: now };
+      kept.first_score ||= kept.score;
+    }
+    const json = JSON.stringify(kept);
+    if (json.length > 60000) throw new ApiError(400, 'That research record is too big.');
+    await run(env, 'UPDATE deals SET research = ? WHERE id = ?', json, id);
+    if (String(body.log || '').trim()) await addLog(env, id, 'research', body.log);
+    if (Number(body.job_id)) await run(env, "UPDATE agent_jobs SET note = ? WHERE id = ? AND status = 'taken'", String(body.step || '').slice(0, 60), Number(body.job_id));
+    return { ok: true };
+  }],
+  ['POST', /^\/deals\/(\d+)\/log$/, async ({ env, args, body }) => {
+    const id = Number(args[0]), text = String(body.text || '').trim();
+    need(await first(env, 'SELECT id FROM deals WHERE id = ?', id), 'Deal not found');
+    if (!text) throw new ApiError(400, 'Write the note first.');
+    await addLog(env, id, body.by === 'earlier' ? 'earlier' : 'you', text, Number(body.at) > 0 ? Math.round(Number(body.at)) : Date.now());
+    return { ok: true };
+  }],
+  ['DELETE', /^\/deals\/(\d+)\/log\/(\d+)$/, async ({ env, args }) => ({ removed: (await run(env, 'DELETE FROM deal_log WHERE id = ? AND deal_id = ?', Number(args[1]), Number(args[0]))).meta.changes })],
   // H73: bring the buyer summary in the deal's notes up to date (the screen asks by itself; force = you pressed the button)
   ['POST', /^\/deals\/(\d+)\/feedback$/, async ({ env, args, body }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');
@@ -4020,8 +4092,10 @@ const ROUTES = [
   }],
   // H72: an internal note on a campaign, running or finished. It is only ever shown to you: no text reads it.
   ['PUT', /^\/campaigns\/(\d+)\/notes$/, async ({ env, args, body }) => {
-    need(await first(env, 'SELECT id FROM campaigns WHERE id = ?', Number(args[0])), 'Campaign not found');
-    await run(env, 'UPDATE campaigns SET notes = ? WHERE id = ?', String(body.notes || '').slice(0, 4000), Number(args[0]));
+    const c = need(await first(env, 'SELECT id, deal_id, name, notes FROM campaigns WHERE id = ?', Number(args[0])), 'Campaign not found');
+    const notes = String(body.notes || '').slice(0, 4000);
+    await run(env, 'UPDATE campaigns SET notes = ? WHERE id = ?', notes, c.id);
+    if (c.deal_id) await logNote(env, c.deal_id, 'c' + c.id, c.notes, notes, `Campaign "${c.name}": `);
     return { ok: true };
   }],
   // Comp records (rule H42): the comps behind a deal's ARV, kept for record keeping and so one number can be adjusted. Admin only: behind the hub password like every route.
@@ -4064,7 +4138,7 @@ const ROUTES = [
     return { ok: true, arv_used: arv || row.arv_estimate };
   }],
   ['DELETE', /^\/deals\/(\d+)$/, async ({ env, args }) => {
-    await env.DB.batch([prep(env, 'DELETE FROM deal_buyers WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_nudges WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_comps WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deals WHERE id = ?', Number(args[0]))]);
+    await env.DB.batch([prep(env, 'DELETE FROM deal_buyers WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_nudges WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_comps WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deal_log WHERE deal_id = ?', Number(args[0])), prep(env, 'DELETE FROM deals WHERE id = ?', Number(args[0]))]);
     return { ok: true };
   }],
   // Add buyers to a deal: by id, or everyone on a list (e.g. all "Buyer Interested").
@@ -4239,6 +4313,7 @@ const ROUTES = [
     const why = String(body.why || '').trim().slice(0, 500);
     const next = body.clear ? null : { at: Number(body.at) > 0 ? Math.round(Number(body.at)) : was?.at || Date.now(), why, by: why ? 'you' : '' };
     await saveCancel(env, deal.id, next);
+    if (why && why !== was?.why) await addLog(env, deal.id, 'you', 'Why cancelled: ' + why);
     return { cancel: next };
   }],
   ['POST', /^\/deals\/(\d+)\/cancel-why$/, async ({ env, args }) => ({ cancel: await cancelWhy(env, need(await first(env, 'SELECT id FROM deals WHERE id = ?', Number(args[0])), 'Deal not found').id, true) })],
