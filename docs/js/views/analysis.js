@@ -1,7 +1,7 @@
 // Deal Analysis (rule H71): every live deal, best first, with its comps, listing date and notes. Everything here is for you only.
 import { get, post, put, del } from '../api.js';
 import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares, picked } from '../dispo.js';
-import { sizeDiff } from '../comprule.js';
+import { sizeDiff, roomsOff } from '../comprule.js';
 import { $, $$, esc, toast } from '../util.js';
 
 let root, st, timer;
@@ -64,7 +64,7 @@ function researchLines(r) {
     n && (n.home_value || n.rent) && `Neighbourhood (Census): ${[n.home_value && `home ${money(n.home_value)}`, n.rent && `rent ${money(n.rent)}`, n.vacant_pct !== null && n.vacant_pct !== undefined && `${Math.round(n.vacant_pct)}% vacant`].filter(Boolean).join(', ')}`,
     pull && `Comps confidence ${pull.grade}: ${pull.on_map} sold found on the map`,
     res.rent && `Rent ${money(res.rent.low)} to ${money(res.rent.high)} (AI)`,
-    res.rehab && `Repairs ${money(res.rehab.low)} to ${money(res.rehab.high)} (AI)`,
+    res.rehab && `Repairs ${money(res.rehab.low)} to ${money(res.rehab.high)} (${res.rehab.guess ? 'rough guess per sq ft' : 'AI'})${String(res.rehab.why || '').startsWith('CHECK') ? ` <strong>${esc(res.rehab.why)}</strong>` : ''}`,
     res.risks && `Risk ${esc(res.risks.level)}: ${esc(res.risks.text)} (AI)`].filter(Boolean);
   return `${place ? `<div class="small" style="margin-top:4px">${place}</div>` : ''}${bits.length ? `<div class="small" style="margin-top:2px">🔎 ${bits.join(' &middot; ')} <span class="muted">(researched ${shortDate(researchedAt(r.deal))})</span></div>` : ''}`;
 }
@@ -128,7 +128,7 @@ function compRow(c, i, p) {
     <td>${f('when', c.date_sold || c.days_on_market, '105px')}</td>
     <td>${f('sqft', c.sqft || '', '75px', 'inputmode="numeric"')}</td>
     <td>${f('acres', c.acres || '', '65px', 'inputmode="decimal"')}</td>
-    <td class="small" style="white-space:nowrap">${diff === null ? '' : (diff > 0 ? '+' : '') + diff + '%'}</td>
+    <td class="small" style="white-space:nowrap">${diff === null ? '' : (diff > 0 ? '+' : '') + diff + '%'}${roomsOff(c, p?.rooms) ? `<br>${esc(c.beds || '?')} bed, ${esc(c.baths || '?')} bath` : ''}</td>
     <td>${f('distance_mi', c.distance_mi || '', '60px', 'inputmode="decimal"')}</td>
     <td class="small muted" style="white-space:nowrap">${[ppsf && ppsf + '/sqft', ppa && ppa + '/ac'].filter(Boolean).join('<br>')}</td>
     <td>${f('note', c.note, '150px')}</td>

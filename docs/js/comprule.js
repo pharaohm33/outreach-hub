@@ -18,18 +18,24 @@ const street = (a) => String(a || '').toLowerCase().replace(/\([^)]*\)/g, '').sp
 // the same sale written two ways: same street address, size within 2%, price within 10%
 const twice = (a, b, kind) => !!street(a.address) && street(a.address) === street(b.address) && Math.abs(num(a.price) - num(b.price)) <= 0.1 * num(a.price) && Math.abs(sizeOf(a, kind) - sizeOf(b, kind)) <= 0.02 * sizeOf(a, kind);
 
+/** Houses: a sold home with two or more EXTRA bedrooms or bathrooms would overstate yours. A smaller one stays. rooms = yours; unknown counts as fine. */
+export const roomsOff = (c, rooms) => ['beds', 'baths'].some((k) => num(rooms?.[k]) && num(c[k]) && num(c[k]) - num(rooms[k]) > 1);
+
 /** comps = sales of one sort (kind 'lot' or 'home'); size = yours (acres for a lot, square feet for a house). */
-export function pickComps(comps, size, kind) {
+export function pickComps(comps, size, kind, rooms) {
   const priced = (comps || []).filter((c) => !c.excluded && num(c.price) && closed(c)).filter((c, i, all) => all.findIndex((o) => o === c || twice(o, c, kind)) === i);
-  const [low, high] = PICK[kind], alike = priced.filter((c) => size && sizeOf(c, kind) / size >= low && sizeOf(c, kind) / size <= high);
-  const sized = priced.filter((c) => sizeOf(c, kind));
-  let pool = alike.length >= 2 ? alike : sized.length ? sized : priced;
+  const fits = priced.filter((c) => !roomsOff(c, rooms)), roomy = fits.length >= 2 ? fits : priced;        // only when enough others remain
+  const [low, high] = PICK[kind], alike = roomy.filter((c) => size && sizeOf(c, kind) / size >= low && sizeOf(c, kind) / size <= high);
+  const sized = roomy.filter((c) => sizeOf(c, kind));
+  let pool = alike.length >= 2 ? alike : sized.length ? sized : roomy;
   const mapped = pool.filter((c) => c.verified !== false);              // sales the map check could not find count only when there are too few others
   if (mapped.length >= PICK.nearCount) pool = mapped;
   // a lot twice the size does not sell for twice the price (square root); a house is priced by the square foot
   const unit = (c) => (!size || !sizeOf(c, kind) ? num(c.price) : kind === 'lot' ? num(c.price) * Math.sqrt(size / sizeOf(c, kind)) : (num(c.price) / sizeOf(c, kind)) * size);
   const order = [...pool].sort((a, b) => miles(a) - miles(b) || when(b) - when(a) || String(a.address).localeCompare(String(b.address)));
   let near = order.filter((c) => miles(c) <= PICK.nearMiles);
+  const doneUp = near.filter((c) => c.condition === 'renovated');
+  if (rooms && doneUp.length >= PICK.nearCount) near = doneUp;          // houses: enough renovated sales within a mile, so unlabelled ones do not set the value
   if (near.length < PICK.nearCount) near = order.slice(0, PICK.nearCount);
   const tier = (list) => {
     const values = list.map(unit), far = list.map(miles).filter(Number.isFinite);

@@ -2810,6 +2810,11 @@ try {
   t('comp pick: one sale written twice counts once, and pending or for-sale homes are not sales', messy.wide.n === 2, messy.wide.comps.map((x) => x.address));
   const home = pickComps([{ price: 100000, sqft: 1000, distance_mi: 0.2 }, { price: 132000, sqft: 1100, distance_mi: 0.3 }, { price: 900000, sqft: 3000, distance_mi: 0.1 }], 1000, 'home');
   t('comp pick: houses are priced by the square foot and only similar sizes count', home.near.n === 2 && home.near.value === 110000, home.near);
+  const h = (price, beds, condition = 'unknown') => ({ address: `${price} Oak`, price, sqft: 1000, beds, distance_mi: 0.2, condition });
+  const rooms = pickComps([h(90000, 2), h(100000, 3), h(300000, 4)], 1000, 'home', { beds: 2 });
+  t('comp pick: a home with two extra bedrooms is left out while others remain; smaller ones and too-few cases stay', rooms.near.n === 2 && rooms.near.value === 95000 && pickComps([h(90000, 4), h(200000, 3)], 1000, 'home', { beds: 2 }).near.n === 2 && pickComps([h(90000, 2), h(200000, 3)], 1000, 'home', { beds: 4 }).near.n === 2, rooms.near);
+  const done = pickComps([h(200000, 3, 'renovated'), h(210000, 3, 'renovated'), h(220000, 3, 'renovated'), h(100000, 3), h(105000, 3)], 1000, 'home', { beds: 3 });
+  t('comp pick: three renovated sales within a mile set the value without the unlabelled ones', done.near.n === 3 && done.near.value === 210000, done.near);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H82 ' + (e.stack || e) + '\n'; }
 // H79: land offers
 try {

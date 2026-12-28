@@ -79,8 +79,9 @@ export function picked(d, pull) {
   if (!size || !sold.length) return null;
   const kind = land ? 'lot' : 'home', asIs = land ? [] : sold.filter((c) => c.condition === 'unrenovated');
   const homeSize = num(rec.land?.analysis?.home_sqft) || num(rec.land?.model?.home_sqft);      // the house the lot can carry
-  return { kind, size, homeSize, main: pickComps(land ? sold : sold.filter((c) => c.condition !== 'unrenovated'), size, kind),
-    asIs: asIs.length >= 2 ? pickComps(asIs, size, kind) : null,
+  const rooms = land ? null : { beds: num(mine.facts?.beds) || num(sub.beds), baths: num(mine.facts?.baths) || num(sub.baths) };
+  return { kind, size, homeSize, rooms, main: pickComps(land ? sold : sold.filter((c) => c.condition !== 'unrenovated'), size, kind, rooms),
+    asIs: asIs.length >= 2 ? pickComps(asIs, size, kind, rooms) : null,
     built: land ? pickComps(all.filter((c) => c.kind === 'built'), homeSize, 'home') : null };
 }
 
