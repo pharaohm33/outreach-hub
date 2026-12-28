@@ -12,9 +12,15 @@ export const sizeOf = (c, kind) => (kind === 'lot' ? num(c.acres) || num(c.sqft)
 /** How much bigger or smaller this comp is than yours, in percent; null when either size is unknown. */
 export const sizeDiff = (c, size, kind) => (size && sizeOf(c, kind) ? Math.round((sizeOf(c, kind) / size - 1) * 100) : null);
 
+// a sale that has not closed is not a sale
+const closed = (c) => !/pending|listed|listing|active|asking|for sale|under contract/i.test(String(c.date_sold || ''));
+const street = (a) => String(a || '').toLowerCase().replace(/\([^)]*\)/g, '').split(',')[0].replace(/(#|\bunit\b|\bapt\b).*$/, '').replace(/[^a-z0-9]/g, '');
+// the same sale written two ways: same street address, size within 2%, price within 10%
+const twice = (a, b, kind) => !!street(a.address) && street(a.address) === street(b.address) && Math.abs(num(a.price) - num(b.price)) <= 0.1 * num(a.price) && Math.abs(sizeOf(a, kind) - sizeOf(b, kind)) <= 0.02 * sizeOf(a, kind);
+
 /** comps = sales of one sort (kind 'lot' or 'home'); size = yours (acres for a lot, square feet for a house). */
 export function pickComps(comps, size, kind) {
-  const priced = (comps || []).filter((c) => !c.excluded && num(c.price));
+  const priced = (comps || []).filter((c) => !c.excluded && num(c.price) && closed(c)).filter((c, i, all) => all.findIndex((o) => o === c || twice(o, c, kind)) === i);
   const [low, high] = PICK[kind], alike = priced.filter((c) => size && sizeOf(c, kind) / size >= low && sizeOf(c, kind) / size <= high);
   const sized = priced.filter((c) => sizeOf(c, kind));
   let pool = alike.length >= 2 ? alike : sized.length ? sized : priced;
@@ -30,6 +36,8 @@ export function pickComps(comps, size, kind) {
     return { n: list.length, comps: list, value: Math.round(median(values)), low: list.length ? Math.round(Math.min(...values)) : 0, high: list.length ? Math.round(Math.max(...values)) : 0,
       avgMiles: far.length ? Math.round((far.reduce((a, b) => a + b, 0) / far.length) * 100) / 100 : null };
   };
-  return { near: tier(near), wide: tier(order.slice(0, Math.max(PICK.wideCount, near.length))),
-    confirmed: near.filter((c) => alike.includes(c)).length >= 2 && near.filter((c) => c.verified !== false).length >= 2 };
+  // confirmed: two or more of them a similar size, two found on the map, two with a sale date, and not more than 3 times apart
+  const best = tier(near), two = (ok) => near.filter(ok).length >= 2;
+  return { near: best, wide: tier(order.slice(0, Math.max(PICK.wideCount, near.length))),
+    confirmed: two((c) => alike.includes(c)) && two((c) => c.verified !== false) && two((c) => when(c) > 0) && best.high <= 3 * best.low };
 }

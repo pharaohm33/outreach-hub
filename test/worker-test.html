@@ -2791,20 +2791,23 @@ try {
   const small = { record: { check: { grade: 'A' }, subject: { acres: 32 }, comps: [{ kind: 'sold', price: 100000, acres: 2 }, { kind: 'sold', price: 200000, acres: 8 }] } };
   const w = worth(tract, small);
   t('asking share: small lots do not inflate a big tract, and with no similar size the value is not confirmed', w.value === 400000 && w.from === 'comps, not confirmed', w);
-  const alike = { record: { check: { grade: 'A' }, subject: { acres: 1 }, comps: [{ kind: 'sold', price: 40000, acres: 1 }, { kind: 'sold', price: 60000, acres: 1 }, { kind: 'sold', price: 900000, acres: 20 }] } };
+  const alike = { record: { check: { grade: 'A' }, subject: { acres: 1 }, comps: [{ kind: 'sold', price: 40000, acres: 1, date_sold: 'Mar 2026' }, { kind: 'sold', price: 60000, acres: 1, date_sold: 'Apr 2026' }, { kind: 'sold', price: 900000, acres: 20 }] } };
   t('asking share: similar-size sales are used when there are two', worth(tract, alike).value === 50000 && worth(tract, alike).from === 'comps');
 } catch (e) { fail++; out.textContent += 'EXCEPTION H81 ' + (e.stack || e) + '\n'; }
 // H82: nearest comps first, the same answer every time
 try {
   const { pickComps } = await import('../docs/js/comprule.js');
-  const c = (address, price, distance_mi, acres = 1) => ({ kind: 'sold', address, price, distance_mi, acres, verified: true });
+  const c = (address, price, distance_mi, acres = 1) => ({ kind: 'sold', address, price, distance_mi, acres, verified: true, date_sold: 'Mar 2026' });
   const close = [c('a', 100, 0.1), c('b', 200, 0.5), c('c', 300, 0.9), c('d', 400, 0.95), c('e', 9000, 3)];
   const p = pickComps(close, 1, 'lot');
-  t('comp pick: every sale within 1 mile makes the value, however many, and the wider range reaches farther', p.near.n === 4 && p.near.value === 250 && p.wide.n === 5 && p.wide.high === 9000 && p.confirmed, p.near);
+  t('comp pick: every sale within 1 mile makes the value, however many, and the wider range reaches farther', p.near.n === 4 && p.near.value === 250 && p.wide.n === 5 && p.wide.high === 9000 && !p.confirmed, p.near);
+  t('comp pick: confirmed needs similar size, map, sale dates and prices within 3 times', pickComps([c('a', 100, 0.1), c('b', 200, 0.5)], 1, 'lot').confirmed && !pickComps([c('a', 100, 0.1), { ...c('b', 200, 0.5), date_sold: '' }], 1, 'lot').confirmed);
   const far = pickComps([c('z', 500, 8), c('y', 300, 4), c('x', 100, 0.4), c('w', 200, 2)], 1, 'lot');
   t('comp pick: past 1 mile only the nearest are added until there are 3, shortest average distance', far.near.comps.map((x) => x.address).join('') === 'xwy' && far.near.avgMiles === 2.13 && far.near.value === 200, far.near);
   const again = pickComps([...close].reverse(), 1, 'lot');
   t('comp pick: the order the research listed them in changes nothing', again.near.value === p.near.value && again.near.comps.map((x) => x.address).join('') === p.near.comps.map((x) => x.address).join(''));
+  const messy = pickComps([{ ...c('9 Elm Loop', 455, 1), acres: 2.5 }, { ...c('9 Elm Loop #8, Tucson', 470, 1), acres: 2.51 }, c('Lot 6 Oak Ct (PID 17)', 390, 0.1), c('Lot 6 Oak Ct, Town', 390, 0.1), { ...c('1 Pine', 150, 0.2), date_sold: 'Nov 2026 (pending)' }, { ...c('2 Pine', 735, 0.2), date_sold: 'listed 2026' }], 2, 'lot');
+  t('comp pick: one sale written twice counts once, and pending or for-sale homes are not sales', messy.wide.n === 2, messy.wide.comps.map((x) => x.address));
   const home = pickComps([{ price: 100000, sqft: 1000, distance_mi: 0.2 }, { price: 132000, sqft: 1100, distance_mi: 0.3 }, { price: 900000, sqft: 3000, distance_mi: 0.1 }], 1000, 'home');
   t('comp pick: houses are priced by the square foot and only similar sizes count', home.near.n === 2 && home.near.value === 110000, home.near);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H82 ' + (e.stack || e) + '\n'; }

@@ -177,13 +177,13 @@ function tiers(r) {
   const p = picked(r.deal, r.pull);
   if (!p) return '';
   const signed = (x) => (x > 0 ? '+' : '') + x + '%';
-  const head = (t, what) => {
-    const sizes = t.comps.map((c) => sizeDiff(c, p.size, p.kind)).filter((x) => x !== null);
+  const head = (t, what, size, kind) => {
+    const sizes = t.comps.map((c) => sizeDiff(c, size, kind)).filter((x) => x !== null);
     return `${t.n} ${what}${t.avgMiles === null ? '' : `, average ${t.avgMiles} mi`}${sizes.length ? `, size ${signed(Math.min(...sizes))} to ${signed(Math.max(...sizes))} vs yours` : ''}`;
   };
-  const line = (label, m, what) => (!m?.near.n ? '' : `<div>${label}, nearest ${head(m.near, what)}: <strong>${money(m.near.value)}</strong> (${money(m.near.low)} to ${money(m.near.high)})</div>${
-    m.wide.n > m.near.n ? `<div class="muted">Wider, ${head(m.wide, what)}: middle ${money(m.wide.value)}, highest ${money(m.wide.high)}</div>` : ''}`);
-  const out = line(p.kind === 'lot' ? 'Land as is' : 'ARV', p.main, 'sales') + line('As is', p.asIs, 'sales') + (p.built?.near.n >= 2 ? line('With a new home', p.built, 'new homes') : '');
+  const line = (label, m, what, size = p.size, kind = p.kind) => (!m?.near.n ? '' : `<div>${label}, nearest ${head(m.near, what, size, kind)}: <strong>${money(m.near.value)}</strong> (${money(m.near.low)} to ${money(m.near.high)})</div>${
+    m.wide.n > m.near.n ? `<div class="muted">Wider, ${head(m.wide, what, size, kind)}: middle ${money(m.wide.value)}, highest ${money(m.wide.high)}</div>` : ''}`);
+  const out = line(p.kind === 'lot' ? 'Land as is' : 'ARV', p.main, 'sales') + line('As is', p.asIs, 'sales') + (p.built?.near.n >= 2 ? line('With a new home', p.built, 'new homes', p.homeSize, 'home') : '');
   return out ? `<div class="small" style="margin-top:4px">${out}</div>` : '';
 }
 

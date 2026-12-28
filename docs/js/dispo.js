@@ -78,9 +78,10 @@ export function picked(d, pull) {
   const all = mine.comps || rec.comps || [], sold = all.filter((c) => c.kind === 'sold');
   if (!size || !sold.length) return null;
   const kind = land ? 'lot' : 'home', asIs = land ? [] : sold.filter((c) => c.condition === 'unrenovated');
-  return { kind, size, main: pickComps(land ? sold : sold.filter((c) => c.condition !== 'unrenovated'), size, kind),
+  const homeSize = num(rec.land?.analysis?.home_sqft) || num(rec.land?.model?.home_sqft);      // the house the lot can carry
+  return { kind, size, homeSize, main: pickComps(land ? sold : sold.filter((c) => c.condition !== 'unrenovated'), size, kind),
     asIs: asIs.length >= 2 ? pickComps(asIs, size, kind) : null,
-    built: land ? pickComps(all.filter((c) => c.kind === 'built'), num(rec.land?.analysis?.home_sqft) || num(rec.land?.model?.home_sqft), 'home') : null };
+    built: land ? pickComps(all.filter((c) => c.kind === 'built'), homeSize, 'home') : null };
 }
 
 /** What the property is worth (houses: the after-repair value; land: the land itself), and where that number came from. */
@@ -116,7 +117,7 @@ export function askShares(d, pull) {
   } else {
     const rehab = mine.rehab !== undefined ? num(mine.rehab) : num(d.rehab) || (res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0);
     arv = value;
-    const sales = pick?.asIs?.near.value || 0;                     // real as-is sales beat "ARV minus repairs"
+    const sales = pick?.asIs?.near.n >= 2 ? pick.asIs.near.value : 0;      // two or more real as-is sales beat "ARV minus repairs"
     asIs = sales && sales < arv ? sales : rehab && arv > rehab ? arv - rehab : 0;
     asIsFrom = sales && sales < arv ? 'as-is sales' : 'as-is (ARV minus repairs)';
   }
