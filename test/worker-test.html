@@ -2787,6 +2787,12 @@ try {
   t('asking share: land is the lot as is and a finished home as ARV, which is left out if under the lot', askShares(land, rec(200000)).pctAsIs === 50 && askShares(land, rec(200000)).pctArv === 10 && askShares(land, rec(30000)).pctArv === null && askShares(land, rec(30000)).posted === 0);
   const never = worth(deal(), { arv_used: 120000, record: { comps: [{ kind: 'sold', price: 1 }] } });
   t('asking share: comps never checked on the map are not treated as confirmed', never.from === 'comps, not confirmed' && askShares(deal(), { arv_used: 120000, record: { comps: [{}] } }).unsure, never);
+  const tract = deal({ name: 'L-2 (Land)', asset_type: 'Land', price: 500000, rehab: 0, arv: 0 });
+  const small = { record: { check: { grade: 'A' }, subject: { acres: 32 }, comps: [{ kind: 'sold', price: 100000, acres: 2 }, { kind: 'sold', price: 200000, acres: 8 }] } };
+  const w = worth(tract, small);
+  t('asking share: small lots do not inflate a big tract, and with no similar size the value is not confirmed', w.value === 400000 && w.from === 'comps, not confirmed', w);
+  const alike = { record: { check: { grade: 'A' }, subject: { acres: 1 }, comps: [{ kind: 'sold', price: 40000, acres: 1 }, { kind: 'sold', price: 60000, acres: 1 }, { kind: 'sold', price: 900000, acres: 20 }] } };
+  t('asking share: similar-size sales are used when there are two', worth(tract, alike).value === 50000 && worth(tract, alike).from === 'comps');
 } catch (e) { fail++; out.textContent += 'EXCEPTION H81 ' + (e.stack || e) + '\n'; }
 // H79: land offers
 try {

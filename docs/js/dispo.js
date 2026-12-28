@@ -68,19 +68,30 @@ export function compStats(comps) {
     ppa: median(sold.map((c) => (num(c.acres) ? num(c.price) / num(c.acres) : num(c.ppa)))) };
 }
 
+/** Land: a lot twice the size does not sell for twice the price, so each sold lot is brought to this size by the square root of the difference (rule H81).
+ *  Sales between half and double the size are used when there are two or more; `alike` says how many. */
+export function lotValue(comps, acres) {
+  const sold = (comps || []).filter((c) => c.kind === 'sold' && !c.excluded && num(c.price) && num(c.acres));
+  const alike = sold.filter((c) => num(c.acres) >= acres * 0.5 && num(c.acres) <= acres * 2), pool = alike.length >= 2 ? alike : sold;
+  return { value: acres && pool.length ? Math.round(median(pool.map((c) => num(c.price) * Math.sqrt(acres / num(c.acres))))) : 0, alike: alike.length };
+}
+
 /** What the property is worth (houses: the after-repair value; land: the land itself), and where that number came from. */
 export function worth(d, pull) {
   const mine = mineOf(d), land = isLand(d), rec = pull?.record || {}, sub = rec.subject || {};
   if (num(mine.value)) return { value: num(mine.value), from: 'your number' };
+  const acres = num(mine.facts?.acres) || num(sub.acres);
   if (mine.comps) {
     const s = compStats(mine.comps);
-    const by = land ? s.ppa * num(sub.acres) : s.ppsf * num(sub.sqft);
+    const by = land ? lotValue(mine.comps, acres).value : s.ppsf * num(sub.sqft);
     if (by || s.price) return { value: Math.round(by || s.price), from: 'your comps' };
   }
   // a land record's ARV is the value AFTER building a house, so land uses the land value instead
-  const pulled = land ? num(rec.adjusted?.land_value) || num(rec.land?.analysis?.land_value) : num(pull?.arv_used);
+  const lot = land ? lotValue(rec.comps, acres) : null;
+  const pulled = land ? num(rec.adjusted?.land_value) || lot.value || num(rec.land?.analysis?.land_value) : num(pull?.arv_used);
   // H77: comps that could not be confirmed on the map count like a guess
-  const unchecked = rec.check ? rec.check.grade === 'C' : !!rec.comps?.length;   // never checked on the map counts the same as failing the check
+  // never checked on the map, or (land) fewer than two sales of a similar size, counts the same as failing the check
+  const unchecked = (rec.check ? rec.check.grade === 'C' : !!rec.comps?.length) || (!!lot?.value && lot.alike < 2);
   if (pulled) return { value: pulled, from: unchecked && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps' };
   if (!land && num(d.arv)) return { value: num(d.arv), from: "poster's ARV" };
   return { value: 0, from: '' };
