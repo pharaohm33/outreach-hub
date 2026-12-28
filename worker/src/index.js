@@ -154,6 +154,10 @@ const SCHEMA = [
   // every email the hub put in your mailbox's Drafts folder (it only drafts: nothing here was ever sent by the hub)
   // H78: the dated history of a deal: what you wrote, what research found, what buyers said. Lines are only ever added (you can remove one); nothing here is texted to anyone.
   `CREATE TABLE IF NOT EXISTS deal_log (id INTEGER PRIMARY KEY AUTOINCREMENT, deal_id INTEGER NOT NULL, at INTEGER NOT NULL, by_whom TEXT NOT NULL DEFAULT 'you', text TEXT NOT NULL)`,
+  // H79: lots you might make an offer on (from your Propwire / Redfin files). Nothing here texts anyone.
+  `CREATE TABLE IF NOT EXISTS land_leads (id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT NOT NULL UNIQUE, address TEXT NOT NULL, city TEXT NOT NULL DEFAULT '', state TEXT NOT NULL DEFAULT '', zip TEXT NOT NULL DEFAULT '', county TEXT NOT NULL DEFAULT '', apn TEXT NOT NULL DEFAULT '',
+    acres REAL, zoning TEXT NOT NULL DEFAULT '', asking REAL, dom INTEGER, listed_seen_at INTEGER, reduced_on TEXT NOT NULL DEFAULT '', listing_url TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '', agent_phone TEXT NOT NULL DEFAULT '', agent_email TEXT NOT NULL DEFAULT '',
+    estimated_value REAL, value_override REAL, hot INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'new', template TEXT NOT NULL DEFAULT '', notes TEXT NOT NULL DEFAULT '', data TEXT NOT NULL DEFAULT '', log TEXT NOT NULL DEFAULT '', share_token TEXT NOT NULL DEFAULT '', packet TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS agent_jobs (id INTEGER PRIMARY KEY, type TEXT NOT NULL, deal_id INTEGER NOT NULL DEFAULT 0, args TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', options TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL, taken_at INTEGER NOT NULL DEFAULT 0, done_at INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS email_drafts (
     id INTEGER PRIMARY KEY AUTOINCREMENT, contact_id INTEGER NOT NULL DEFAULT 0, deal_id INTEGER NOT NULL DEFAULT 0, to_addr TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
@@ -852,9 +856,14 @@ async function takeJob(env, busy, can = []) {
   await saveSettings(env, { panel_seen_at: now });
   if (busy) return { job: null };   // it is running something: it only says it is there
   // H77: an older panel would mistake a research job for a buyer pull, so only one that says it can research gets it
-  const j = await first(env, "SELECT * FROM agent_jobs WHERE status = 'queued' AND created_at > ? AND (type != 'research' OR ? = 1) ORDER BY id LIMIT 1", now - JOB_WAIT_MS, can.includes('research') ? 1 : 0);
+  const j = await first(env, "SELECT * FROM agent_jobs WHERE status = 'queued' AND created_at > ? AND (type NOT IN ('research', 'land') OR instr(?, ',' || type || ',') > 0) ORDER BY id LIMIT 1", now - JOB_WAIT_MS, `,${can.join(',')},`);
   if (!j || !(await run(env, "UPDATE agent_jobs SET status = 'taken', taken_at = ? WHERE id = ? AND status = 'queued'", now, j.id)).meta.changes) return { job: null };
   const args = JSON.parse(j.args || '{}'), ids = j.type === 'pull' ? [j.deal_id] : args.deals || [];
+  if (j.type === 'land') {
+    const leads = [];
+    for (const id of args.leads || []) { const l = await first(env, 'SELECT id, address, city, state, zip, county, acres, zoning, asking, value_override FROM land_leads WHERE id = ?', id); if (l) leads.push(l); }
+    return { job: { id: j.id, type: j.type, engine: args.engine, leads, deals: [] } };
+  }
   const deals = [];
   for (const id of ids) { const d = await first(env, "SELECT id, name, city, state, asset_type, price, arv, link FROM deals WHERE id = ? AND status = 'active'", id); if (d) deals.push(d); }
   return { job: { id: j.id, type: j.type, scope: args.scope, count: args.count, what: args.what, engine: args.engine, redo: args.redo, deals } };
@@ -867,7 +876,7 @@ async function jobDone(env, id, body) {
   if (j.status !== 'taken') return { ok: true };   // already given up on: the counts are kept, you are not told twice
   await run(env, 'UPDATE agent_jobs SET status = ?, note = ?, done_at = ? WHERE id = ?', ok ? 'done' : 'failed', note, Date.now(), id);
   if (j.type === 'count') await sendAdvice(env, id, ok ? '' : `⚠️ Xleads check: ${note}\n\n`);
-  else if (!ok) await sendTelegram(env, `⚠️ ${j.type === 'research' ? 'Deal research did not fully finish' : 'The buyer pull did not finish'}: ${note || 'see the agent panel.'}`, undefined, 'deals');
+  else if (!ok) await sendTelegram(env, `⚠️ ${j.type === 'research' ? 'Deal research did not fully finish' : j.type === 'land' ? 'Land comps did not fully finish' : 'The buyer pull did not finish'}: ${note || 'see the agent panel.'}`, undefined, 'deals');
   return { ok: true };
 }
 /** A job your Mac never picked up or never finished: say so instead of waiting in silence. */
@@ -878,7 +887,7 @@ async function expireJobs(env) {
       OR (status = 'taken' AND taken_at < CASE type WHEN 'count' THEN ?3 ELSE ?4 END) LIMIT 3`, now - 10 * 60000, now - JOB_WAIT_MS, now - 45 * 60000, now - 6 * 3600000)) {
     if (!(await run(env, "UPDATE agent_jobs SET status = 'failed', done_at = ? WHERE id = ? AND status = ?", now, j.id, j.status)).meta.changes) continue;
     if (j.type === 'count') await sendAdvice(env, j.id, '⚠️ Your Mac did not finish the Xleads check, so these use the last saved counts.\n\n');
-    else await sendTelegram(env, j.type === 'research' ? '⚠️ Deal research was not picked up or not finished by the agent panel on your Mac. Open it (./run.sh ui) and press Research again.'
+    else await sendTelegram(env, j.type === 'land' ? '⚠️ Land comps were not picked up or not finished by the agent panel on your Mac. Open it (./run.sh ui) and press Get comps again.' : j.type === 'research' ? '⚠️ Deal research was not picked up or not finished by the agent panel on your Mac. Open it (./run.sh ui) and press Research again.'
       : '⚠️ A buyer pull was not picked up or not finished by the agent panel on your Mac. Send /pullxleads again when it is open.', undefined, 'deals');
   }
 }
@@ -1661,6 +1670,67 @@ function editAnalysis(stored, patch) {
   const out = JSON.stringify(a);
   return out === '{}' ? '' : out;
 }
+/* ---------- H79: land offers ---------- */
+const LAND_STATUSES = ['new', 'texted', 'send_offer', 'offer_sent', 'countered', 'accepted', 'passed', 'dead'];
+const LAND_TEXT = { address: 160, city: 60, state: 2, zip: 10, county: 60, apn: 40, zoning: 60, reduced_on: 10, listing_url: 400, agent_name: 80, agent_phone: 20, agent_email: 120, template: 12, notes: 4000 };
+const LAND_NUMBERS = ['acres', 'asking', 'dom', 'estimated_value', 'value_override'];
+const landKey = (x) => [x.address, x.zip || `${x.city || ''} ${x.state || ''}`].join(' ').toLowerCase().replace(/\bstreet\b/g, 'st').replace(/\broad\b/g, 'rd').replace(/\bavenue\b/g, 'ave').replace(/\bdrive\b/g, 'dr').replace(/\blane\b/g, 'ln').replace(/[^a-z0-9]/g, '');
+/** Only the fields you may set, cleaned. */
+function landFields(body) {
+  const out = {};
+  for (const [k, n] of Object.entries(LAND_TEXT)) if (k in body) out[k] = String(body[k] ?? '').trim().slice(0, n);
+  for (const k of LAND_NUMBERS) if (k in body) { const v = body[k] === '' || body[k] === null ? null : Number(String(body[k]).replace(/[$,\s]/g, '')); if (v === null || (Number.isFinite(v) && v >= 0)) out[k] = v; }
+  if (out.agent_phone) out.agent_phone = normPhone(out.agent_phone) || '';
+  if (out.state) out.state = out.state.toUpperCase();
+  if ('dom' in out) out.listed_seen_at = Date.now();
+  if ('hot' in body) out.hot = body.hot ? 1 : 0;
+  return out;
+}
+const addDated = (log, text) => { let list = []; try { list = JSON.parse(log || '[]'); } catch { /* starts again */ } return JSON.stringify([{ at: Date.now(), text: String(text).slice(0, 600) }, ...list].slice(0, 60)); };
+/** Who was texted about which lot and whether they wrote back, read from the messages themselves so there is nothing to tick. */
+async function landContact(env, leads) {
+  const rows = await all(env, `SELECT l.id, min(o.created_at) AS texted_at, max(i.id) IS NOT NULL AS replied FROM land_leads l JOIN contacts c ON c.phone = l.agent_phone
+    JOIN messages o ON o.contact_id = c.id AND o.direction = 'out' AND instr(lower(o.body), lower(trim(substr(l.address, 1, instr(l.address || ',', ',') - 1)))) > 0
+    LEFT JOIN messages i ON i.contact_id = c.id AND i.direction = 'in' AND i.created_at >= o.created_at WHERE l.agent_phone != '' GROUP BY l.id`);
+  const by = new Map(rows.map((r) => [r.id, r]));
+  return leads.map((l) => ({ ...l, texted: by.has(l.id), replied: !!by.get(l.id)?.replied }));
+}
+/** An agent texts back an email address: it is put on the lot(s) they were texted about. */
+async function landEmail(env, phone, email) {
+  const mine = await all(env, "SELECT id, address, log FROM land_leads WHERE agent_phone = ? AND status IN ('new', 'texted', 'countered', 'send_offer') ORDER BY updated_at DESC LIMIT 100", phone);
+  const texted = new Set((await landContact(env, mine.map((l) => ({ ...l, agent_phone: phone })))).filter((l) => l.texted).map((l) => l.id));
+  const lots = mine.filter((l) => texted.has(l.id) || (!texted.size && mine.length === 1));
+  for (const l of lots) await run(env, "UPDATE land_leads SET agent_email = ?, status = 'send_offer', log = ?, updated_at = ? WHERE id = ?", email, addDated(l.log, `They gave their email: ${email}`), Date.now(), l.id);
+  return lots;
+}
+
+/* ---------- H80: the page you send your buyers ---------- */
+/** Only these fields can ever reach a buyer: there is nowhere to put your offer, the listing agent, or the owner. */
+function cleanPacket(p) {
+  const s = (v, n) => String(v ?? '').trim().slice(0, n), n = (v) => { const x = Number(v); return Number.isFinite(x) && x > 0 ? Math.round(x * 100) / 100 : 0; };
+  return { price: n(p.price), value: n(p.value), post_value: n(p.post_value), acres: n(p.acres), zoning: s(p.zoning, 60), area: s(p.area, 80), address: s(p.address, 160), flood: s(p.flood, 80), wetlands: s(p.wetlands, 160), note: s(p.note, 600),
+    comps: (Array.isArray(p.comps) ? p.comps : []).slice(0, 12).map((c) => ({ address: s(c.address, 160), price: n(c.price), acres: n(c.acres), date_sold: s(c.date_sold, 20), distance_mi: n(c.distance_mi), zoning: s(c.zoning, 60) })) };
+}
+async function serveBuyerPage(env, url) {
+  const token = url.pathname.slice('/pk/'.length);
+  const lead = /^[a-f0-9]{32}$/.test(token) ? await first(env, "SELECT packet, updated_at FROM land_leads WHERE share_token = ?", token) : null;
+  const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-robots-tag': 'noindex', 'referrer-policy': 'no-referrer' };
+  if (!lead) return new Response('<!doctype html><meta charset="utf-8"><p>This page is no longer available.</p>', { status: 404, headers });
+  let p = {};
+  try { p = cleanPacket(JSON.parse(lead.packet || '{}')); } catch { p = cleanPacket({}); }
+  const e = (v) => String(v).replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`), m = (v) => (v ? '$' + Math.round(v).toLocaleString('en-US') : '');
+  const row = (k, v) => (v ? `<tr><th>${k}</th><td>${e(v)}</td></tr>` : '');
+  return new Response(`<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lot in ${e(p.area)}</title>
+<style>body{font:16px/1.45 system-ui,sans-serif;max-width:720px;margin:0 auto;padding:20px;color:#111}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:7px 8px;border-bottom:1px solid #ddd;vertical-align:top}.price{font-size:30px;font-weight:700}.small{font-size:13px;color:#555}@media print{button{display:none}}</style>
+<h1>${p.acres ? e(p.acres) + ' acre lot' : 'Vacant lot'} in ${e(p.area)}</h1>
+<div class="price">${m(p.price) || 'Ask for price'}</div><p>Cash. Sold as-is.</p>
+<table>${row('Address', p.address || 'Ask and we will send it')}${row('Lot size', p.acres ? `${p.acres} acres (${Math.round(p.acres * 43560).toLocaleString('en-US')} sq ft)` : '')}${row('Zoning', p.zoning)}${row('Value from sold lots nearby', m(p.value))}${row('Finished new home value (estimate)', m(p.post_value))}${row('Flood map (FEMA, at the street)', p.flood)}${row('Wetlands map (at the street)', p.wetlands)}</table>
+${p.note ? `<p>${e(p.note)}</p>` : ''}
+${p.comps.length ? `<h2>Sold lots nearby</h2><table><tr><th>Address</th><th>Sold for</th><th>Acres</th><th>When</th><th>Miles</th></tr>${p.comps.map((c) => `<tr><td>${e(c.address)}${c.zoning ? `<div class="small">${e(c.zoning)}</div>` : ''}</td><td>${m(c.price)}</td><td>${c.acres || ''}</td><td>${e(c.date_sold)}</td><td>${c.distance_mi || ''}</td></tr>`).join('')}</table>` : ''}
+<p><button onclick="print()">Print or save as PDF</button></p>
+<p class="small">Offered by Suede Buffalo LLC, subject to our closing with the seller. Figures come from public records and online research and can be wrong or out of date: check zoning, utilities, access, flood, wetlands, title and value yourself before you buy. Updated ${new Date(lead.updated_at).toLocaleDateString('en-US', { timeZone: 'America/New_York' })}.</p>`, { headers });
+}
+
 /* ---------- H78: the dated history ---------- */
 const addLog = (env, dealId, by, text, at = Date.now()) => run(env, 'INSERT INTO deal_log(deal_id, at, by_whom, text) VALUES(?, ?, ?, ?)', dealId, at, by, String(text).trim().slice(0, 4000));
 const noteLines = (t) => String(t || '').split('\n').map((x) => x.trim()).filter(Boolean);
@@ -1834,6 +1904,7 @@ export default {
       else if (url.pathname.startsWith('/audio/')) res = await serveAudio(env, url);
       else if (url.pathname.startsWith('/vm/')) res = await serveVoicemail(env, request, url);
       else if (url.pathname.startsWith('/mm/')) res = await serveMedia(env, url);
+      else if (url.pathname.startsWith('/pk/')) res = await serveBuyerPage(env, url);
       else if (url.pathname.startsWith('/api/')) res = await api(request, env, url);
       else res = json({ ok: true, service: 'outreach-hub' });
     } catch (e) {
@@ -2075,7 +2146,10 @@ async function webhook(request, env, url, ctx) {
       if (!why && /^\W*(yes|yeah|yep|sure|absolutely)\b/i.test(body) && /walkthrough\?|making an offer/i.test((await first(env, "SELECT body FROM messages WHERE contact_id = ? AND direction = 'out' AND status != 'cancelled' ORDER BY id DESC LIMIT 1", c.id))?.body || '')) why = 'said yes to a walkthrough or offer';
       if (why && await star(env, c.id, why)) acts.push(`⭐ Starred: ${why}.`);
     }
-    const askedEmail = emailReady(env) ? findEmail(body) : '';
+    // H79: a listing agent you texted about a lot gives their email
+    const landLots = !stop && !wrong && !cursed && findEmail(body) ? await landEmail(env, phone, findEmail(body)).catch(() => []) : [];
+    if (landLots.length) acts.push(`Land offer: they gave their email for ${landLots.map((l) => l.address).join('; ')}. Open Land Offers to make the written offer.`);
+    const askedEmail = !landLots.length && emailReady(env) ? findEmail(body) : '';
     if (askedEmail) {
       const canDraft = deal && !stop && !wrong && !cursed && !c.dnc && !(c.sms_opt_out);
       acts.push(canDraft ? `They gave an email address (${askedEmail}): saving the deal email to your Drafts folder. It is never sent for you.` : `They gave an email address (${askedEmail}). Ask Claude to prepare the email: it goes into your Drafts folder and is never sent for you.`);
@@ -2273,6 +2347,8 @@ function audienceWhere(q) {
   const base = "c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number'";
   let where = f.where ? `WHERE ${base} AND ${f.where.replace(/^WHERE /, '').replace(/\b(tags|status|id)\b/g, 'c.$1')}` : `WHERE ${base}`;
   const b = [...f.b];
+  // H79: listing agents from Land Offers are not buyers: a campaign reaches them only if you pick their tag
+  if (q.tag !== 'land-agent') where += " AND c.tags NOT LIKE '%,land-agent,%'";
   // H41: a buyer who already got a text about this deal (from any campaign but the one being queued) is never texted again for it by a new campaign. Only a deliberate re-text (allowRetext, never set by the page) skips this.
   if (q.deal && !q.allowRetext) {
     where += ` AND c.id NOT IN (SELECT m.contact_id FROM messages m JOIN campaigns ca ON ca.id = m.campaign_id WHERE ca.deal_id = ? AND ca.id != ? AND m.direction = 'out' AND m.status IN ('queued', 'sending', 'sent', 'delivered'))`;
@@ -4085,6 +4161,102 @@ const ROUTES = [
     return { ok: true };
   }],
   ['DELETE', /^\/deals\/(\d+)\/log\/(\d+)$/, async ({ env, args }) => ({ removed: (await run(env, 'DELETE FROM deal_log WHERE id = ? AND deal_id = ?', Number(args[1]), Number(args[0]))).meta.changes })],
+  /* H79: land offers. Importing and reading never texts anyone. */
+  ['GET', /^\/land$/, async ({ env }) => {
+    const leads = await all(env, "SELECT * FROM land_leads ORDER BY id DESC LIMIT 1500");
+    const job = await first(env, "SELECT status, note, args, created_at FROM agent_jobs WHERE type = 'land' ORDER BY id DESC LIMIT 1");
+    let rules = {};
+    try { rules = JSON.parse((await first(env, "SELECT value FROM meta WHERE key = 'land_rules'"))?.value || '{}'); } catch { /* the built-in rules */ }
+    return { leads: await landContact(env, leads), rules, panel: panelAlive(await getSettings(env)), job: job ? { status: job.status, note: job.note, created_at: job.created_at, lots: (JSON.parse(job.args || '{}').leads || []).length } : null };
+  }],
+  ['PUT', /^\/land\/rules$/, async ({ env, body }) => {
+    const out = {};
+    for (const [k, v] of Object.entries(body.rules || {}).slice(0, 30)) out[String(k).slice(0, 30)] = typeof v === 'number' ? v : String(v).slice(0, 120);
+    await run(env, "INSERT INTO meta(key, value) VALUES('land_rules', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify(out));
+    return { rules: out };
+  }],
+  ['POST', /^\/land\/import$/, async ({ env, body }) => {
+    const rows = Array.isArray(body.rows) ? body.rows : [];
+    if (rows.length > 250) throw new ApiError(400, 'Send at most 250 lots at a time.');
+    const now = Date.now(), stmts = [], before = (await first(env, 'SELECT count(*) AS n FROM land_leads')).n;
+    let skipped = 0;
+    for (const raw of rows) {
+      const f = landFields(raw || {});
+      const key = f.address && (f.zip || f.city) ? landKey(f) : '';
+      if (!key) { skipped++; continue; }
+      // a second file (say Redfin after Propwire) fills in and updates; it never blanks what is there, and never touches comps, notes or status
+      for (const k of Object.keys(f)) if (f[k] === '' || f[k] === null) delete f[k];
+      if (!('dom' in f)) delete f.listed_seen_at;
+      const cols = Object.keys(f);
+      stmts.push(prep(env, `INSERT INTO land_leads(key, ${cols.join(', ')}, created_at, updated_at) VALUES(?, ${cols.map(() => '?').join(', ')}, ?, ?) ON CONFLICT(key) DO UPDATE SET ${cols.filter((c) => c !== 'address').map((c) => `${c} = excluded.${c}`).concat('updated_at = excluded.updated_at').join(', ')}`,
+        key, ...cols.map((c) => f[c]), now, now));
+    }
+    if (stmts.length) await env.DB.batch(stmts);
+    const added = (await first(env, 'SELECT count(*) AS n FROM land_leads')).n - before;
+    return { added, updated: stmts.length - added, skipped };
+  }],
+  ['POST', /^\/land\/comps$/, async ({ env, body }) => {
+    const ids = [];
+    for (const n of (Array.isArray(body.ids) ? body.ids : []).slice(0, 25)) if (await first(env, 'SELECT id FROM land_leads WHERE id = ?', Number(n))) ids.push(Number(n));
+    if (!ids.length) throw new ApiError(400, 'Pick at least one lot.');
+    if (await first(env, "SELECT 1 AS x FROM agent_jobs WHERE type = 'land' AND status IN ('queued', 'taken') AND created_at > ?", Date.now() - 6 * 3600000)) throw new ApiError(400, 'Comps are already lined up or running.');
+    await queueJob(env, 'land', 0, { leads: ids, engine: body.engine === 'deepseek' ? 'deepseek' : 'auto' });
+    return { ok: true, lots: ids.length, panel: panelAlive(await getSettings(env)) };
+  }],
+  ['DELETE', /^\/land\/comps$/, async ({ env }) => ({ cancelled: (await run(env, "UPDATE agent_jobs SET status = 'failed', note = 'cancelled', done_at = ? WHERE type = 'land' AND status = 'queued'", Date.now())).meta.changes })],
+  // what the agent found for one lot
+  ['POST', /^\/land\/(\d+)\/found$/, async ({ env, args, body }) => {
+    const lead = need(await first(env, 'SELECT id, data, log, zoning FROM land_leads WHERE id = ?', Number(args[0])), 'Lot not found');
+    let kept = {};
+    try { kept = JSON.parse(lead.data || '{}'); } catch { /* replaced */ }
+    for (const k of ['comps', 'check', 'flood', 'wetlands', 'engine', 'model']) if (body[k] !== undefined && body[k] !== null) kept[k] = body[k];
+    kept.at = Date.now();
+    const json = JSON.stringify(kept);
+    if (json.length > 60000) throw new ApiError(400, 'That record is too big.');
+    await run(env, 'UPDATE land_leads SET data = ?, log = ?, updated_at = ? WHERE id = ?', json, String(body.log || '').trim() ? addDated(lead.log, body.log) : lead.log, Date.now(), lead.id);
+    if (Number(body.job_id)) await run(env, "UPDATE agent_jobs SET note = ? WHERE id = ? AND status = 'taken'", String(body.step || '').slice(0, 60), Number(body.job_id));
+    return { ok: true };
+  }],
+  ['PUT', /^\/land\/(\d+)$/, async ({ env, args, body }) => {
+    const lead = need(await first(env, 'SELECT * FROM land_leads WHERE id = ?', Number(args[0])), 'Lot not found');
+    const f = landFields(body);
+    delete f.address;
+    let log = lead.log;
+    if (LAND_STATUSES.includes(body.status) && body.status !== lead.status) { f.status = body.status; log = addDated(log, `Status: ${body.status.replace('_', ' ')}`); }
+    for (const [k, label] of [['asking', 'Asking price'], ['value_override', 'Your own value']]) if (k in f && f[k] !== lead[k]) log = addDated(log, `${label}: ${f[k] === null ? 'removed' : '$' + f[k]}`);
+    if (String(body.say || '').trim()) log = addDated(log, body.say);
+    if (body.comps && Array.isArray(body.comps)) {   // you struck comps out or added one
+      let kept = {};
+      try { kept = JSON.parse(lead.data || '{}'); } catch { /* replaced */ }
+      kept.comps = body.comps.slice(0, 60);
+      f.data = JSON.stringify(kept).slice(0, 60000);
+    }
+    const cols = Object.keys(f);
+    await run(env, `UPDATE land_leads SET ${cols.map((c) => `${c} = ?`).concat('log = ?', 'updated_at = ?').join(', ')} WHERE id = ?`, ...cols.map((c) => f[c]), log, Date.now(), lead.id);
+    return (await landContact(env, [await first(env, 'SELECT * FROM land_leads WHERE id = ?', lead.id)]))[0];
+  }],
+  // H80: the buyer page, for an accepted lot only. The address is unguessable; you can switch it off.
+  ['POST', /^\/land\/(\d+)\/packet$/, async ({ env, args, body, origin }) => {
+    const lead = need(await first(env, 'SELECT id, status, share_token, log FROM land_leads WHERE id = ?', Number(args[0])), 'Lot not found');
+    if (lead.status !== 'accepted') throw new ApiError(400, 'Make the buyer page once the offer is accepted.');
+    const p = cleanPacket(body.packet || {}), token = lead.share_token || crypto.randomUUID().replace(/-/g, '');
+    await run(env, 'UPDATE land_leads SET share_token = ?, packet = ?, log = ?, updated_at = ? WHERE id = ?', token, JSON.stringify(p), addDated(lead.log, `Buyer page ${lead.share_token ? 'updated' : 'made'}: $${p.price}${p.address ? ', with the address' : ''}`), Date.now(), lead.id);
+    return { url: `${origin}/pk/${token}` };
+  }],
+  ['DELETE', /^\/land\/(\d+)\/packet$/, async ({ env, args }) => ({ off: (await run(env, "UPDATE land_leads SET share_token = '', packet = '', updated_at = ? WHERE id = ?", Date.now(), Number(args[0]))).meta.changes })],
+  ['DELETE', /^\/land\/(\d+)$/, async ({ env, args }) => ({ removed: (await run(env, 'DELETE FROM land_leads WHERE id = ?', Number(args[0]))).meta.changes })],
+  // the listing agent as a contact, so the text can be written in the inbox. Nothing is sent here.
+  ['POST', /^\/land\/(\d+)\/contact$/, async ({ env, args }) => {
+    const lead = need(await first(env, 'SELECT id, agent_name, agent_phone FROM land_leads WHERE id = ?', Number(args[0])), 'Lot not found');
+    if (!lead.agent_phone) throw new ApiError(400, 'Add the listing agent’s mobile number first.');
+    let c = await first(env, 'SELECT id, dnc, sms_opt_out FROM contacts WHERE phone = ?', lead.agent_phone);
+    if (c && (c.dnc || c.sms_opt_out)) throw new ApiError(400, 'This number asked not to be texted.');
+    if (!c) {
+      const [firstName, ...rest] = String(lead.agent_name || '').trim().split(/\s+/), now = Date.now();
+      c = { id: (await run(env, "INSERT INTO contacts(phone, first_name, last_name, tags, created_at, updated_at) VALUES(?, ?, ?, ',land-agent,', ?, ?)", lead.agent_phone, firstName || '', rest.join(' '), now, now)).meta.last_row_id };
+    }
+    return { contact_id: c.id };
+  }],
   // H73: bring the buyer summary in the deal's notes up to date (the screen asks by itself; force = you pressed the button)
   ['POST', /^\/deals\/(\d+)\/feedback$/, async ({ env, args, body }) => {
     const deal = need(await first(env, 'SELECT * FROM deals WHERE id = ?', Number(args[0])), 'Deal not found');

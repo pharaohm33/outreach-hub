@@ -2776,10 +2776,82 @@ try {
   await call('DELETE', `/deals/${deal}`);
   t('history: deleting a deal removes its history', be.sdb.exec(`SELECT count(*) FROM deal_log WHERE deal_id = ${deal}`)[0].values[0][0] === 0);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H77 ' + (e.stack || e) + '\n'; }
+// H79: land offers
+try {
+  const L = await import('../docs/js/landmath.js');
+  const now = Date.parse('2026-12-27T12:00:00');
+  const comp = (price, acres = 0.25, extra = {}) => ({ kind: 'sold', address: `${price} Oak Rd`, price, acres, zoning: 'RS-1', date_sold: 'Oct 2026', verified: true, excluded: false, ...extra });
+  const lot = (o = {}, comps = [comp(38000), comp(40000), comp(42000)]) => ({ id: 1, address: '5 Pine St', city: 'Lehigh Acres', state: 'FL', zip: '33971', acres: 0.25, zoning: 'residential', asking: 30000, data: JSON.stringify({ comps }), ...o });
+  const a = L.analyzeLot(lot(), {}, now);
+  t('land offer: 53, 60 and 65 percent of the sold-lot value, resale at 70 with the builder paying closing costs', a.value === 40000 && a.grade === 'A' && a.first === 21000 && a.counter === 24000 && a.max === 26000 && a.resale === 28000 && a.costs === 0 && a.profit.first === 7000 && a.profit.counter === 4000 && a.profit.max === 2000 && a.verdict === 'Close', a);
+  t('land offer: a hot market raises what the builder pays to 75 percent', L.analyzeLot(lot({ hot: 1 }), {}, now).resale === 30000);
+  const dry = lot(); dry.data = JSON.stringify({ comps: [comp(38000), comp(40000), comp(42000)], flood: { at_point: 'not in a high-risk flood zone', nearby: 'not in a high-risk flood zone' } });
+  t('land offer: a lot outside the flood zone is not flagged for flood', !L.analyzeLot(dry, {}, now).flags.some((f) => /Flood/.test(f)), L.analyzeLot(dry, {}, now).flags);
+  const cut = new Date(now - 120 * 86400000).toISOString().slice(0, 10);
+  t('land offer: cheap and unsold 100 days after a price cut is skipped, and without a cut date you are told to check', L.analyzeLot(lot({ asking: 27000, reduced_on: cut }), {}, now).verdict.startsWith('Skip') && L.analyzeLot(lot({ asking: 27000, dom: 130, listed_seen_at: now }), {}, now).flags.some((f) => /when the price was last cut/.test(f)));
+  const odd = L.analyzeLot(lot({}, [comp(40000), comp(400000, 3), comp(90000, 0.25, { zoning: 'C-2 commercial' }), comp(20000, 0.25, { excluded: true })]), {}, now);
+  t('land offer: sold lots of another size or zoning are left out, and one comp is not enough to text', odd.value === 40000 && odd.used.length === 1 && odd.verdict === 'Check the comps' && L.analyzeLot(lot({}, []), {}, now).verdict === 'Needs comps', odd);
+  t('land offer: never more than they ask, and too thin a profit says so', L.analyzeLot(lot({ asking: 18000 }), {}, now).first === 18000 && L.analyzeLot(lot({}, [comp(9000), comp(9100), comp(9200)]), {}, now).verdict === 'Too thin');
+  const propwire = 'Id,Address,City,State,Zip,County,"Living Square Feet","Lot (Acres)","Lot (Square Feet)","Property Type","Estimated Value","Owner 1 Last Name"\n1,5 Pine St,Lehigh Acres,fl,33971,Lee,,0.25,10890,Vacant Land,45000,Smith\n2,9 House Rd,Lehigh Acres,FL,33971,Lee,1500,0.2,8712,Single Family,200000,Jones';
+  const redfin = 'ADDRESS,CITY,STATE OR PROVINCE,ZIP OR POSTAL CODE,PRICE,DAYS ON MARKET,LOT SIZE,PROPERTY TYPE,URL (SEE https://www.redfin.com FOR INFO)\n5 Pine Street,Lehigh Acres,FL,33971,"30,000",41,10890,Vacant Land,https://www.redfin.com/x';
+  const p = L.lotsFromCsv(propwire), r = L.lotsFromCsv(redfin);
+  t('land offer: reads a Propwire export and a Redfin file, leaving out houses and owner names', p.lots.length === 1 && p.buildings === 1 && p.has.asking === false && !JSON.stringify(p.lots).includes('Smith') && r.lots[0].asking === 30000 && r.lots[0].dom === 41 && r.lots[0].acres === 0.25 && r.lots[0].listing_url.includes('redfin'), { p, r });
+  const first = L.fillText(L.TEXTS[0].body, lot({ agent_name: 'Ana Diaz' }), a.first), replies = L.replyTexts(lot(), a).map((x) => x.body).join(' ');
+  t('land offer: the texts name your price and street, keep the quit line and never give away value or resale', /^Hi Ana,.*\$21,000 cash for 5 Pine St,/.test(first) && /Reply "quit" to opt out\.$/.test(first) && !/28,000|40,000 is|escrow|0% down|appraised/i.test(first + replies) && replies.includes('$24,000') && replies.includes('$38,000 to $42,000'), { first, replies });
+  const q = new URL(L.loiLink(lot(), a.first, { loiEmail: 'x@example.com' }, now)).searchParams;
+  t('land offer: the offer letter link is all cash, no appraisal contingency, earnest money at the end of due diligence', q.get('cash_emd') === 'end_dd' && q.get('appraisal_contingency') === 'off' && q.get('cash_financing') === 'none' && q.get('closing_cost_party') === 'buyer' && q.get('no_sc') === '1' && q.get('purchase_price') === '21000' && q.get('address') === '5 Pine St, Lehigh Acres, FL 33971', Object.fromEntries(q));
+
+  const texts = () => be.sdb.exec('SELECT count(*) FROM messages')[0].values[0][0], before = texts();
+  const imported = await call('POST', '/land/import', { rows: [...p.lots, { address: '7 Elm St', city: 'Ocala', state: 'FL', agent_name: 'Bo Kim', agent_phone: '(407) 555-0177' }, { address: 'no city' }] });
+  const merged = await call('POST', '/land/import', { rows: r.lots.map((x) => ({ ...x, agent_name: 'Ana Diaz', agent_phone: '407-555-0166' })) });
+  let all = (await call('GET', '/land')).data.leads;
+  const pine = () => all.find((x) => /Pine/.test(x.address));
+  t('land offer: a second file fills in the same lot instead of adding it again', imported.data.added === 2 && imported.data.skipped === 1 && merged.data.added === 0 && merged.data.updated === 1 && all.length === 2 && pine().asking === 30000 && pine().acres === 0.25 && pine().agent_phone === '+14075550166', { imported: imported.data, merged: merged.data, all });
+  await call('POST', '/land/comps', { ids: [pine().id] });
+  const old = (await call('POST', '/agent/jobs/take', { busy: false, can: ['research'] })).data.job;
+  const job = (await call('POST', '/agent/jobs/take', { busy: false, can: ['research', 'land'] })).data.job;
+  t('land offer: only a panel that knows land gets the job, with the lot and its size', !old && job?.type === 'land' && job.leads[0].acres === 0.25 && job.leads[0].zip === '33971' && !('agent_phone' in job.leads[0]), { old, job });
+  await call('POST', `/land/${pine().id}/found`, { comps: [comp(38000), comp(40000), comp(42000)], flood: { at_point: 'floodway', nearby: 'floodway' }, wetlands: { near: true, types: ['Freshwater Pond'] }, log: 'Comps: 3 sold lots kept', job_id: job.id, step: '1 of 1' });
+  await call('POST', `/agent/jobs/${job.id}/done`, { ok: true, note: '1 of 1 lot done' });
+  all = (await call('GET', '/land')).data.leads;
+  const found = L.analyzeLot(pine(), {});
+  t('land offer: comps, flood and wetlands come back onto the lot and are flagged', found.value === 40000 && found.flags.some((f) => /floodway/.test(f)) && found.flags.some((f) => /Freshwater Pond/.test(f)) && /3 sold lots kept/.test(pine().log), found);
+  const who = (await call('POST', `/land/${pine().id}/contact`)).data.contact_id;
+  t('land offer: opening the chat adds the agent as a contact and sends nothing', who > 0 && texts() === before, who);
+  const reach = async (tag) => (await call('POST', '/campaigns/preview', { tag })).data.total;
+  const okCount = be.sdb.exec("SELECT count(*) FROM contacts WHERE sms_opt_out = 0 AND dnc = 0 AND status != 'bad_number'")[0].values[0][0];
+  t('land offer: buyer campaigns leave listing agents out', (await reach('')) === okCount - 1 && (await reach('land-agent')) === 1, [await reach(''), okCount]);
+  await call('POST', `/contacts/${who}/messages`, { body: L.fillText(L.TEXTS[0].body, pine(), 21000) });
+  await be.webhook('/hook/sms', { From: '+14075550166', Body: 'Sure, send it to ana@realty.example', MessageSid: 'SMland1' });
+  all = (await call('GET', '/land')).data.leads;
+  t('land offer: an email texted back lands on the lot, which now wants the offer', pine().agent_email === 'ana@realty.example' && pine().status === 'send_offer' && pine().texted && pine().replied, pine());
+  await call('PUT', `/land/${pine().id}`, { status: 'countered', asking: 29000 });
+  all = (await call('GET', '/land')).data.leads;
+  t('land offer: status and price changes are dated in the history', /countered/.test(pine().log) && /29000/.test(pine().log), pine().log);
+  be.sdb.run(`UPDATE contacts SET dnc = 1 WHERE id = ${who}`);
+  const refused = await call('POST', `/land/${pine().id}/contact`);
+  t('land offer: an agent who asked not to be texted cannot be opened for a text', refused.status === 400, refused);
+  const early = await call('POST', `/land/${pine().id}/packet`, { packet: {} });
+  await call('PUT', `/land/${pine().id}`, { status: 'accepted' });
+  all = (await call('GET', '/land')).data.leads;
+  const pack = L.packetOf(pine(), L.analyzeLot(pine(), {}), {});
+  const made = (await call('POST', `/land/${pine().id}/packet`, { packet: { ...pack, offer: 21000, agent_name: 'Ana Diaz', note: '<script>x' } })).data;
+  const open = async (u) => { const res = await worker.fetch(new Request(u), be.env, {}); return { status: res.status, text: await res.text(), robots: res.headers.get('x-robots-tag') }; };
+  const page = await open(made.url);
+  t('buyer page: only an accepted lot gets one, with the comps and your price to buyers', early.status === 400 && pack.price === 28000 && page.status === 200 && page.text.includes('$28,000') && page.text.includes('40000 Oak Rd') && page.robots === 'noindex', { early, pack, page: page.status });
+  t('buyer page: it never shows your offer, the agent or the street address, and typed text cannot run', !/21,000|Ana Diaz|407|Pine|<script>x/.test(page.text) && page.text.includes('Ask and we will send it'), page.text);
+  const shown = L.packetOf(pine(), L.analyzeLot(pine(), {}), { showAddress: true, price: '31,500' });
+  const again = (await call('POST', `/land/${pine().id}/packet`, { packet: shown })).data;
+  const page2 = await open(again.url);
+  await call('DELETE', `/land/${pine().id}/packet`);
+  t('buyer page: ticking the address shows it on the same link, and switching it off kills the link', again.url === made.url && page2.text.includes('5 Pine St') && page2.text.includes('$31,500') && (await open(made.url)).status === 404 && (await open(made.url.replace(/.{32}$/, 'f'.repeat(32)))).status === 404, [again.url, made.url]);
+  await call('DELETE', `/land/${pine().id}`);
+  t('land offer: a removed lot is gone', (await call('GET', '/land')).data.leads.length === 1);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H79 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
-  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js', '../docs/js/dispo.js', '../docs/js/views/analysis.js'];
+  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js', '../docs/js/dispo.js', '../docs/js/views/analysis.js', '../docs/js/landmath.js', '../docs/js/views/land.js'];
   const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
   const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
   t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);

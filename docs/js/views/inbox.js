@@ -424,7 +424,9 @@ export default {
     const want = Number(params.get('c'));
     if (want) await openThread(want);
     // the Contacts page opens a conversation straight into the Acquisitions text or the deal snippets (Dispositions)
-    if (want && st.thread?.contact.id === want && !st.thread.contact.sms_opt_out) { const how = params.get('do'); if (how === 'acq') openAcq(); else if (how === 'disp') openSnippets(); }
+    if (want && st.thread?.contact.id === want && !st.thread.contact.sms_opt_out) { const how = params.get('do'); if (how === 'acq') openAcq(); else if (how === 'disp') openSnippets();
+      // H79: the Land Offers screen hands over a text to read and send
+      else if (how === 'draft' && sessionStorage.getItem('inboxDraft')) { const ta = $('#body', root); ta.value = sessionStorage.getItem('inboxDraft'); sessionStorage.removeItem('inboxDraft'); updateSeg(); ta.focus(); } }
     // Every 10 seconds ask a tiny question ("anything new?"); reload the lists only when something changed, and at least once a minute (to catch delivery updates).
     let seen = '', quiet = 0;
     timer = setInterval(async () => {

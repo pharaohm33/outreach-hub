@@ -8,6 +8,7 @@ const VIEWS = {
   voicemail: { label: 'Voicemail', load: () => import('./views/voicemail.js') },
   deals: { label: 'Deals', load: () => import('./views/deals.js') },
   analysis: { label: 'Deal Analysis', load: () => import('./views/analysis.js') },
+  land: { label: 'Land Offers', load: () => import('./views/land.js') },
   campaigns: { label: 'SMS Campaigns', load: () => import('./views/campaigns.js') },
   dialer: { label: 'Dialer', load: () => import('./views/dialer.js') },
   voicemails: { label: 'Recordings', load: () => import('./views/voicemails.js') },
@@ -76,10 +77,11 @@ const ICONS = {
   campaigns: '<path d="M4 12l16-7-6 15-3-6-7-2z"/>',
   voicemail: '<circle cx="7" cy="12" r="3.5"/><circle cx="17" cy="12" r="3.5"/><path d="M7 15.5h10"/>',
   dialer: '<path d="M6 3h3l2 5-2.2 1.4a11 11 0 0 0 5.8 5.8L16 13l5 2v3a2 2 0 0 1-2 2A16 16 0 0 1 4 5a2 2 0 0 1 2-2z"/>',
+  land: '<path d="M3 6l6-2 6 2 6-2v14l-6 2-6-2-6 2zM9 4v14M15 6v14"/>',
   more: '<circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/>',
 };
 const TABS = ['inbox', 'voicemail', 'contacts', 'dialer'];
-const MORE = ['dashboard', 'deals', 'analysis', 'campaigns', 'email', 'voicemails', 'settings'];
+const MORE = ['dashboard', 'deals', 'analysis', 'land', 'campaigns', 'email', 'voicemails', 'settings'];
 
 function renderTabbar(active) {
   const tab = (k) => `<a href="#/${k}" class="${k === active ? 'active' : ''}"><svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[k]}</svg><span>${esc(VIEWS[k].label)}</span>${badge(k, 'b')}</a>`;
