@@ -2794,6 +2794,20 @@ try {
   const alike = { record: { check: { grade: 'A' }, subject: { acres: 1 }, comps: [{ kind: 'sold', price: 40000, acres: 1 }, { kind: 'sold', price: 60000, acres: 1 }, { kind: 'sold', price: 900000, acres: 20 }] } };
   t('asking share: similar-size sales are used when there are two', worth(tract, alike).value === 50000 && worth(tract, alike).from === 'comps');
 } catch (e) { fail++; out.textContent += 'EXCEPTION H81 ' + (e.stack || e) + '\n'; }
+// H82: nearest comps first, the same answer every time
+try {
+  const { pickComps } = await import('../docs/js/comprule.js');
+  const c = (address, price, distance_mi, acres = 1) => ({ kind: 'sold', address, price, distance_mi, acres, verified: true });
+  const close = [c('a', 100, 0.1), c('b', 200, 0.5), c('c', 300, 0.9), c('d', 400, 0.95), c('e', 9000, 3)];
+  const p = pickComps(close, 1, 'lot');
+  t('comp pick: every sale within 1 mile makes the value, however many, and the wider range reaches farther', p.near.n === 4 && p.near.value === 250 && p.wide.n === 5 && p.wide.high === 9000 && p.confirmed, p.near);
+  const far = pickComps([c('z', 500, 8), c('y', 300, 4), c('x', 100, 0.4), c('w', 200, 2)], 1, 'lot');
+  t('comp pick: past 1 mile only the nearest are added until there are 3, shortest average distance', far.near.comps.map((x) => x.address).join('') === 'xwy' && far.near.avgMiles === 2.13 && far.near.value === 200, far.near);
+  const again = pickComps([...close].reverse(), 1, 'lot');
+  t('comp pick: the order the research listed them in changes nothing', again.near.value === p.near.value && again.near.comps.map((x) => x.address).join('') === p.near.comps.map((x) => x.address).join(''));
+  const home = pickComps([{ price: 100000, sqft: 1000, distance_mi: 0.2 }, { price: 132000, sqft: 1100, distance_mi: 0.3 }, { price: 900000, sqft: 3000, distance_mi: 0.1 }], 1000, 'home');
+  t('comp pick: houses are priced by the square foot and only similar sizes count', home.near.n === 2 && home.near.value === 110000, home.near);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H82 ' + (e.stack || e) + '\n'; }
 // H79: land offers
 try {
   const L = await import('../docs/js/landmath.js');
@@ -2877,7 +2891,7 @@ try {
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();
-  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js', '../docs/js/dispo.js', '../docs/js/views/analysis.js', '../docs/js/landmath.js', '../docs/js/views/land.js'];
+  const files = ['../worker/src/index.js', '../CLAUDE.md', '../docs/js/nudges.js', '../docs/js/acquisitions.js', '../docs/js/views/inbox.js', '../docs/js/views/contacts.js', '../docs/js/views/campaigns.js', '../docs/js/views/deals.js', '../docs/js/views/settings.js', '../docs/js/views/dashboard.js', '../docs/js/views/inbox.js', '../docs/js/views/email.js', '../docs/js/main.js', '../docs/js/dispo.js', '../docs/js/views/analysis.js', '../docs/js/landmath.js', '../docs/js/views/land.js', '../docs/js/comprule.js'];
   const src = (await Promise.all(files.map((f) => fetch(f).then((r) => (r.ok ? r.text() : ''))))).join('\n');
   const rows = book.split('\n').filter((l) => /^\| H\d+ \|/.test(l)).map((l) => l.trim().replace(/^\||\|$/g, '').split('|').map((x) => x.trim()));
   t('rulebook: RULEBOOK.md is found and lists its rules', rows.length >= 20, rows.length);

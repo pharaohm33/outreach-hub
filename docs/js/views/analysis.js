@@ -1,6 +1,7 @@
 // Deal Analysis (rule H71): every live deal, best first, with its comps, listing date and notes. Everything here is for you only.
 import { get, post, put, del } from '../api.js';
-import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares } from '../dispo.js';
+import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares, picked } from '../dispo.js';
+import { sizeDiff } from '../comprule.js';
 import { $, $$, esc, toast } from '../util.js';
 
 let root, st, timer;
@@ -115,7 +116,8 @@ function stillSending(r) {
   return `<div class="alert" style="margin-top:6px">Texts can still go out for this deal: ${[k?.texts_waiting ? (k.campaign === 'paused' ? `${k.texts_waiting} held in a paused campaign, which would go if you press Resume (<a href="#/campaigns">Cancel it</a> to drop them)` : `${k.texts_waiting} waiting in a campaign (<a href="#/campaigns">pause it</a>)`) : '', fu ? `follow-ups ${f.mode === 'auto' ? 'sending by themselves' : 'that ask for your OK first'} for ${f.waiting} buyer${f.waiting === 1 ? '' : 's'} <button class="btn sm" data-act="fu-off">Turn follow-ups off</button>` : ''].filter(Boolean).join(' and ')}.</div>`;
 }
 
-function compRow(c, i) {
+function compRow(c, i, p) {
+  const diff = p ? sizeDiff(c.kind === 'built' ? {} : c, p.size, p.kind) : null;
   const f = (name, value, width, extra = '') => `<input data-c="${name}" aria-label="${name}" value="${esc(value ?? '')}" style="width:${width};margin:0" ${extra}>`;
   const ppsf = c.sqft && c.price ? '$' + Math.round(c.price / c.sqft) : '', ppa = c.acres && c.price ? money(c.price / c.acres) : '';
   return `<tr data-i="${i}">
@@ -126,6 +128,7 @@ function compRow(c, i) {
     <td>${f('when', c.date_sold || c.days_on_market, '105px')}</td>
     <td>${f('sqft', c.sqft || '', '75px', 'inputmode="numeric"')}</td>
     <td>${f('acres', c.acres || '', '65px', 'inputmode="decimal"')}</td>
+    <td class="small" style="white-space:nowrap">${diff === null ? '' : (diff > 0 ? '+' : '') + diff + '%'}</td>
     <td>${f('distance_mi', c.distance_mi || '', '60px', 'inputmode="decimal"')}</td>
     <td class="small muted" style="white-space:nowrap">${[ppsf && ppsf + '/sqft', ppa && ppa + '/ac'].filter(Boolean).join('<br>')}</td>
     <td>${f('note', c.note, '150px')}</td>
@@ -153,8 +156,8 @@ function detail(r) {
     <div class="small muted" style="margin-bottom:6px">${pull ? `Pulled ${esc(pull.pulled_at.slice(0, 10))} by ${pull.engine === 'google' ? 'Google AI' : 'DeepSeek'} (AI research: check a comp before you rely on it).` : 'No comps pulled for this deal yet. You can add your own below.'}
       ${mine.comps ? ' <strong>This is your edited list.</strong>' : ''}${newer ? ' <strong>A newer pull is in.</strong>' : ''}
       ${comps.length ? `<br>${s.sold} sold${s.price ? `, middle price ${money(s.price)} (${money(s.low)} to ${money(s.high)})` : ''}${s.ppsf ? `, $${Math.round(s.ppsf)}/sqft` : ''}${s.ppa && land ? `, ${money(s.ppa)}/acre` : ''} &middot; ${s.active} active or pending` : ''}</div>
-    <div style="overflow-x:auto"><table class="comps"><thead><tr><th>Count</th><th>Kind</th><th>Address</th><th>Price</th><th>Sold date / days on market</th><th>Sqft</th><th>Acres</th><th>Miles</th><th></th><th>Note</th><th></th></tr></thead>
-      <tbody>${comps.map(compRow).join('')}</tbody></table></div>
+    <div style="overflow-x:auto"><table class="comps"><thead><tr><th>Count</th><th>Kind</th><th>Address</th><th>Price</th><th>Sold date / days on market</th><th>Sqft</th><th>Acres</th><th>Size vs yours</th><th>Miles</th><th></th><th>Note</th><th></th></tr></thead>
+      <tbody>${comps.map((c, i) => compRow(c, i, picked(d, pull))).join('')}</tbody></table></div>
     <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn sm" data-act="comp-add">Add a comp</button>${mine.comps && pull ? '<button class="btn sm" data-act="comp-reset">Use the pulled comps again</button>' : ''}<span class="spacer"></span><a class="btn sm" href="#/deals?d=${d.id}">Open the deal</a><button class="btn sm primary" data-act="save">Save</button></div>
     ${history(d)}
     <h3 style="margin:14px 0 6px">Campaign notes</h3>
@@ -165,8 +168,23 @@ function detail(r) {
 function shares(r) {
   const a = askShares(r.deal, r.pull);
   const part = (pct, of, v) => (pct === null ? '' : `<strong>${pct}%</strong> of ${of} (${money(v)})`);
-  const list = [part(a.pctAsIs, a.land ? 'as-is value' : 'as-is (ARV minus repairs)', a.asIs), part(a.pctArv, a.land ? 'ARV, a finished new home' : 'ARV', a.arv), a.posted !== a.arv ? part(a.pctPosted, 'the poster’s ARV', a.posted) : ''].filter(Boolean);
+  const list = [part(a.pctAsIs, a.asIsFrom, a.asIs), part(a.pctArv, a.land ? 'ARV, a finished new home' : 'ARV', a.arv), a.posted !== a.arv ? part(a.pctPosted, 'the poster’s ARV', a.posted) : ''].filter(Boolean);
   return list.length ? `<div class="small" style="margin-top:2px">Asking is ${list.join(' &middot; ')}${a.unsure ? ' <span class="muted">(value not confirmed)</span>' : ''}</div>` : '';
+}
+
+/** The nearest sales that make the value, then the wider range, with how far and how close in size they are. */
+function tiers(r) {
+  const p = picked(r.deal, r.pull);
+  if (!p) return '';
+  const signed = (x) => (x > 0 ? '+' : '') + x + '%';
+  const head = (t, what) => {
+    const sizes = t.comps.map((c) => sizeDiff(c, p.size, p.kind)).filter((x) => x !== null);
+    return `${t.n} ${what}${t.avgMiles === null ? '' : `, average ${t.avgMiles} mi`}${sizes.length ? `, size ${signed(Math.min(...sizes))} to ${signed(Math.max(...sizes))} vs yours` : ''}`;
+  };
+  const line = (label, m, what) => (!m?.near.n ? '' : `<div>${label}, nearest ${head(m.near, what)}: <strong>${money(m.near.value)}</strong> (${money(m.near.low)} to ${money(m.near.high)})</div>${
+    m.wide.n > m.near.n ? `<div class="muted">Wider, ${head(m.wide, what)}: middle ${money(m.wide.value)}, highest ${money(m.wide.high)}</div>` : ''}`);
+  const out = line(p.kind === 'lot' ? 'Land as is' : 'ARV', p.main, 'sales') + line('As is', p.asIs, 'sales') + (p.built?.near.n >= 2 ? line('With a new home', p.built, 'new homes') : '');
+  return out ? `<div class="small" style="margin-top:4px">${out}</div>` : '';
 }
 
 function card(r, i) {
@@ -176,6 +194,7 @@ function card(r, i) {
       <button class="btn sm" data-act="toggle" aria-expanded="${open}">${open ? 'Close' : 'Numbers, comps and notes'}</button></div>
     <div class="small" style="margin-top:6px">Ask <strong>${money(r.price) || '?'}</strong> &middot; Worth <strong>${money(r.value) || '?'}</strong>${r.from ? ` <span class="muted">(${esc(r.from)})</span>` : ''}${r.rehab ? ` &middot; Rehab ${money(r.rehab)}` : ''}${r.room !== null ? ` &middot; Room <strong>${Math.round(r.room * 100)}%</strong>` : ''}</div>
     ${shares(r)}
+    ${tiers(r)}
     <div class="small muted" style="margin-top:2px">${r.listed.days === null ? 'Listing date unknown' : `Listed about ${shortDate(r.listed.at)} (${r.listed.days} day${r.listed.days === 1 ? '' : 's'})`} &middot; ${d.engaged || 0} interested, ${d.texted || 0} texted &middot; ${comps.length} comp${comps.length === 1 ? '' : 's'}${r.pull ? `, pulled ${esc(r.pull.pulled_at.slice(0, 10))}` : ''}${r.closes ? ` &middot; closes / offers ${esc(r.closes)}` : ''}</div>
     ${r.flags.length ? `<div class="small" style="margin-top:4px">⚠️ ${r.flags.map(esc).join(' &middot; ')}</div>` : ''}
     ${researchLines(r)}

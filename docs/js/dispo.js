@@ -1,6 +1,7 @@
 // Dispo deal analysis (rule H71): the order of the deals and the numbers behind it. Pure functions (no page needed), so the tests load this file too.
 // Your own numbers, comps and score (deals.analysis) always win over the source's, and are kept apart from them, so a sync never overwrites them.
 import { numbersOf } from './dealsort.js';
+import { pickComps } from './comprule.js';
 
 const DAY = 86400000;
 const num = (v) => { const n = Number(String(v ?? '').replace(/[$,\s]/g, '')); return Number.isFinite(n) && n > 0 ? n : 0; };
@@ -68,30 +69,35 @@ export function compStats(comps) {
     ppa: median(sold.map((c) => (num(c.acres) ? num(c.price) / num(c.acres) : num(c.ppa)))) };
 }
 
-/** Land: a lot twice the size does not sell for twice the price, so each sold lot is brought to this size by the square root of the difference (rule H81).
- *  Sales between half and double the size are used when there are two or more; `alike` says how many. */
-export function lotValue(comps, acres) {
-  const sold = (comps || []).filter((c) => c.kind === 'sold' && !c.excluded && num(c.price) && num(c.acres));
-  const alike = sold.filter((c) => num(c.acres) >= acres * 0.5 && num(c.acres) <= acres * 2), pool = alike.length >= 2 ? alike : sold;
-  return { value: acres && pool.length ? Math.round(median(pool.map((c) => num(c.price) * Math.sqrt(acres / num(c.acres))))) : 0, alike: alike.length };
+/** The comps that make this deal's value: sold lots for land; renovated sales (ARV) and as-is sales for a house.
+ *  null when your size or the comps are missing, and for commercial (valued on income). */
+export function picked(d, pull) {
+  const mine = mineOf(d), land = isLand(d), rec = pull?.record || {}, sub = rec.subject || {};
+  if (!land && /comm|multi|retail|office|industrial/i.test(`${d.asset_type || ''} ${d.name || ''}`)) return null;
+  const size = land ? num(mine.facts?.acres) || num(sub.acres) : num(mine.facts?.sqft) || num(sub.sqft);
+  const all = mine.comps || rec.comps || [], sold = all.filter((c) => c.kind === 'sold');
+  if (!size || !sold.length) return null;
+  const kind = land ? 'lot' : 'home', asIs = land ? [] : sold.filter((c) => c.condition === 'unrenovated');
+  return { kind, size, main: pickComps(land ? sold : sold.filter((c) => c.condition !== 'unrenovated'), size, kind),
+    asIs: asIs.length >= 2 ? pickComps(asIs, size, kind) : null,
+    built: land ? pickComps(all.filter((c) => c.kind === 'built'), num(rec.land?.analysis?.home_sqft) || num(rec.land?.model?.home_sqft), 'home') : null };
 }
 
 /** What the property is worth (houses: the after-repair value; land: the land itself), and where that number came from. */
 export function worth(d, pull) {
   const mine = mineOf(d), land = isLand(d), rec = pull?.record || {}, sub = rec.subject || {};
   if (num(mine.value)) return { value: num(mine.value), from: 'your number' };
-  const acres = num(mine.facts?.acres) || num(sub.acres);
+  const pick = picked(d, pull);
   if (mine.comps) {
     const s = compStats(mine.comps);
-    const by = land ? lotValue(mine.comps, acres).value : s.ppsf * num(sub.sqft);
+    const by = pick?.main.near.value || (land ? 0 : s.ppsf * num(sub.sqft));
     if (by || s.price) return { value: Math.round(by || s.price), from: 'your comps' };
   }
   // a land record's ARV is the value AFTER building a house, so land uses the land value instead
-  const lot = land ? lotValue(rec.comps, acres) : null;
-  const pulled = land ? num(rec.adjusted?.land_value) || lot.value || num(rec.land?.analysis?.land_value) : num(pull?.arv_used);
+  const pulled = land ? num(rec.adjusted?.land_value) || pick?.main.near.value || num(rec.land?.analysis?.land_value) : num(pull?.adjusted_arv) || pick?.main.near.value || num(pull?.arv_used);
   // H77: comps that could not be confirmed on the map count like a guess
-  // never checked on the map, or (land) fewer than two sales of a similar size, counts the same as failing the check
-  const unchecked = (rec.check ? rec.check.grade === 'C' : !!rec.comps?.length) || (!!lot?.value && lot.alike < 2);
+  // never checked on the map, or fewer than two nearby sales of a similar size, counts the same as failing the check
+  const unchecked = (rec.check ? rec.check.grade === 'C' : !!rec.comps?.length) || (!!pick?.main.near.n && !pick.main.confirmed);
   if (pulled) return { value: pulled, from: unchecked && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps' };
   if (!land && num(d.arv)) return { value: num(d.arv), from: "poster's ARV" };
   return { value: 0, from: '' };
@@ -101,18 +107,21 @@ export function worth(d, pull) {
  *  Land: as is = the lot; ARV = a finished new home on it (an AI estimate). Houses and commercial: ARV = the comps; as is = ARV minus repairs. */
 export function askShares(d, pull) {
   const mine = mineOf(d), land = isLand(d), { value, from } = worth(d, pull), price = num(mine.price) || num(d.price), rec = pull?.record || {}, res = researchOf(d);
-  let asIs = 0, arv = 0;
+  const pick = picked(d, pull);
+  let asIs = 0, arv = 0, asIsFrom = 'as-is value';
   if (land) {
     asIs = value;
-    arv = num(rec.land?.analysis?.post_build) || num(rec.land?.model?.post_estimate);
+    arv = (pick?.built?.near.n >= 2 && pick.built.near.value) || num(rec.land?.analysis?.post_build) || num(rec.land?.model?.post_estimate);
     if (arv <= asIs) arv = 0;                                   // a finished home worth less than the bare lot is a bad estimate: leave it out
   } else {
     const rehab = mine.rehab !== undefined ? num(mine.rehab) : num(d.rehab) || (res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0);
     arv = value;
-    asIs = rehab && arv > rehab ? arv - rehab : 0;
+    const sales = pick?.asIs?.near.value || 0;                     // real as-is sales beat "ARV minus repairs"
+    asIs = sales && sales < arv ? sales : rehab && arv > rehab ? arv - rehab : 0;
+    asIsFrom = sales && sales < arv ? 'as-is sales' : 'as-is (ARV minus repairs)';
   }
   const posted = land ? 0 : num(d.arv), pct = (x) => (x && price ? Math.round((price / x) * 100) : null);
-  return { land, price, asIs, arv, posted, pctAsIs: pct(asIs), pctArv: pct(arv), pctPosted: pct(posted), unsure: from === 'comps, not confirmed' || from === "poster's ARV" };
+  return { land, price, asIs, asIsFrom, arv, posted, pctAsIs: pct(asIs), pctArv: pct(arv), pctPosted: pct(posted), unsure: from === 'comps, not confirmed' || from === "poster's ARV" };
 }
 
 /** How long it has been listed, and how we know. */

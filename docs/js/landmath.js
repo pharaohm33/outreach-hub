@@ -1,6 +1,7 @@
 // Land Offers (rule H79): what a lot is worth from sold lots, what to offer, what is left after resale, and whether to bother. Pure functions (no page needed), so the tests load this file too.
 // Every number comes from the rules below; you can change them on the screen.
 import { parseCSV } from './util.js';
+import { pickComps } from './comprule.js';
 
 export const RULES = {
   first: 53, counter: 60, max: 65,          // your offers, as % of the as-is value
@@ -41,14 +42,15 @@ export function landValue(lead, now = Date.now()) {
     return size >= 0.5 && size <= 2 && (!zone || !zoneGroup(c.zoning) || zoneGroup(c.zoning) === zone) && !(sold && now - sold > 730 * DAY);
   });
   if (!used.length) return { value: 0, grade: 'C', used, why: [all.length ? 'No sold lot is close enough in size, zoning and date' : 'No sold lots found yet'] };
-  const per = used.map((c) => num(c.price) * Math.sqrt(acres / num(c.acres))), mid = median(per), onMap = used.filter((c) => c.verified).length;
-  const wide = Math.max(...per) > 3 * Math.min(...per);
-  const grade = used.length >= 3 && onMap >= 2 && !wide ? 'A' : (used.length >= 2 && !wide ? 'B' : 'C');
-  why.push(`${used.length} sold lot${used.length === 1 ? '' : 's'} used, ${onMap} found on the map, adjusted to this size`);
-  if (used.every((c) => num(c.acres) > acres * 1.4) || used.every((c) => num(c.acres) < acres / 1.4)) why.push('All the sold lots are much bigger or smaller than this one, so the value is less sure');
+  const pick = pickComps(used, acres, 'lot'), near = pick.near.comps, onMap = near.filter((c) => c.verified).length;       // nearest first (rule H82)
+  const wide = pick.near.high > 3 * pick.near.low;
+  const grade = near.length >= 3 && onMap >= 2 && !wide ? 'A' : (near.length >= 2 && !wide ? 'B' : 'C');
+  why.push(`${near.length} nearest sold lot${near.length === 1 ? '' : 's'} used${pick.near.avgMiles === null ? '' : `, average ${pick.near.avgMiles} mi`}, ${onMap} found on the map, adjusted to this size`);
+  if (pick.wide.n > near.length) why.push(`Wider, ${pick.wide.n} lots${pick.wide.avgMiles === null ? '' : `, average ${pick.wide.avgMiles} mi`}: middle $${pick.wide.value.toLocaleString('en-US')}, highest $${pick.wide.high.toLocaleString('en-US')}`);
+  if (near.every((c) => num(c.acres) > acres * 1.4) || near.every((c) => num(c.acres) < acres / 1.4)) why.push('All the sold lots are much bigger or smaller than this one, so the value is less sure');
   if (wide) why.push('The sold lots disagree a lot (more than 3 times apart)');
   if (!zone) why.push('Zoning of this lot is not confirmed');
-  return { value: Math.round(mid), grade, used, why };
+  return { value: pick.near.value, grade, used: near, why };
 }
 
 const roundOffer = (n) => Math.floor(n / (n < 20000 ? 100 : 500)) * (n < 20000 ? 100 : 500);
