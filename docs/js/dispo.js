@@ -69,11 +69,22 @@ export function compStats(comps) {
     ppa: median(sold.map((c) => (num(c.acres) ? num(c.price) / num(c.acres) : num(c.ppa)))) };
 }
 
+// 1-4 units are comped like houses; bigger and commercial property is valued on income
+const SMALL_MULTI = /duplex|triplex|(four|quad)-?plex|\b(?:[12]\s*(?:-|to)\s*)?[2-4][- ]?units?\b/i;
+export const isIncome = (d) => { const t = `${d.asset_type || ''} ${d.name || ''}`; return !SMALL_MULTI.test(t) && /comm|multi|apartment|retail|office|industrial/i.test(t); };
+
+/** Repairs for your own figures (rule H83): your number, then the photos when they showed the inside, then the source's figure, then the research guess. */
+export function repairsOf(d) {
+  const mine = mineOf(d), r = researchOf(d).rehab, mid = r ? Math.round((num(r.low) + num(r.high)) / 2) : 0;
+  if (mine.rehab !== undefined) return num(mine.rehab);
+  return (r?.photos && /inside/.test(r.seen || '') && mid) || num(d.rehab) || mid;
+}
+
 /** The comps that make this deal's value: sold lots for land; renovated sales (ARV) and as-is sales for a house.
  *  null when your size or the comps are missing, and for commercial (valued on income). */
 export function picked(d, pull) {
   const mine = mineOf(d), land = isLand(d), rec = pull?.record || {}, sub = rec.subject || {};
-  if (!land && /comm|multi|retail|office|industrial/i.test(`${d.asset_type || ''} ${d.name || ''}`)) return null;
+  if (!land && isIncome(d)) return null;
   const size = land ? num(mine.facts?.acres) || num(sub.acres) : num(mine.facts?.sqft) || num(sub.sqft);
   const all = mine.comps || rec.comps || [], sold = all.filter((c) => c.kind === 'sold');
   if (!size || !sold.length) return null;
@@ -96,7 +107,8 @@ export function worth(d, pull) {
     if (by || s.price) return { value: Math.round(by || s.price), from: 'your comps' };
   }
   // a land record's ARV is the value AFTER building a house, so land uses the land value instead
-  const pulled = land ? num(rec.adjusted?.land_value) || pick?.main.near.value || num(rec.land?.analysis?.land_value) : num(pull?.adjusted_arv) || pick?.main.near.value || num(pull?.arv_used);
+  // H82: with no sale like yours, the AI's own estimate is not used in its place
+  const pulled = land ? num(rec.adjusted?.land_value) || pick?.main.near.value || num(rec.land?.analysis?.land_value) : num(pull?.adjusted_arv) || (pick ? pick.main.near.value : num(pull?.arv_used));
   // H77: comps that could not be confirmed on the map count like a guess
   // never checked on the map, or fewer than two nearby sales of a similar size, counts the same as failing the check
   const unchecked = (rec.check ? rec.check.grade === 'C' : !!rec.comps?.length) || (!!pick?.main.near.n && !pick.main.confirmed);
@@ -116,7 +128,7 @@ export function askShares(d, pull) {
     arv = (pick?.built?.near.n >= 2 && pick.built.near.value) || num(rec.land?.analysis?.post_build) || num(rec.land?.model?.post_estimate);
     if (arv <= asIs) arv = 0;                                   // a finished home worth less than the bare lot is a bad estimate: leave it out
   } else {
-    const rehab = mine.rehab !== undefined ? num(mine.rehab) : num(d.rehab) || (res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0);
+    const rehab = repairsOf(d);
     arv = value;
     const sales = pick?.asIs?.near.n >= 2 ? pick.asIs.near.value : 0;      // two or more real as-is sales beat "ARV minus repairs"
     asIs = sales && sales < arv ? sales : rehab && arv > rehab ? arv - rehab : 0;
@@ -141,7 +153,7 @@ export function listing(d, now = Date.now()) {
 export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   const mine = mineOf(d), land = isLand(d), { value, from } = worth(d, pull), flags = [], why = [];
   const res = researchOf(d), guess = res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0;
-  const price = num(mine.price) || num(d.price), rehab = mine.rehab !== undefined ? num(mine.rehab) : land ? 0 : num(d.rehab) || guess;
+  const price = num(mine.price) || num(d.price), rehab = mine.rehab !== undefined ? num(mine.rehab) : land ? 0 : repairsOf(d);
   const cost = price + rehab, room = value && price ? (value - cost) / value : null;
   let margin = room === null ? 0 : clamp(room / (land ? 0.4 : 0.35)) * 60;
   if (from === "poster's ARV") { margin /= 2; flags.push('No comps: the value is the poster’s ARV, so room counts half'); }
@@ -161,7 +173,7 @@ export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   const extra = factors(d, price, rehab);
   for (const f of extra) why.push(`${f.name}: ${f.points > 0 ? '+' : ''}${f.points} (${f.text})`);
   const adjust = extra.reduce((n, f) => n + f.points, 0);
-  const commercial = /comm|multi|retail|office|industrial/i.test(`${d.asset_type || ''} ${d.name || ''}`);
+  const commercial = isIncome(d);
   if (!land && value && price) {
     const max = flipperMax(value, rehab, commercial);
     why.push(`Flipper math: a flip buyer can pay up to about ${money(Math.max(0, max)) || '$0'} (your max-offer formula); you ask ${money(price)}, ${max >= price ? `${money(max - price) || '$0'} to spare` : `${money(price - max)} too high for a flipper`}`);
@@ -169,7 +181,7 @@ export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   const home = res.market?.neighborhood?.home_value, censusRent = res.market?.neighborhood?.rent;
   if (!land && !commercial && home && value > 1.5 * home) flags.push(`The value is far above the neighbourhood’s median home (Census ${money(home)}): check the comps`);
   if (censusRent && res.rent && (res.rent.low + res.rent.high) / 2 > 1.5 * censusRent) flags.push(`The rent estimate is far above the neighbourhood’s median rent (Census ${money(censusRent)})`);
-  if (guess && num(d.rehab) && Math.abs(guess - num(d.rehab)) > 0.35 * num(d.rehab)) flags.push(`Repairs disagree: the source says ${money(num(d.rehab))}, research guesses ${money(res.rehab.low)} to ${money(res.rehab.high)}`);
+  if (guess && num(d.rehab) && Math.abs(guess - num(d.rehab)) > 0.35 * num(d.rehab)) flags.push(`Repairs disagree: the source says ${money(num(d.rehab))}, ${res.rehab.photos ? 'the photos suggest' : 'research guesses'} ${money(res.rehab.low)} to ${money(res.rehab.high)}`);
   const fit = (n) => Math.max(0, Math.min(100, Math.round(n)));
   const auto = gone ? 0 : fit(margin + demand + time + adjust), paper = gone ? 0 : fit(margin + time + adjust);   // paper = before any buyer replied
   const set = mine.score !== undefined && mine.score !== '' ? Math.round(Number(mine.score)) : null;

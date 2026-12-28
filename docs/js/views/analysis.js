@@ -1,7 +1,7 @@
 // Deal Analysis (rule H71): every live deal, best first, with its comps, listing date and notes. Everything here is for you only.
 import { get, post, put, del } from '../api.js';
 import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares, picked } from '../dispo.js';
-import { sizeDiff, roomsOff } from '../comprule.js';
+import { sizeDiff } from '../comprule.js';
 import { $, $$, esc, toast } from '../util.js';
 
 let root, st, timer;
@@ -64,7 +64,7 @@ function researchLines(r) {
     n && (n.home_value || n.rent) && `Neighbourhood (Census): ${[n.home_value && `home ${money(n.home_value)}`, n.rent && `rent ${money(n.rent)}`, n.vacant_pct !== null && n.vacant_pct !== undefined && `${Math.round(n.vacant_pct)}% vacant`].filter(Boolean).join(', ')}`,
     pull && `Comps confidence ${pull.grade}: ${pull.on_map} sold found on the map`,
     res.rent && `Rent ${money(res.rent.low)} to ${money(res.rent.high)} (AI)`,
-    res.rehab && `Repairs ${money(res.rehab.low)} to ${money(res.rehab.high)} (${res.rehab.guess ? 'rough guess per sq ft' : 'AI'})${String(res.rehab.why || '').startsWith('CHECK') ? ` <strong>${esc(res.rehab.why)}</strong>` : ''}`,
+    res.rehab && `Repairs ${money(res.rehab.low)} to ${money(res.rehab.high)} (${res.rehab.photos ? `${res.rehab.photos} photos, ${esc(res.rehab.seen || 'view not said')}: ${esc(res.rehab.why || '')}` : res.rehab.guess ? 'rough guess per sq ft' : 'AI, no photos'})${String(res.rehab.why || '').startsWith('CHECK') ? ` <strong>${esc(res.rehab.why)}</strong>` : ''}`,
     res.risks && `Risk ${esc(res.risks.level)}: ${esc(res.risks.text)} (AI)`].filter(Boolean);
   return `${place ? `<div class="small" style="margin-top:4px">${place}</div>` : ''}${bits.length ? `<div class="small" style="margin-top:2px">🔎 ${bits.join(' &middot; ')} <span class="muted">(researched ${shortDate(researchedAt(r.deal))})</span></div>` : ''}`;
 }
@@ -126,9 +126,11 @@ function compRow(c, i, p) {
     <td>${f('address', c.address, '230px')}</td>
     <td>${f('price', c.price || '', '95px', 'inputmode="numeric"')}</td>
     <td>${f('when', c.date_sold || c.days_on_market, '105px')}</td>
+    <td>${f('beds', c.beds, '45px', 'inputmode="decimal"')}</td>
+    <td>${f('baths', c.baths, '45px', 'inputmode="decimal"')}</td>
     <td>${f('sqft', c.sqft || '', '75px', 'inputmode="numeric"')}</td>
     <td>${f('acres', c.acres || '', '65px', 'inputmode="decimal"')}</td>
-    <td class="small" style="white-space:nowrap">${diff === null ? '' : (diff > 0 ? '+' : '') + diff + '%'}${roomsOff(c, p?.rooms) ? `<br>${esc(c.beds || '?')} bed, ${esc(c.baths || '?')} bath` : ''}</td>
+    <td class="small" style="white-space:nowrap">${diff === null ? '' : (diff > 0 ? '+' : '') + diff + '%'}</td>
     <td>${f('distance_mi', c.distance_mi || '', '60px', 'inputmode="decimal"')}</td>
     <td class="small muted" style="white-space:nowrap">${[ppsf && ppsf + '/sqft', ppa && ppa + '/ac'].filter(Boolean).join('<br>')}</td>
     <td>${f('note', c.note, '150px')}</td>
@@ -156,7 +158,7 @@ function detail(r) {
     <div class="small muted" style="margin-bottom:6px">${pull ? `Pulled ${esc(pull.pulled_at.slice(0, 10))} by ${pull.engine === 'google' ? 'Google AI' : 'DeepSeek'} (AI research: check a comp before you rely on it).` : 'No comps pulled for this deal yet. You can add your own below.'}
       ${mine.comps ? ' <strong>This is your edited list.</strong>' : ''}${newer ? ' <strong>A newer pull is in.</strong>' : ''}
       ${comps.length ? `<br>${s.sold} sold${s.price ? `, middle price ${money(s.price)} (${money(s.low)} to ${money(s.high)})` : ''}${s.ppsf ? `, $${Math.round(s.ppsf)}/sqft` : ''}${s.ppa && land ? `, ${money(s.ppa)}/acre` : ''} &middot; ${s.active} active or pending` : ''}</div>
-    <div style="overflow-x:auto"><table class="comps"><thead><tr><th>Count</th><th>Kind</th><th>Address</th><th>Price</th><th>Sold date / days on market</th><th>Sqft</th><th>Acres</th><th>Size vs yours</th><th>Miles</th><th></th><th>Note</th><th></th></tr></thead>
+    <div style="overflow-x:auto"><table class="comps"><thead><tr><th>Count</th><th>Kind</th><th>Address</th><th>Price</th><th>Sold date / days on market</th><th>Beds</th><th>Baths</th><th>Sqft</th><th>Acres</th><th>Size vs yours</th><th>Miles</th><th></th><th>Note</th><th></th></tr></thead>
       <tbody>${comps.map((c, i) => compRow(c, i, picked(d, pull))).join('')}</tbody></table></div>
     <div class="row" style="gap:8px;margin-top:8px;flex-wrap:wrap"><button class="btn sm" data-act="comp-add">Add a comp</button>${mine.comps && pull ? '<button class="btn sm" data-act="comp-reset">Use the pulled comps again</button>' : ''}<span class="spacer"></span><a class="btn sm" href="#/deals?d=${d.id}">Open the deal</a><button class="btn sm primary" data-act="save">Save</button></div>
     ${history(d)}
@@ -184,7 +186,9 @@ function tiers(r) {
   const line = (label, m, what, size = p.size, kind = p.kind) => (!m?.near.n ? '' : `<div>${label}, nearest ${head(m.near, what, size, kind)}: <strong>${money(m.near.value)}</strong> (${money(m.near.low)} to ${money(m.near.high)})</div>${
     m.wide.n > m.near.n ? `<div class="muted">Wider, ${head(m.wide, what, size, kind)}: middle ${money(m.wide.value)}, highest ${money(m.wide.high)}</div>` : ''}`);
   const out = line(p.kind === 'lot' ? 'Land as is' : 'ARV', p.main, 'sales') + line('As is', p.asIs, 'sales') + (p.built?.near.n >= 2 ? line('With a new home', p.built, 'new homes', p.homeSize, 'home') : '');
-  return out ? `<div class="small" style="margin-top:4px">${out}</div>` : '';
+  // H82: houses (1-4 units) only compare the same beds and baths, or 1 more when none are the same
+  const rooms = p.kind !== 'home' ? '' : !p.main.near.n ? '<div><strong>No sale with your beds and baths (or 1 more of each) at a similar size</strong>, so the comps give no value.</div>' : p.main.more ? '<div class="muted">No sale has your beds and baths: using homes with 1 more.</div>' : '';
+  return out || rooms ? `<div class="small" style="margin-top:4px">${rooms}${out}</div>` : '';
 }
 
 function card(r, i) {
@@ -222,7 +226,7 @@ function readComps(el, from) {
     const v = (n) => tr.querySelector(`[data-c="${n}"]`).value.trim(), old = from[Number(tr.dataset.i)] || {}, kind = v('kind');
     const when = v('when'), past = kind === 'sold' || kind === 'built';
     return { ...old, kind, address: v('address'), price: v('price'), date_sold: past ? when : '', days_on_market: past ? '' : when,
-      sqft: v('sqft'), acres: v('acres'), distance_mi: v('distance_mi'), note: v('note'), excluded: !tr.querySelector('[data-c="counted"]').checked };
+      beds: v('beds'), baths: v('baths'), sqft: v('sqft'), acres: v('acres'), distance_mi: v('distance_mi'), note: v('note'), excluded: !tr.querySelector('[data-c="counted"]').checked };
   }).filter((c) => c.address || c.price);
 }
 

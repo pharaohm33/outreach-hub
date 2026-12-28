@@ -2811,11 +2811,28 @@ try {
   const home = pickComps([{ price: 100000, sqft: 1000, distance_mi: 0.2 }, { price: 132000, sqft: 1100, distance_mi: 0.3 }, { price: 900000, sqft: 3000, distance_mi: 0.1 }], 1000, 'home');
   t('comp pick: houses are priced by the square foot and only similar sizes count', home.near.n === 2 && home.near.value === 110000, home.near);
   const h = (price, beds, condition = 'unknown') => ({ address: `${price} Oak`, price, sqft: 1000, beds, distance_mi: 0.2, condition });
-  const rooms = pickComps([h(90000, 2), h(100000, 3), h(300000, 4)], 1000, 'home', { beds: 2 });
-  t('comp pick: a home with two extra bedrooms is left out while others remain; smaller ones and too-few cases stay', rooms.near.n === 2 && rooms.near.value === 95000 && pickComps([h(90000, 4), h(200000, 3)], 1000, 'home', { beds: 2 }).near.n === 2 && pickComps([h(90000, 2), h(200000, 3)], 1000, 'home', { beds: 4 }).near.n === 2, rooms.near);
+  const r = (price, beds, baths, sqft = 1000) => ({ address: `${price} Ash`, price, sqft, beds, baths, distance_mi: 0.2 });
+  const mine = { beds: 3, baths: 2 };
+  const same = pickComps([r(200000, 3, 2), r(300000, 4, 2), r(100000, 2, 2), r(400000, 3, 2, 2000)], 1000, 'home', mine);
+  t('comp pick: houses compare the same beds and baths and a similar size', same.near.n === 1 && same.near.value === 200000 && !same.more && !same.confirmed, same.near);
+  const more = pickComps([r(240000, 4, 3), r(500000, 5, 2), r(100000, 2, 2)], 1000, 'home', mine);
+  t('comp pick: only when none are the same, up to 1 more bed and bath, never fewer', more.near.n === 1 && more.near.value === 240000 && more.more, more.near);
+  t('comp pick: with no sale like yours there is no value', pickComps([r(500000, 5, 2), r(100000, 2, 2), r(300000, '', '')], 1000, 'home', mine).near.n === 0);
   const done = pickComps([h(200000, 3, 'renovated'), h(210000, 3, 'renovated'), h(220000, 3, 'renovated'), h(100000, 3), h(105000, 3)], 1000, 'home', { beds: 3 });
   t('comp pick: three renovated sales within a mile set the value without the unlabelled ones', done.near.n === 3 && done.near.value === 210000, done.near);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H82 ' + (e.stack || e) + '\n'; }
+// H83: repairs from the deal's photos
+try {
+  const { repairsOf, worth, isIncome } = await import('../docs/js/dispo.js');
+  const deal = (rehab, extra = {}) => ({ name: 'T-1 (SFH)', asset_type: 'Single Family', rehab: 30000, price: 100000, research: JSON.stringify({ rehab }), ...extra });
+  const seen = { low: 50000, high: 70000, photos: 8, seen: 'inside and outside' };
+  t('photo repairs: photos that show the inside come ahead of the source figure', repairsOf(deal(seen)) === 60000);
+  t('photo repairs: outside-only photos and text guesses do not replace the source figure', repairsOf(deal({ ...seen, seen: 'outside only' })) === 30000 && repairsOf(deal({ low: 50000, high: 70000 })) === 30000);
+  t('photo repairs: your own number always wins', repairsOf(deal(seen, { analysis: JSON.stringify({ rehab: 1000 }) })) === 1000);
+  t('photo repairs: a duplex or 1-4 units is a house, a bigger building is not', !isIncome({ asset_type: 'Duplex' }) && !isIncome({ asset_type: 'Multifamily 2-4 units' }) && isIncome({ asset_type: 'Multifamily' }) && isIncome({ asset_type: '24 unit apartment' }));
+  const none = { arv_used: 999000, record: { subject: { sqft: 1000, beds: 3, baths: 2 }, comps: [{ kind: 'sold', price: 500000, sqft: 1000, beds: 5, baths: 2 }] } };
+  t('photo repairs: with no sale like yours the AI estimate is not used as the value', worth(deal(seen, { arv: 0 }), none).value === 0);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H83 ' + (e.stack || e) + '\n'; }
 // H79: land offers
 try {
   const L = await import('../docs/js/landmath.js');

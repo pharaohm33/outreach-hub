@@ -18,16 +18,25 @@ const street = (a) => String(a || '').toLowerCase().replace(/\([^)]*\)/g, '').sp
 // the same sale written two ways: same street address, size within 2%, price within 10%
 const twice = (a, b, kind) => !!street(a.address) && street(a.address) === street(b.address) && Math.abs(num(a.price) - num(b.price)) <= 0.1 * num(a.price) && Math.abs(sizeOf(a, kind) - sizeOf(b, kind)) <= 0.02 * sizeOf(a, kind);
 
-/** Houses: a sold home with two or more EXTRA bedrooms or bathrooms would overstate yours. A smaller one stays. rooms = yours; unknown counts as fine. */
-export const roomsOff = (c, rooms) => ['beds', 'baths'].some((k) => num(rooms?.[k]) && num(c[k]) && num(c[k]) - num(rooms[k]) > 1);
+const extra = (c, rooms, k) => (num(c[k]) ? num(c[k]) - num(rooms[k]) : NaN);
+/** 1-4 units (rule H82): the sales with the SAME bedrooms and bathrooms; only when there is not one, those with up to 1 more of each.
+ *  A sale that does not say its rooms is not a match. A room count you do not know for yours is not checked. */
+export function matchRooms(comps, rooms) {
+  const mine = ['beds', 'baths'].filter((k) => num(rooms?.[k]));
+  const within = (more) => comps.filter((c) => mine.every((k) => extra(c, rooms, k) >= 0 && extra(c, rooms, k) <= more));
+  if (!mine.length) return comps;
+  const same = within(0);
+  return same.length ? same : within(1);
+}
 
 /** comps = sales of one sort (kind 'lot' or 'home'); size = yours (acres for a lot, square feet for a house). */
 export function pickComps(comps, size, kind, rooms) {
   const priced = (comps || []).filter((c) => !c.excluded && num(c.price) && closed(c)).filter((c, i, all) => all.findIndex((o) => o === c || twice(o, c, kind)) === i);
-  const fits = priced.filter((c) => !roomsOff(c, rooms)), roomy = fits.length >= 2 ? fits : priced;        // only when enough others remain
-  const [low, high] = PICK[kind], alike = roomy.filter((c) => size && sizeOf(c, kind) / size >= low && sizeOf(c, kind) / size <= high);
-  const sized = roomy.filter((c) => sizeOf(c, kind));
-  let pool = alike.length >= 2 ? alike : sized.length ? sized : roomy;
+  const [low, high] = PICK[kind], inSize = priced.filter((c) => size && sizeOf(c, kind) / size >= low && sizeOf(c, kind) / size <= high);
+  const sized = priced.filter((c) => sizeOf(c, kind));
+  // 1-4 units (rooms given): similar square footage is required, then the same rooms. Lots and new homes: similar sizes when there are two.
+  const alike = rooms ? matchRooms(inSize, rooms) : inSize;
+  let pool = rooms ? alike : alike.length >= 2 ? alike : sized.length ? sized : priced;
   const mapped = pool.filter((c) => c.verified !== false);              // sales the map check could not find count only when there are too few others
   if (mapped.length >= PICK.nearCount) pool = mapped;
   // a lot twice the size does not sell for twice the price (square root); a house is priced by the square foot
@@ -44,6 +53,7 @@ export function pickComps(comps, size, kind, rooms) {
   };
   // confirmed: two or more of them a similar size, two found on the map, two with a sale date, and not more than 3 times apart
   const best = tier(near), two = (ok) => near.filter(ok).length >= 2;
-  return { near: best, wide: tier(order.slice(0, Math.max(PICK.wideCount, near.length))),
+  const more = !!rooms && near.some((c) => ['beds', 'baths'].some((k) => num(rooms[k]) && extra(c, rooms, k) > 0));
+  return { more, near: best, wide: tier(order.slice(0, Math.max(PICK.wideCount, near.length))),
     confirmed: two((c) => alike.includes(c)) && two((c) => c.verified !== false) && two((c) => when(c) > 0) && best.high <= 3 * best.low };
 }
