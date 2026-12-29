@@ -138,6 +138,27 @@ export function askShares(d, pull) {
   return { land, price, asIs, asIsFrom, arv, posted, pctAsIs: pct(asIs), pctArv: pct(arv), pctPosted: pct(posted), unsure: from === 'comps, not confirmed' || from === "poster's ARV" };
 }
 
+/** H84: how far a buyer would likely drive for this deal, from what they would keep (value - price - repairs - 10% of value for closing, holding and selling).
+ *  Buyers decide on what they are shown, so a posted ARV is used when there is one. minutes 0 = hold. The browser agent stops its buyer search at this. */
+const DRIVE_MINUTES = [30, 45, 75, 120, 240, 600];
+const DRIVE_FROM_PROFIT = [0, 15000, 30000, 60000, 150000, 500000];
+export const MILES_PER_MINUTE = 0.53;   // the agent's search rule
+export function driveLimit(d, pull) {
+  const mine = mineOf(d), land = isLand(d), { value, from } = worth(d, pull);
+  const price = num(mine.price) || num(d.price), posted = land ? 0 : num(d.arv), arv = posted || value;
+  const rehab = land ? 0 : num(d.rehab) || repairsOf(d);
+  const out = (minutes, why) => ({ minutes, miles: Math.round(minutes * MILES_PER_MINUTE), why });
+  if (posted && value && from !== "poster's ARV" && posted > 2 * value) return out(0, `the posted ARV (${money(posted)}) is more than double what the comps say (${money(value)}), so check it first`);
+  if (!price || !(posted || (value && from !== 'comps, not confirmed'))) {
+    if (!land) return out(60, 'profit not proven (no confirmed value)');
+    return out(price >= 1e6 ? 120 : price && price < 50000 ? 90 : 60, `profit not proven on this land${price >= 1e6 ? ' (a large development)' : price && price < 50000 ? ' (cheap, so a buyer can take the chance)' : ''}`);
+  }
+  const profit = Math.round(arv - price - rehab - 0.1 * arv), margin = Math.round((profit / (price + rehab)) * 100), basis = posted ? 'posted numbers' : 'our value';
+  if (profit <= 0 || margin < 15) return out(30, `${profit <= 0 ? 'no profit left' : `only about ${money(profit)} (${margin}%) for the buyer`} on ${basis}`);
+  const step = DRIVE_FROM_PROFIT.filter((f) => profit >= f).length - 1 + (margin > 40 ? 1 : margin < 25 ? -1 : 0);
+  return out(DRIVE_MINUTES[Math.max(0, Math.min(DRIVE_MINUTES.length - 1, step))], `a buyer keeps about ${money(profit)} (${margin}%) on ${basis}`);
+}
+
 /** How long it has been listed, and how we know. */
 export function listing(d, now = Date.now()) {
   const mine = mineOf(d), n = numbersOf(d) || {}, site = dayMs(d.site_added), added = site || d.created_at || 0;

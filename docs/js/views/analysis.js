@@ -1,6 +1,6 @@
 // Deal Analysis (rule H71): every live deal, best first, with its comps, listing date and notes. Everything here is for you only.
 import { get, post, put, del } from '../api.js';
-import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares, picked } from '../dispo.js';
+import { rankDeals, mineOf, compsOf, compStats, worth, listing, money, shortDate, isLand, researchOf, researchedAt, people, askShares, picked, driveLimit } from '../dispo.js';
 import { sizeDiff } from '../comprule.js';
 import { $, $$, esc, toast } from '../util.js';
 
@@ -174,6 +174,13 @@ function shares(r) {
   return list.length ? `<div class="small" style="margin-top:2px">Asking is ${list.join(' &middot; ')}${a.unsure ? ' <span class="muted">(value not confirmed)</span>' : ''}</div>` : '';
 }
 
+/** H84: who to look for, by distance. */
+function drive(r) {
+  if (r.gone || r.skip) return '';
+  const v = driveLimit(r.deal, r.pull);
+  return `<div class="small" style="margin-top:2px">🚗 ${v.minutes ? `Look for buyers within <strong>${v.minutes} min</strong> (about ${v.miles} mi)` : '<strong>Hold this one</strong>'}: ${esc(v.why)}</div>`;
+}
+
 /** The nearest sales that make the value, then the wider range, with how far and how close in size they are. */
 function tiers(r) {
   const p = picked(r.deal, r.pull);
@@ -198,6 +205,7 @@ function card(r, i) {
       <button class="btn sm" data-act="toggle" aria-expanded="${open}">${open ? 'Close' : 'Numbers, comps and notes'}</button></div>
     <div class="small" style="margin-top:6px">Ask <strong>${money(r.price) || '?'}</strong> &middot; Worth <strong>${money(r.value) || '?'}</strong>${r.from ? ` <span class="muted">(${esc(r.from)})</span>` : ''}${r.rehab ? ` &middot; Rehab ${money(r.rehab)}` : ''}${r.room !== null ? ` &middot; Room <strong>${Math.round(r.room * 100)}%</strong>` : ''}</div>
     ${shares(r)}
+    ${drive(r)}
     ${tiers(r)}
     <div class="small muted" style="margin-top:2px">${r.listed.days === null ? 'Listing date unknown' : `Listed about ${shortDate(r.listed.at)} (${r.listed.days} day${r.listed.days === 1 ? '' : 's'})`} &middot; ${d.engaged || 0} interested, ${d.texted || 0} texted &middot; ${comps.length} comp${comps.length === 1 ? '' : 's'}${r.pull ? `, pulled ${esc(r.pull.pulled_at.slice(0, 10))}` : ''}${r.closes ? ` &middot; closes / offers ${esc(r.closes)}` : ''}</div>
     ${r.flags.length ? `<div class="small" style="margin-top:4px">⚠️ ${r.flags.map(esc).join(' &middot; ')}</div>` : ''}

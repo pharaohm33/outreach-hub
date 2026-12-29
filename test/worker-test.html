@@ -2794,6 +2794,19 @@ try {
   const alike = { record: { check: { grade: 'A' }, subject: { acres: 1 }, comps: [{ kind: 'sold', price: 40000, acres: 1, date_sold: 'Mar 2026' }, { kind: 'sold', price: 60000, acres: 1, date_sold: 'Apr 2026' }, { kind: 'sold', price: 900000, acres: 20 }] } };
   t('asking share: similar-size sales are used when there are two', worth(tract, alike).value === 50000 && worth(tract, alike).from === 'comps');
 } catch (e) { fail++; out.textContent += 'EXCEPTION H81 ' + (e.stack || e) + '\n'; }
+// H84: how far buyers will drive
+try {
+  const { driveLimit } = await import('../docs/js/dispo.js');
+  const house = (o) => ({ name: 'NC-1 (SFH)', asset_type: 'SFH', price: 57000, rehab: 33000, arv: 150000, ...o });
+  const sure = (v) => ({ arv_used: v, record: { check: { grade: 'A' } } });
+  const a = driveLimit(house(), null);
+  t('drive limit: $45,000 kept at a 50% margin is 120 minutes', a.minutes === 120 && a.miles === 64 && /45,000/.test(a.why), a);
+  t('drive limit: a thin margin stays at 30 minutes', driveLimit(house({ price: 100000 }), null).minutes === 30, driveLimit(house({ price: 100000 }), null));
+  const hold = driveLimit(house({ arv: 8000000, price: 1400000, rehab: 1550000 }), sure(1500000));
+  t('drive limit: a posted ARV more than double the comps is held', hold.minutes === 0 && /double/.test(hold.why), hold);
+  const lot = (price) => driveLimit({ name: 'FL-1 (Land)', asset_type: 'Land', price, arv: 0 }, null).minutes;
+  t('drive limit: unproven land is 90 minutes when cheap, 60 in the middle, 120 for a development', lot(44990) === 90 && lot(230000) === 60 && lot(1892000) === 120, [lot(44990), lot(230000), lot(1892000)]);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H84 ' + (e.stack || e) + '\n'; }
 // H82: nearest comps first, the same answer every time
 try {
   const { pickComps } = await import('../docs/js/comprule.js');
