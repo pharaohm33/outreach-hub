@@ -60,7 +60,7 @@ async function openDeal(id) {
 /** The daily deal check (rulebook H39): the browser agent opens the deal's source listing once a day. A deal reported gone is on hold until you say it is still available. */
 function availabilityHtml(d) {
   if (Number(d.available) === 0) {
-    return `<div class="alert bad" style="margin-top:10px"><strong>No longer available</strong>${d.check_note ? ': ' + esc(d.check_note) : ''}. Its campaigns are paused and its follow-ups are on hold.
+    return `<div class="alert bad" style="margin-top:10px"><strong>No longer available</strong>${d.check_note ? ': ' + esc(d.check_note) : ''}. Its campaigns are paused and its follow-ups are on hold.${d.smb_status === 'active' ? ' <strong>SendMyBuyer still shows it as live: mark it Dead there.</strong>' : ''}
       <button class="btn sm" data-act="avail" style="margin-left:8px">It is still available</button></div>`;
   }
   if (d.tried_on && d.tried_on === d.checked_on) return `<div class="muted small" style="margin-top:6px">Availability checked ${esc(d.checked_on)} (once a day, before texts go out).</div>`;

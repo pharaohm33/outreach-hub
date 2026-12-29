@@ -2022,6 +2022,22 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
   t('daily deal check: the day is the day where the deal is', worker.__test.dayIn('Pacific/Honolulu', new Date('2026-12-18T05:30:00Z')) === '2026-12-17' && worker.__test.dayIn('America/New_York', new Date('2026-12-18T05:30:00Z')) === '2026-12-18', '');
   await call('PUT', '/settings', { deal_hours: true, enforce_hours: true });
 }
+// H85: a gone deal that SendMyBuyer still lists as live is reminded about
+{
+  const smbG = { id: 'uuid-gone', code: 'TX-9', city: 'Waco', state: 'TX', status: 'Active', type: 'Land', price: 20000 };
+  const asked = (n) => be.tgLog.slice(n).filter((x) => x.path.endsWith('/sendMessage') && /Sync SendMyBuyer/.test(x.text || ''));
+  const sync = async (row) => { const n = be.tgLog.length; await call('POST', '/deals/sync', { deals: [row] }); return asked(n); };
+  t('site reminder: a live deal is not mentioned', (await sync(smbG)).length === 0, '');
+  const G = (await call('GET', '/deals')).data.find((d) => d.smb_id === 'uuid-gone');
+  await call('POST', `/deals/${G.id}/check`, { available: false, note: 'ended' });
+  let told = await sync(smbG);
+  t('site reminder: a gone deal the site still shows as live asks you to sync', told.length === 1 && /TX-9/.test(told[0].text) && /hub check all/.test(told[0].text), told.map((x) => x.text));
+  t('site reminder: not repeated within a day', (await sync(smbG)).length === 0, '');
+  be.sdb.run(`UPDATE deals SET site_remind_at = ${Date.now() - 25 * 3600000} WHERE id = ${G.id}`);
+  t('site reminder: asked again the next day while the site is still not updated', (await sync(smbG)).length === 1, '');
+  be.sdb.run(`UPDATE deals SET site_remind_at = 0 WHERE id = ${G.id}`);
+  t('site reminder: nothing once the site marks it Dead', (await sync({ ...smbG, status: 'Dead' })).length === 0, '');
+}
 // The Email page (H40): opened from the menu, shows drafts, has no way to send
 {
   const mainJs = await (await fetch('../docs/js/main.js')).text(), emailJs = await (await fetch('../docs/js/views/email.js')).text();

@@ -241,7 +241,7 @@ const COLUMNS = [
   ['deals', 'city', "TEXT NOT NULL DEFAULT ''"], ['deals', 'state', "TEXT NOT NULL DEFAULT ''"], ['deals', 'county', "TEXT NOT NULL DEFAULT ''"],
   ['deals', 'arv', 'REAL NOT NULL DEFAULT 0'], ['deals', 'rehab', 'REAL NOT NULL DEFAULT 0'], ['deals', 'photos', 'INTEGER NOT NULL DEFAULT 0'], // after-repair value, rehab estimate, how many photos the site has
   ['deals', 'price', 'REAL NOT NULL DEFAULT 0'], ['deals', 'asset_type', "TEXT NOT NULL DEFAULT ''"], ['deals', 'address', "TEXT NOT NULL DEFAULT ''"], ['deals', 'link', "TEXT NOT NULL DEFAULT ''"], ['deals', 'offer_deadline', "TEXT NOT NULL DEFAULT ''"], ['deals', 'closed_at', 'INTEGER NOT NULL DEFAULT 0'], // when the deal went dead (closed or off the market); 0 while it is live
-  ['deals', 'available', 'INTEGER NOT NULL DEFAULT 1'], ['deals', 'checked_on', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_note', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_alert_on', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_asked_at', 'INTEGER NOT NULL DEFAULT 0'], ['deals', 'tried_on', "TEXT NOT NULL DEFAULT ''"],   // the daily deal check (H39): 0 = reported gone, the day (where the deal is) it was last verified, what the check said, the day we last warned that it was missing, when we last asked the browser agent, the day the agent last tried
+  ['deals', 'available', 'INTEGER NOT NULL DEFAULT 1'], ['deals', 'checked_on', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_note', "TEXT NOT NULL DEFAULT ''"], ['deals', 'check_alert_on', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_remind_at', 'INTEGER NOT NULL DEFAULT 0'], ['deals', 'check_asked_at', 'INTEGER NOT NULL DEFAULT 0'], ['deals', 'tried_on', "TEXT NOT NULL DEFAULT ''"],   // the daily deal check (H39): 0 = reported gone, the day (where the deal is) it was last verified, what the check said, the day we last warned that it was missing, when we last asked the browser agent, the day the agent last tried
    // offer deadline as yyyy-mm-dd, from the deal page
   
   // the last property a buyer bought (from a skip-traced list): where, what and for how much
@@ -1368,7 +1368,17 @@ async function syncSmbDeals(env, list) {
     if (!sets.length) out.unchanged++;
   }
   await saveSettings(env, { smb_synced_at: Date.now() });
+  await remindSiteStillLive(env, list);
   return out;
+}
+/** H85: the listing was reported gone but SendMyBuyer still shows the deal as live. Judged only on rows just read from the site; once every 24 hours per deal. */
+async function remindSiteStillLive(env, list) {
+  const live = new Set(list.filter((d) => String(d?.status ?? '').trim().toLowerCase() === 'active').map((d) => String(d.id ?? '').trim()));
+  for (const d of await all(env, "SELECT * FROM deals WHERE available = 0 AND smb_id != '' AND site_remind_at < ?", Date.now() - 24 * 3600000)) {
+    if (!live.has(d.smb_id)) continue;
+    const tg = await sendTelegram(env, `\u{1F501} Sync SendMyBuyer: it still shows ${dealShort(d)} as live, but its source listing is gone. Mark it Dead in the site admin, or run ./run.sh hub check all on your Mac. I will remind you once a day until the site is updated.`, undefined, 'deals');
+    if (tg.ok) await run(env, 'UPDATE deals SET site_remind_at = ? WHERE id = ?', Date.now(), d.id);
+  }
 }
 
 /* ---------- H54: the Worker reads sendmybuyer.com itself, so deals sync with your Mac off ----------
