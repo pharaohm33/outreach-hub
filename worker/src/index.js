@@ -254,7 +254,7 @@ const COLUMNS = [
 const OLD_FOLLOWUP_TEMPLATE = 'Thanks {{first_name}}! Here is the {{type}} in {{city}}, {{state}}.\n\n{{extras}}\nFull details: {{link}}\n\n{{numbers}}\n\n{{breakdown}}\n\n{{disclaimer}}\n\nLet us know if you are interested.';
 
 const DEFAULTS = {
-  from_number: '', messaging_service_sid: '', agent_phone: '', panel_seen_at: 0, agent_seen_at: 0,   // agent_seen_at: when the browser agent on your Mac last checked in (H39)
+  from_number: '', messaging_service_sid: '', agent_phone: '', panel_seen_at: 0, panel_busy: false, agent_seen_at: 0,   // agent_seen_at: when the browser agent on your Mac last checked in (H39)
   // No time restriction until you turn it on in Settings.
   enforce_hours: false, timezone: '', window_start: 9, window_end: 20,
   deal_hours: true, deal_window_start: 420, deal_window_end: 1230, // deal texts only go out 7:00am-8:30pm in the deal's own local time (minutes after midnight); the rest wait for the next morning. Turn off with deal_hours
@@ -284,7 +284,7 @@ const DEFAULTS = {
   public_url: '', webhook_key: '', session_conf: '', session_sid: '', session_status: 'none', session_started_at: 0,
 };
 const SETTING_TYPES = {
-  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', panel_seen_at: 'int', agent_seen_at: 'int', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
+  from_number: 'str', messaging_service_sid: 'str', agent_phone: 'str', panel_seen_at: 'int', panel_busy: 'bool', agent_seen_at: 'int', enforce_hours: 'bool', timezone: 'str', window_start: 'int', window_end: 'int', deal_hours: 'bool', deal_window_start: 'int', deal_window_end: 'int',
   no_text_dates: 'str', holiday_texts: 'bool', holiday_dates: 'str', holiday_try_at: 'int', sms_per_minute: 'int', drip_seconds: 'int', sms_footer: 'str', append_footer: 'bool', default_recording_id: 'str',
   auto_vm: 'bool', call_script: 'str', max_attempts: 'int', min_hours: 'int',
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
@@ -823,12 +823,15 @@ async function pullCommand(env, words) {
   }
   return sendTelegram(env, await queuePull(env, d, scope, count), undefined, 'deals');
 }
+const PANEL_BUSY_NOTE = '\n⏳ Your Mac is busy with another run. This pull starts by itself when that run finishes (it waits up to 2 hours).';
 async function queuePull(env, d, scope, count) {
   if (!d.city || !d.state || !d.asset_type) return `${dealCode(d)} needs a city, state and property type in the hub before Xleads can be searched.`;
-  if (await first(env, "SELECT 1 AS x FROM agent_jobs WHERE type = 'pull' AND deal_id = ? AND status IN ('queued', 'taken') AND created_at > ?", d.id, Date.now() - JOB_WAIT_MS)) return `A pull for ${dealCode(d)} is already lined up.`;
+  const had = await first(env, "SELECT status FROM agent_jobs WHERE type = 'pull' AND deal_id = ? AND status IN ('queued', 'taken') AND created_at > ?", d.id, Date.now() - JOB_WAIT_MS);
+  const s = await getSettings(env), busy = panelAlive(s) && s.panel_busy;
+  if (had) return `A pull for ${dealCode(d)} is already lined up.${had.status === 'queued' && busy ? PANEL_BUSY_NOTE : ''}`;
   const n = Math.min(1500, Math.max(50, count || 500));
   await queueJob(env, 'pull', d.id, { scope, count: n });
-  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? `anywhere in ${d.state} (no drive limit, some can be hours away)` : `within about ${driveLimit(d)[0]} minutes' drive (~${driveLimit(d)[1]} miles) of ${d.city}`}.${panelAlive(await getSettings(env)) ? '' : '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.'}\n\nThe agent bot asks you before pulling, you press Export in Xleads, then you approve the list and the text. Repeat buyers are not texted again.`;
+  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? `anywhere in ${d.state} (no drive limit, some can be hours away)` : `within about ${driveLimit(d)[0]} minutes' drive (~${driveLimit(d)[1]} miles) of ${d.city}`}.${!panelAlive(s) ? '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.' : busy ? PANEL_BUSY_NOTE : ''}\n\nThe agent bot asks you before pulling, you press Export in Xleads, then you approve the list and the text. Repeat buyers are not texted again.`;
 }
 /** KA = a DeepSeek move, KP = how wide to pull. */
 async function kpiTap(env, kind, id, pick, say, edit) {
@@ -853,7 +856,7 @@ async function kpiTap(env, kind, id, pick, say, edit) {
 /** The panel on your Mac asks for work once a minute. */
 async function takeJob(env, busy, can = []) {
   const now = Date.now();
-  await saveSettings(env, { panel_seen_at: now });
+  await saveSettings(env, { panel_seen_at: now, panel_busy: busy });
   if (busy) return { job: null };   // it is running something: it only says it is there
   // H77: an older panel would mistake a research job for a buyer pull, so only one that says it can research gets it
   const j = await first(env, "SELECT * FROM agent_jobs WHERE status = 'queued' AND created_at > ? AND (type NOT IN ('research', 'land') OR instr(?, ',' || type || ',') > 0) ORDER BY id LIMIT 1", now - JOB_WAIT_MS, `,${can.join(',')},`);
@@ -2629,6 +2632,8 @@ const YES_WORDS = /\b(yes|yeah|yea|yep|yup|sure|ok|okay|interested|maybe|send|sh
 const SOFT_NO = /^\s*(no|nope|nah|pass|not now)\b/i;
 /** Cheap first look at a reply with no AI: 'yes', 'no' or 'unsure' (a question, an odd answer, anything not obvious). */
 /** H64: "it is out of my price range" has the word price in it but is not asking for details. Nothing goes out by itself on it: it waits for you. */
+/** H86: asking for the lot's parcel number is asking for the details, when the reply to a yes carries that number. */
+const ASKS_PARCEL = /\bparcel\s*(number\b|num\b|no\.|id\b|#)|\bAPN\b/i;
 const PRICE_COMPLAINT = /\b(out\s+of\s+(my|our|the)\s+(price\s*)?(range|budget)|(over|outside|above|out\s+of)\s+(my|our)\s+(budget|price\s*range)|too\s+(high|expensive|pricey|steep|much)|(price|asking)\W+(\w+\s+){0,3}(high|steep)|over\s*priced|(can['’]?t|cannot)\s+afford|expensive|pricey)\b/i;
 function classifyRule(text) {
   const t = String(text || '');
@@ -2683,6 +2688,7 @@ async function handleDealReply(env, ctx, c, body, s) {
   const out = (extra = {}) => ({ acts, deal, ...extra });
   const moved = 'Moved to Buyer Interested (they asked for details).';
   let verdict = classifyRule(body);
+  if (verdict === 'unsure' && ASKS_PARCEL.test(body) && /Parcel ID:\s*\S/i.test(ca.reply_body || '') && !PRICE_COMPLAINT.test(body)) verdict = 'yes';   // H86
   if (verdict === 'yes' && await markInterested(env, c).catch(() => false)) acts.push(moved);    // asking for more info on a deal puts them on the Interested list, whatever the reply setting
   if (ca.reply_mode === 'off' || !ca.reply_body) { acts.push('No follow-up: replies are off for this campaign.'); return out(); }
   if (verdict === 'unsure' && ca.reply_mode === 'auto' && !PRICE_COMPLAINT.test(body)) {   // H64
@@ -3343,7 +3349,6 @@ async function suggestReplies(env, ctx, limit = 3) {
       }
     } else if (r.action === 'reply' && r.reply) {
       const id = (await save(r.kind, r.reply, r.why, 'open')).meta.last_row_id;
-      await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE contact_id = ? AND status = 'draft'", c.id);   // this replaces the standard draft
       items.push([`💡 ${who}\n\nSuggested reply:\n${r.reply}\n\nWhy: ${r.why}\n\n⏳ NOT SENT. It only goes out if you tap Send.`, { inline_keyboard: [[{ text: '✅ Send this reply', callback_data: `SY|${id}` }, { text: '⏭ Skip', callback_data: `SN|${id}` }]] }, `inbox?c=${c.id}`]); out.asked++;
     } else { await save(r.kind, '', r.why, 'none'); out.quiet++; }
   }
@@ -3373,6 +3378,7 @@ async function suggestionTap(env, id, kind) {
   if (!(await claim('sent'))) return 'Already handled.';
   const now = Date.now();
   await run(env, "INSERT INTO messages(contact_id, direction, body, status, created_at, send_at) VALUES(?, 'out', ?, 'queued', ?, ?)", c.id, g.reply, now, now);
+  await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE contact_id = ? AND status = 'draft'", c.id);   // one answer: the drafted follow-up is closed with it
   await run(env, 'UPDATE contacts SET unread = 0 WHERE id = ?', c.id);
   return '✅ Queued. It goes out within a minute.';
 }

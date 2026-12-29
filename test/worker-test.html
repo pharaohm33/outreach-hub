@@ -2279,9 +2279,10 @@ try {
   await run1(G, { kind: 'question', action: 'reply', reply: 'Not sure on the roof. It is asking $220,000. Want the rest of the numbers?', why: 'They asked about the roof.' });
   await call('POST', '/suggestions/run');
   const sent = JSON.stringify(be.dsLog.slice(ds0));
-  t('suggested reply: one call per text, stored and offered with its reason, nothing texted until you tap', be.dsLog.length === ds0 + 1 && idea(G)?.[2] === 'open' && queued(G).length === 0 && drafts(G) === 0 && be.tgLog.some((m) => /Suggested reply/.test(m.text || '') && /They asked about the roof/.test(m.text)), [be.dsLog.length - ds0, idea(G)]);
+  t('suggested reply: one call per text, stored and offered with its reason, nothing texted until you tap', be.dsLog.length === ds0 + 1 && idea(G)?.[2] === 'open' && queued(G).length === 0 && drafts(G) === 1 && be.tgLog.some((m) => /Suggested reply/.test(m.text || '') && /They asked about the roof/.test(m.text)), [be.dsLog.length - ds0, idea(G)]);
   t('suggested reply: the street address and phone number are never sent to DeepSeek', !/Secret Oak/.test(sent) && !sent.includes(G.phone.slice(-7)) && /220000/.test(sent), sent.slice(0, 300));
   await tap(`SY|${idea(G)[0]}`); await tap(`SY|${idea(G)[0]}`);
+  t('suggested reply: sending it closes the drafted follow-up, so only one answer goes out', drafts(G) === 0, drafts(G));
   t('suggested reply: one tap sends it once', queued(G).length === 1 && /\$220,000/.test(queued(G)[0][0]) && idea(G)[2] === 'sent', queued(G));
   const H = await mk(); await say(H, 'would they take less?');
   await run1(H, { kind: 'offer', action: 'reply', reply: 'They would take $150,000.', why: 'Price question.' });
@@ -2305,6 +2306,12 @@ try {
   await run1(M, { kind: 'question', action: 'reply', reply: 'Not sure, I will check.', why: 'Roof.' });
   await say(M, 'and the furnace?'); await tap(`SY|${idea(M)[0]}`);
   t('suggested reply: nothing is sent if the conversation moved on', queued(M).length === 0, queued(M));
+
+  const P = await mk(); await say(P, 'is there a well on it?');
+  await run1(P, { kind: 'question', action: 'reply', reply: 'Not sure, I will check.', why: 'Well.' });
+  const rid = q(`SELECT id FROM deal_replies WHERE contact_id = ${P.id} AND status = 'draft'`)[0]?.[0];
+  await tap(`RA|${rid}`); await tap(`SY|${idea(P)[0]}`);
+  t('suggested reply: the drafted follow-up can still be sent after a suggestion, and then the suggestion sends nothing', !!rid && queued(P).length === 1 && /Secret Oak/.test(queued(P)[0][0]), [rid, queued(P)]);
 
   // H58: a due follow-up in manual mode is written for the thread
   await call('PUT', '/settings', { nudge_default_mode: 'manual', enforce_hours: false, deal_hours: false });
@@ -2393,6 +2400,42 @@ try {
     t('pull xleads: lined up for the Mac once, with how wide and how many', job && job.type === 'pull' && job.count === 1500 && job.scope === 'nearby' && job.deals[0].id === did && /Which deal\?/.test(sent(n2)) && how.includes(`KP|${did}|state-500`) && /already lined up/.test(sent(n2)) && /within about 40 minutes' drive \(~21 miles\) of Hopkinsville/.test(sent(n2)) && /anywhere in KY/.test(sent(n2)) && /not picked up or not finished/.test(sent(n2)) && last && last.scope === 'state' && last.count === 300, { job, last, said: sent(n2).slice(0, 900) });
   } finally { globalThis.fetch = realFetch; be.sdb.run(`UPDATE deals SET status = 'closed' WHERE id = ${did}`); be.sdb.run('DELETE FROM agent_jobs'); }
 } catch (e) { fail++; out.textContent += 'EXCEPTION H61 ' + (e.stack || e) + '\n'; }
+// H61 (waiting) and H86 (parcel number)
+try {
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const say = (text) => be.webhookJson('/hook/telegram', { update_id: 23, message: { chat: { id: 555 }, text } });
+  const made = await call('POST', '/deals', { name: 'ZZ-8 (Land) · Belleview, FL' });
+  const did = made.data.id || made.data.deal?.id;
+  await call('PUT', `/deals/${did}`, { city: 'Belleview', state: 'FL', asset_type: 'Land', price: 44990, address: '1 Test Ct' });
+  await call('POST', '/agent/jobs/take', { busy: true });
+  const n0 = be.tgLog.length;
+  await say('/pullxleads ZZ-8 nearby'); await say('/pullxleads ZZ-8 nearby');
+  const waiting = be.tgLog.slice(n0).map((m) => m.text || '');
+  be.sdb.run('DELETE FROM agent_jobs');
+  await call('POST', '/agent/jobs/take', { busy: false });
+  const n1 = be.tgLog.length;
+  await say('/pullxleads ZZ-8 nearby');
+  const free = be.tgLog.slice(n1).map((m) => m.text || '').join('');
+  t('pull xleads: says when it is waiting behind another run', waiting.length === 2 && waiting.every((x) => /busy with another run/.test(x)) && /Lined up/.test(free) && !/busy with another run/.test(free), { waiting, free });
+  be.sdb.run('DELETE FROM agent_jobs');
+
+  const camp = 9886;
+  be.sdb.run(`INSERT INTO campaigns(id, name, body, deal_id, reply_mode, reply_body, status, created_at) VALUES(${camp}, 'PID', 'x', ${did}, 'auto', 'Address: x\nParcel ID: 1111-222\nMore', 'running', ${Date.now()})`);
+  const ask = async (cid, phone, text, reply) => {
+    be.sdb.run(`UPDATE campaigns SET reply_body = '${reply}' WHERE id = ${cid}`);
+    await call('POST', '/contacts/import', { tags: ['pid'], contacts: [{ first_name: 'Pid', phone }] });
+    const c = (await call('GET', '/contacts?tag=pid&limit=50')).data.contacts.find((x) => x.phone.endsWith(phone.replace(/\D/g, '')));
+    be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, sent_at) VALUES(${c.id}, 'out', 'Deal text', 'delivered', ${cid}, ${Date.now() - 3600000}, ${Date.now() - 3600000})`);
+    await be.webhook('/hook/sms', { From: c.phone, To: '+14155550100', Body: text, MessageSid: `SMpid${c.id}` });
+    return q(`SELECT body FROM messages WHERE contact_id = ${c.id} AND direction = 'out' AND status = 'queued'`);
+  };
+  const yes = await ask(camp, '415-555-7101', 'Do you have a parcel number?', 'Parcel ID: 1111-222');
+  const apn = await ask(camp, '415-555-7102', 'What is the APN?', 'Parcel ID: 1111-222');
+  const none = await ask(camp, '415-555-7103', 'Do you have a parcel number?', 'No number in here');
+  const dear = await ask(camp, '415-555-7104', 'Too expensive. What is the parcel number?', 'Parcel ID: 1111-222');
+  t('parcel number question: gets the details that carry it, never otherwise', yes.length === 1 && /1111-222/.test(yes[0][0]) && apn.length === 1 && none.length === 0 && dear.length === 0, { yes, apn, none, dear });
+  be.sdb.run(`UPDATE deals SET status = 'closed' WHERE id = ${did}`); be.sdb.run(`UPDATE campaigns SET status = 'done' WHERE id = ${camp}`);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H86 ' + (e.stack || e) + '\n'; }
 // H62: a pass for something we cannot change
 try {
   const T = worker.__test;
