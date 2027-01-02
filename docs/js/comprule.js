@@ -1,7 +1,7 @@
 // Which comps make the value (rule H82). The same sales always give the same answer: nearest first, by a fixed rule.
 // Near (the value): every sale within 1 mile, with no limit on their average distance; with fewer than 3 there, the next nearest until there are 3
 // (the shortest average distance that gives 3). Wider (the range): the 10 nearest.
-export const PICK = { nearMiles: 1, nearCount: 3, wideCount: 10, lot: [0.5, 2], home: [0.8, 1.2] };   // size: lots half to double, houses within 20%
+export const PICK = { nearMiles: 1, nearCount: 3, wideCount: 10, eraYears: 10, lot: [0.5, 2], home: [0.8, 1.2] };   // size: lots half to double, houses within 20%
 
 const num = (v) => Number(String(v ?? '').replace(/[^0-9.-]/g, '')) || 0;
 const median = (a) => { const s = [...a].sort((x, y) => x - y), m = s.length >> 1; return !s.length ? 0 : s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
@@ -30,13 +30,16 @@ export function matchRooms(comps, rooms) {
 }
 
 /** comps = sales of one sort (kind 'lot' or 'home'); size = yours (acres for a lot, square feet for a house). */
-export function pickComps(comps, size, kind, rooms) {
+export function pickComps(comps, size, kind, rooms, year) {
   const priced = (comps || []).filter((c) => !c.excluded && num(c.price) && closed(c)).filter((c, i, all) => all.findIndex((o) => o === c || twice(o, c, kind)) === i);
   const [low, high] = PICK[kind], inSize = priced.filter((c) => size && sizeOf(c, kind) / size >= low && sizeOf(c, kind) / size <= high);
   const sized = priced.filter((c) => sizeOf(c, kind));
   // 1-4 units (rooms given): similar square footage is required, then the same rooms. Lots and new homes: similar sizes when there are two.
   const alike = rooms ? matchRooms(inSize, rooms) : inSize;
   let pool = rooms ? alike : alike.length >= 2 ? alike : sized.length ? sized : priced;
+  // homes built within 10 years of yours, when there are 3 of them (the sellers' own rule)
+  const era = year ? pool.filter((c) => num(c.year) && Math.abs(num(c.year) - year) <= PICK.eraYears) : [];
+  if (era.length >= PICK.nearCount) pool = era;
   const mapped = pool.filter((c) => c.verified !== false);              // sales the map check could not find count only when there are too few others
   if (mapped.length >= PICK.nearCount) pool = mapped;
   // a lot twice the size does not sell for twice the price (square root); a house is priced by the square foot
