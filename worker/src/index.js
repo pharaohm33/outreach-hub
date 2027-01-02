@@ -809,7 +809,7 @@ async function activeDealKpi(env, only = '') {
   await queueJob(env, 'count', 0, { deals: rows.map((k) => k.id) });
   return sendTelegram(env, `${kpiText(rows)}\n\n⏳ Checking Xleads on your Mac (about a minute per deal). DeepSeek's top 3 follows.`, undefined, 'deals');
 }
-/** /pullxleads CODE [state] [number]: queue a pull. Your Mac asks before pulling, you press Export, and nothing is imported or texted without your yes. */
+/** /pullxleads CODE [state] [number]: queue a pull. Your Mac asks before pulling, exports the list after your yes, and nothing is imported or texted without your yes. */
 /** The drive limit the agent applies to a city pull (its rules file: drive_minutes x miles_per_drive_minute; land goes further). */
 const driveLimit = (d) => (/land/i.test(d.asset_type || '') ? [150, 80] : [40, 21]);
 async function pullCommand(env, words) {
@@ -832,7 +832,7 @@ async function queuePull(env, d, scope, count) {
   if (had) return `A pull for ${dealCode(d)} is already lined up.${had.status === 'queued' && busy ? PANEL_BUSY_NOTE : ''}`;
   const n = Math.min(1500, Math.max(50, count || 500));
   await queueJob(env, 'pull', d.id, { scope, count: n });
-  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? `anywhere in ${d.state} (no drive limit, some can be hours away)` : `within about ${driveLimit(d)[0]} minutes' drive (~${driveLimit(d)[1]} miles) of ${d.city}`}.${!panelAlive(s) ? '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.' : busy ? PANEL_BUSY_NOTE : ''}\n\nThe agent bot asks you before pulling, you press Export in Xleads, then you approve the list and the text. Repeat buyers are not texted again.`;
+  return `📥 Lined up: ${n} buyers for ${dealCode(d)}, ${scope === 'state' ? `anywhere in ${d.state} (no drive limit, some can be hours away)` : `within about ${driveLimit(d)[0]} minutes' drive (~${driveLimit(d)[1]} miles) of ${d.city}`}.${!panelAlive(s) ? '\n⚠️ The agent panel on your Mac is not checking in. Open it (./run.sh ui) within 2 hours.' : busy ? PANEL_BUSY_NOTE : ''}\n\nThe agent bot asks you before pulling and exports from Xleads after your yes, then you approve the list and the text. Repeat buyers are not texted again.`;
 }
 /** KA = a DeepSeek move, KP = how wide to pull. */
 async function kpiTap(env, kind, id, pick, say, edit) {
