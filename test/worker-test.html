@@ -2157,7 +2157,8 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
         if (b.action === 'adminApplyPrice') { applied.push(b); return new Response(JSON.stringify({ ok: true, reps: [{ name: 'Sam', fee: b.repFees === 'keep' ? 25000 : 10000, oldTotal: 130000, newTotal: b.repFees === 'keep' ? 130000 : 115000 }] })); }
         if (b.action === 'getDeals') return new Response(JSON.stringify({ ok: true, deals: [
           { DealID: 'S1', DealCode: 'GA-7', City: 'Atlanta', State: 'GA', Status: 'Active', Address: '5 Oak Ave', ARV: 250000, RehabEstimate: 30000, Price: 120000, AssetType: 'SFH', ArtifactPhotoPaths: 'a,b,c,d' },
-          { DealID: 'S2', DealCode: 'TX-1', City: 'Dallas', State: 'TX', Status: 'Closed', Address: '1 Elm' }] }));
+          { DealID: 'S2', DealCode: 'TX-1', City: 'Dallas', State: 'TX', Status: 'Closed', Address: '1 Elm' },
+          { DealID: 'S3', DealCode: 'FL-77', City: 'Ocala', State: 'FL', Status: 'Active', Address: '2 Pine', Price: 90000, Description: 'Nice house\n\nEstimated Market Value / ARV: $430,000\n' }] }));
       }
       return realF(input, init);
     };
@@ -2172,7 +2173,9 @@ out.textContent += `\n${pass} passed, ${fail} failed\n`;
       const d = (await call('GET', '/deals')).data.find((x) => x.smb_id === 'S1');
       const closedSeen = (await call('GET', '/deals')).data.some((x) => x.smb_id === 'S2');
       t('site sync (server): without the site login secrets it says so and reads nothing, and a wrong login is reported in plain words (no password in the answer)', off.data.configured === false && off.data.ok === false && bad.data.ok === false && /login failed/.test(bad.data.error) && !/site-pw|wrong'/.test(JSON.stringify(bad.data)), { off: off.data, bad: bad.data });
-      t('site sync (server): with the login set it creates the live deal with its address, ARV, photos and offer deadline, skips a deal never seen that is closed, and a second run changes nothing', one.data.ok && one.data.result.created === 1 && one.data.result.skipped === 1 && one.data.result.deadlines === 1 && d && d.address === '5 Oak Ave' && d.arv === 250000 && d.photos === 4 && d.offer_deadline === '2026-12-30' && !closedSeen && two.data.ok && two.data.result.created === 0 && two.data.result.details === 0, { one: one.data, two: two.data, d });
+      t('site sync (server): with the login set it creates the live deal with its address, ARV, photos and offer deadline, skips a deal never seen that is closed, and a second run changes nothing', one.data.ok && one.data.result.created === 2 && one.data.result.skipped === 1 && one.data.result.deadlines === 2 && d && d.address === '5 Oak Ave' && d.arv === 250000 && d.photos === 4 && d.offer_deadline === '2026-12-30' && !closedSeen && two.data.ok && two.data.result.created === 0 && two.data.result.details === 0, { one: one.data, two: two.data, d });
+      const said = (await call('GET', '/deals')).data.find((x) => x.smb_id === 'S3');
+      t('lower value: the sync reads the ARV the listing writes in its words, into its own box that no buyer text uses', said?.source_arv === 430000 && said.arv === 0 && d.source_arv === 0, { said: said && { arv: said.arv, source_arv: said.source_arv }, d: d?.source_arv });
       t('site sync (server): the Deals page can ask if it is set up and when the last run was, and the rulebook records the server sync (secrets, every 30 minutes)', st.data.configured === true && st.data.last.ok === true && st.data.last.at > 0 && /SITE_USER/.test(row54) && /30 minutes/.test(row54), { st: st.data, row: row54.slice(0, 80) });
 
       // H55: price questions
@@ -2930,6 +2933,15 @@ try {
 // H81: asking as a share of as-is value and ARV
 try {
   const { askShares, worth } = await import('../docs/js/dispo.js');
+  {
+    const book = await (await fetch('../RULEBOOK.md')).text(), { rankDeals } = await import('../docs/js/dispo.js');
+    const row89 = (book.split('\n').find((l) => /^\| H89 \|/.test(l)) || '');
+    const d = (o) => ({ name: 'V-1 (SFH)', asset_type: 'Single Family', analysis: '', research: '', arv: 0, source_arv: 0, price: 100000, ...o }), pull = { adjusted_arv: 200000, record: {} };
+    const low = worth(d({ arv: 150000 }), pull), high = worth(d({ arv: 260000 }), pull), words = worth(d({ source_arv: 150000 }), pull), alone = worth(d({ source_arv: 350000 }), null);
+    const mine = worth(d({ arv: 150000, analysis: JSON.stringify({ value: 190000 }) }), pull);
+    const ranked = rankDeals([d({ id: 1, status: 'active', arv: 150000 })], { 1: pull })[0];
+    t('lower value: the source’s figure is used when it is under the comps, never when over, your own number wins, and the card says so', low.value === 150000 && low.over === 200000 && high.value === 200000 && !high.over && words.value === 150000 && alone.value === 350000 && alone.from === "poster's ARV" && mine.value === 190000 && ranked.flags.some((f) => /lower value \$150,000; the comps say \$200,000/.test(f)) && /lower/.test(row89), { low, high, words, alone, mine, flags: ranked.flags });
+  }
   const deal = (o) => ({ id: 1, name: 'X-1 (SFH)', asset_type: 'Single Family', analysis: '', research: '', price: 60000, rehab: 30000, arv: 150000, ...o });
   const h = askShares(deal(), { arv_used: 120000, record: { check: { grade: 'A' } } });
   t('asking share: a house is ARV from the comps, as is = ARV minus repairs, and the poster’s ARV beside it', h.asIs === 90000 && h.arv === 120000 && h.pctAsIs === 67 && h.pctArv === 50 && h.pctPosted === 40 && !h.unsure, h);

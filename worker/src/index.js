@@ -204,7 +204,7 @@ const INDEXES = [
 /** Columns added after the first release. CREATE TABLE IF NOT EXISTS will not add them to a database that already has the table. */
 const COLUMNS = [
   ['price_asks', 'told', "TEXT NOT NULL DEFAULT ''"],   // phones already texted about this price
-  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"], ['deals', 'cancel_info', "TEXT NOT NULL DEFAULT ''"], ['deals', 'research', "TEXT NOT NULL DEFAULT ''"],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
+  ['deals', 'analysis', "TEXT NOT NULL DEFAULT ''"], ['deals', 'site_added', "TEXT NOT NULL DEFAULT ''"], ['campaigns', 'notes', "TEXT NOT NULL DEFAULT ''"], ['deals', 'feedback_ai', "TEXT NOT NULL DEFAULT ''"], ['deals', 'cancel_info', "TEXT NOT NULL DEFAULT ''"], ['deals', 'research', "TEXT NOT NULL DEFAULT ''"], ['deals', 'source_arv', 'REAL NOT NULL DEFAULT 0'],   // H71/H72: your own numbers, comps and notes (a sync never touches them); when the site first had the deal
   ['messages', 'send_at', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'step', 'INTEGER NOT NULL DEFAULT 0'], ['messages', 'delay_ms', 'INTEGER NOT NULL DEFAULT 0'],
   ['campaigns', 'drip_seconds', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'followup_count', 'INTEGER NOT NULL DEFAULT 0'], ['campaigns', 'stop_on_reply', 'INTEGER NOT NULL DEFAULT 1'],
   ['calls', 'connected_at', 'INTEGER'],
@@ -1546,7 +1546,7 @@ async function syncSmbDeals(env, list) {
       const src = k === 'asset_type' ? 'type' : k;
       if (has(src)) det[k] = clip(d[src], n);
     }
-    for (const k of ['price', 'arv', 'rehab']) if (has(k)) det[k] = Number(d[k]) > 0 ? Number(d[k]) : 0;
+    for (const k of ['price', 'arv', 'rehab', 'source_arv']) if (has(k)) det[k] = Number(d[k]) > 0 ? Number(d[k]) : 0;
     if (has('offer_deadline')) det.offer_deadline = /^\d{4}-\d{2}-\d{2}$/.test(clip(d.offer_deadline, 10)) ? clip(d.offer_deadline, 10) : '';
     if (has('added') && Date.parse(d.added)) det.site_added = new Date(Date.parse(d.added)).toISOString();
     if (has('photos')) det.photos = Math.max(0, Math.min(Math.round(Number(d.photos)) || 0, 999));
@@ -1554,10 +1554,10 @@ async function syncSmbDeals(env, list) {
     if (!row) {
       if (!live) { out.skipped++; continue; }
       const price = Number(d.price) > 0 ? `Asking $${Math.round(Number(d.price)).toLocaleString('en-US')}` : '';
-      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos, offer_deadline, site_added)
-        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      await run(env, `INSERT INTO deals(name, notes, status, created_at, smb_id, smb_name, smb_status, smb_numbers, city, state, county, price, asset_type, address, link, arv, rehab, photos, offer_deadline, site_added, source_arv)
+        VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         name, [clip(d.type, 60), price].filter(Boolean).join(' · '), 'active', Date.now(), id, name, 'active', nums || '',
-        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0, det.offer_deadline || '', det.site_added || '');
+        det.city || '', det.state || '', det.county || '', det.price || 0, det.asset_type || '', det.address || '', det.link || '', det.arv || 0, det.rehab || 0, det.photos || 0, det.offer_deadline || '', det.site_added || '', det.source_arv || 0);
       out.created++;
       continue;
     }
@@ -1667,6 +1667,11 @@ function siteBuyerSummary(raw) {
   for (const k of Object.keys(SMB_NUMBER_KEYS)) if (sm[k] !== undefined && sm[k] !== '' && sm[k] !== null) out[k] = sm[k];
   return Object.keys(out).length ? out : null;
 }
+/** H89: the value the listing states in its words ("ARV: $350,000"), read only when its ARV box is empty. A range gives the low end. Yours to see: no text to a buyer uses it. */
+function siteSaidArv(text) {
+  const m = String(text || '').match(/^[^\n$]{0,40}\bARV\s*:\s*~?\s*\$\s?(\d[\d,]*(?:\.\d+)?)\s*([km])?\b/im);
+  return m ? Math.round(Number(m[1].replace(/,/g, '')) * ({ k: 1000, m: 1e6 }[String(m[2] || '').toLowerCase()] || 1)) : 0;
+}
 /** The rows the hub gets, from the site's raw deal rows. `buyer` is left out when the site has none, so numbers the Mac agent read from InvestorLift stay as they are. */
 function siteRows(deals) {
   const rows = [];
@@ -1674,7 +1679,8 @@ function siteRows(deals) {
     if (!d || !d.DealID) continue;
     const row = { id: String(d.DealID), code: String(d.DealCode || ''), city: String(d.City || ''), state: String(d.State || ''), county: String(d.County || ''),
       address: siteAddress(d), link: sitePageLink(d), arv: siteNum(d.ARV), rehab: siteNum(d.RehabEstimate), photos: sitePhotos(d), status: String(d.Status || ''),
-      type: String(d.AssetType || d.AssetCategory || ''), price: siteNum(d.Price), added: String(d.CreatedAt || '') };
+      type: String(d.AssetType || d.AssetCategory || ''), price: siteNum(d.Price), added: String(d.CreatedAt || ''),
+      source_arv: siteNum(d.ARV) ? 0 : siteSaidArv(d.Description) };
     const buyer = d.BuyerNumbers ? siteBuyerSummary(d.BuyerNumbers) : null;
     if (buyer) row.buyer = buyer;
     rows.push(row);

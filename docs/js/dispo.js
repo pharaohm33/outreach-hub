@@ -101,10 +101,13 @@ export function worth(d, pull) {
   const mine = mineOf(d), land = isLand(d), rec = pull?.record || {}, sub = rec.subject || {};
   if (num(mine.value)) return { value: num(mine.value), from: 'your number' };
   const pick = picked(d, pull);
+  // H89: when the source says it is worth less than the comps do, the lower figure is used; `over` keeps what the comps said
+  const said = land ? 0 : num(d.arv) || num(d.source_arv);
+  const lower = (value, from) => (said && said < value ? { value: said, from, over: value } : { value, from });
   if (mine.comps) {
     const s = compStats(mine.comps);
     const by = pick?.main.near.value || (land ? 0 : s.ppsf * num(sub.sqft));
-    if (by || s.price) return { value: Math.round(by || s.price), from: 'your comps' };
+    if (by || s.price) return lower(Math.round(by || s.price), 'your comps');
   }
   // a land record's ARV is the value AFTER building a house, so land uses the land value instead
   // H82: with no sale like yours, the AI's own estimate is not used in its place
@@ -112,8 +115,8 @@ export function worth(d, pull) {
   // H77: comps that could not be confirmed on the map count like a guess
   // never checked on the map, or fewer than two nearby sales of a similar size, counts the same as failing the check
   const unchecked = (rec.check ? rec.check.grade === 'C' : !!rec.comps?.length) || (!!pick?.main.near.n && !pick.main.confirmed);
-  if (pulled) return { value: pulled, from: unchecked && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps' };
-  if (!land && num(d.arv)) return { value: num(d.arv), from: "poster's ARV" };
+  if (pulled) return lower(pulled, unchecked && !num(pull?.adjusted_arv) ? 'comps, not confirmed' : 'comps');
+  if (said) return { value: said, from: "poster's ARV" };
   return { value: 0, from: '' };
 }
 
@@ -172,7 +175,7 @@ export function listing(d, now = Date.now()) {
 
 /** One deal's score out of 100: room in the price (60), buyer interest (30), how fresh it is (10). Your own score replaces it. */
 export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
-  const mine = mineOf(d), land = isLand(d), { value, from } = worth(d, pull), flags = [], why = [];
+  const mine = mineOf(d), land = isLand(d), { value, from, over } = worth(d, pull), flags = [], why = [];
   const res = researchOf(d), guess = res.rehab ? Math.round((res.rehab.low + res.rehab.high) / 2) : 0;
   const price = num(mine.price) || num(d.price), rehab = mine.rehab !== undefined ? num(mine.rehab) : land ? 0 : repairsOf(d);
   const cost = price + rehab, room = value && price ? (value - cost) / value : null;
@@ -187,6 +190,7 @@ export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   const listed = listing(d, now);
   const time = listed.days === null ? 5 : listed.days <= 14 ? 10 : listed.days <= 30 ? 7 : listed.days <= 60 ? 4 : 1;
   why.push(`Freshness: ${time} of 10 (${listed.days === null ? 'listing date unknown' : listed.days + ' days listed'})`);
+  if (over) flags.push(`Using the seller’s lower value ${money(value)}; the comps say ${money(over)}`);
   const closes = mine.closes_on || d.offer_deadline || '';
   if (closes && dayMs(closes) + DAY / 2 < now) flags.push('The closing or offer date has passed');
   const gone = d.available === 0;
@@ -209,7 +213,7 @@ export function scoreDeal(d, pull, now = Date.now(), kpi = null) {
   const score = set === null || gone ? auto : set;
   const skip = !!mine.skip;
   const label = gone ? 'Gone' : skip ? 'Not promoting' : room === null && set === null ? 'Needs numbers' : score >= 65 ? 'Strong' : score >= 45 ? 'Possible' : score >= 25 ? 'Weak' : 'Long shot';
-  return { score, auto, paper, yours: set !== null, label, price, value, from, rehab, cost, room, why, flags, listed, closes, gone, skip };
+  return { score, auto, paper, yours: set !== null, label, price, value, from, over, rehab, cost, room, why, flags, listed, closes, gone, skip };
 }
 
 /** Live deals, best first. Ones you stopped promoting go to the bottom, reported-gone ones last. */

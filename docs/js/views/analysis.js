@@ -216,7 +216,7 @@ function card(r, i) {
   return `<div class="card deal-row" data-id="${d.id}" style="margin-bottom:12px">
     <div class="row" style="gap:8px;flex-wrap:wrap"><input type="checkbox" data-pick="${d.id}" aria-label="Pick ${esc(d.name)} for research" ${st.picked.has(d.id) ? 'checked' : ''} style="width:auto"><strong><span class="rank">#${i + 1}</span> ${esc(d.name)}</strong><span class="badge ${BADGE[r.label]}">${esc(r.label)}${r.skip || r.gone ? '' : ` &middot; ${r.score}${r.yours ? ' (yours)' : ''}`}</span><span class="spacer"></span>
       <button class="btn sm" data-act="toggle" aria-expanded="${open}">${open ? 'Close' : 'Numbers, comps and notes'}</button></div>
-    <div class="small" style="margin-top:6px">Ask <strong>${money(r.price) || '?'}</strong> &middot; Worth <strong>${money(r.value) || '?'}</strong>${r.from ? ` <span class="muted">(${esc(r.from)})</span>` : ''}${r.rehab ? ` &middot; Rehab ${money(r.rehab)}` : ''}${r.room !== null ? ` &middot; Room <strong>${Math.round(r.room * 100)}%</strong>` : ''}</div>
+    <div class="small" style="margin-top:6px">Ask <strong>${money(r.price) || '?'}</strong> &middot; Worth <strong>${money(r.value) || '?'}</strong>${r.from ? ` <span class="muted">(${r.over ? `seller’s, lower than comps ${money(r.over)}` : esc(r.from)})</span>` : ''}${r.rehab ? ` &middot; Rehab ${money(r.rehab)}` : ''}${r.room !== null ? ` &middot; Room <strong>${Math.round(r.room * 100)}%</strong>` : ''}</div>
     ${shares(r)}
     ${drive(r)}
     ${tiers(r)}
