@@ -2599,7 +2599,7 @@ try {
 try {
   const cron = async () => { const ps = []; await worker.scheduled({}, be.env, { waitUntil: (p) => ps.push(p) }); await Promise.all(ps); };
   const say = (text, chat = 555) => be.webhookJson('/hook/telegram', { message: { text, chat: { id: chat } } });
-  const names = ['help', 'usage', 'followupoverview', 'sortnotes', 'optouts', 'activedealkpi', 'pullxleads', 'access'];
+  const names = ['help', 'usage', 'followupoverview', 'sortnotes', 'optouts', 'activedealkpi', 'pullxleads', 'budget', 'asis', 'access'];
   be.sdb.run(`DELETE FROM meta WHERE key = 'tg_menu'`);
   let n = be.tgLog.length;
   await cron(); await cron();
@@ -3095,6 +3095,82 @@ try {
   await call('DELETE', `/land/${pine().id}`);
   t('land offer: a removed lot is gone', (await call('GET', '/land')).data.leads.length === 1);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H79 ' + (e.stack || e) + '\n'; }
+// H90-H92: ARV from the listing words, the spending limit and the as-is answer
+try {
+  be.env.TELEGRAM_BOT_TOKEN = 'SECRET-TOKEN-123'; be.env.TELEGRAM_CHAT_ID = '555'; be.env.DEEPSEEK_API_KEY = 'ds-test-key';
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const tg = (n) => be.tgLog.slice(n).map((m) => m.text || '').join('\n---\n');
+  const say = (text) => be.webhookJson('/hook/telegram', { update_id: 31, message: { chat: { id: 555 }, text } });
+  const tap = (data) => be.webhookJson('/hook/telegram', { update_id: 32, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 41 } } });
+  await call('PUT', '/settings', { suggest_replies: true, deepseek_daily_cap: 100000, from_number: '+14155550100' });
+  const D = (await call('POST', '/deals', { name: 'AS-1 Testport', city: 'Testport', state: 'FL', price: 339000, rehab: 8000 })).data;
+  await call('PUT', `/deals/${D.id}`, { city: 'Testport', state: 'FL', price: 200000, rehab: 8000, address: '12 Hidden Palm Ln, Testport, FL' });
+  be.sdb.run(`UPDATE deals SET arv = 0, source_arv = 430000 WHERE id = ${D.id}`);
+  const pv = async () => (await call('POST', '/campaigns/preview', { body: 'Hi.\n\n{{numbers}}', deal: D.id, append_footer: false, limit: 1 })).data;
+  const shown = await pv();
+  be.sdb.run(`UPDATE deals SET price = 400000 WHERE id = ${D.id}`);
+  const over = await pv();
+  t('ARV from the listing words: used when the ARV box is empty, and the 80% rule still applies', /ARV: \$430,000/.test(shown.previews[0].text) && !shown.warnings.some((w) => /no ARV/.test(w)) && !/ARV:/.test(over.previews[0].text) && over.warnings.some((w) => /left out/.test(w)), { shown, over });
+  be.sdb.run(`UPDATE deals SET price = 200000, link = 'https://sendmybuyer.com/deals/as1.html' WHERE id = ${D.id}`);
+
+  // the limit
+  be.sdb.run(`INSERT INTO campaigns(name, body, created_at, deal_id, reply_mode, reply_body, status) VALUES('as', 'b', ${Date.now()}, ${D.id}, 'manual', 'Thanks!', 'running')`);
+  const camp = q('SELECT max(id) FROM campaigns')[0][0];
+  let k = 0;
+  const mk = async () => {
+    const first_name = `As${++k}`, phone = `41288${String(70000 + k)}`;
+    await call('POST', '/contacts/import', { tags: ['asis'], contacts: [{ first_name, phone }] });
+    return (await call('GET', '/contacts?tag=asis&limit=50')).data.contacts.find((x) => x.first_name === first_name);
+  };
+  const B1 = await mk(), B2 = await mk();
+  const queue = (c, camp_id, body) => be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, send_at) VALUES(${c.id}, 'out', '${body}', 'queued', ${camp_id}, ${Date.now() - 1000}, ${Date.now() - 1000})`);
+  be.sdb.run("UPDATE messages SET status = 'cancelled' WHERE status = 'queued'");
+  be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, created_at, send_at, sent_at) VALUES(${B1.id}, 'out', '${'x'.repeat(900)}', 'delivered', ${Date.now()}, ${Date.now()}, ${Date.now()})`);
+  await say('/budget reset'); await say('/budget 1');
+  be.sdb.run("UPDATE settings SET value = '0.5' WHERE key = 'sms_rate_est'"); be.sdb.run("INSERT OR IGNORE INTO settings(key, value) VALUES('sms_rate_est', '0.5')");
+  await say('/budget');
+  queue(B1, camp, 'campaign text'); queue(B2, 'NULL', 'a reply to you');
+  const n0 = be.tgLog.length;
+  await call('POST', '/sms/process'); await call('POST', '/sms/process');
+  const st = () => q(`SELECT body, status FROM messages WHERE body IN ('campaign text', 'a reply to you') ORDER BY body`);
+  const held = st(), told = (tg(n0).match(/Texting limit reached/g) || []).length;
+  const warn = (await pv()).warnings.some((w) => /texting limit/.test(w));
+  await say('/budget off');
+  await call('POST', '/sms/process');
+  t('spending limit: campaign texts wait at the limit, a reply still goes, you are told once, and /budget off releases them', held[0][1] !== 'queued' && held[1][1] === 'queued' && told === 1 && warn && st()[1][1] !== 'queued', { held, told, warn, after: st() });
+  be.sdb.run("UPDATE settings SET value = '0.0085' WHERE key = 'sms_rate_est'");
+  await say('/budget 200');
+
+  // the as-is answer
+  const realFetch = window.fetch;
+  window.fetch = async (input, init) => (String(input?.url || input) === 'https://sendmybuyer.com/deals/as1.html' ? new Response('<h1>Pool home</h1><p>12 Hidden Palm Ln</p><p>Built 2007</p>', { status: 200 }) : realFetch(input, init));
+  be.sdb.run(`UPDATE messages SET created_at = created_at - 500000000 WHERE direction = 'in'`);
+  const ask = async (words, answer) => {
+    const c = await mk();
+    be.sdb.run(`INSERT INTO messages(contact_id, direction, body, status, campaign_id, created_at, sent_at) VALUES(${c.id}, 'out', 'Deal text', 'delivered', ${camp}, ${Date.now() - 3600000}, ${Date.now() - 3600000})`);
+    await be.webhook('/hook/sms', { From: c.phone, To: '+14155550100', Body: words, MessageSid: `SMas${c.id}` });
+    be.sdb.run(`UPDATE messages SET created_at = ${Date.now() - 300000} WHERE contact_id = ${c.id} AND direction = 'in'`);
+    be.dsAnswer.text = JSON.stringify(answer); await call('POST', '/suggestions/run');
+    c.idea = q(`SELECT id, kind, status, reply FROM reply_suggestions WHERE contact_id = ${c.id} ORDER BY id DESC`)[0];
+    c.out = () => q(`SELECT body FROM messages WHERE contact_id = ${c.id} AND direction = 'out' AND status != 'cancelled' AND body LIKE '%sold as is%'`);
+    return c;
+  };
+  const unknown = { kind: 'question', action: 'reply', reply: 'Let me check.', why: 'Asked.', covered: false, asked: 'the age of the roof' };
+  const ds0 = be.dsLog.length, n1 = be.tgLog.length;
+  const Q1 = await ask('how old is the roof?', unknown);
+  const sentToDs = JSON.stringify(be.dsLog.slice(ds0));
+  const offered = Q1.idea?.[1] === 'asis' && Q1.idea[2] === 'open' && Q1.out().length === 0 && /Send your as-is answer\?/.test(tg(n1)) && /the age of the roof/.test(tg(n1));
+  await tap(`SY|${Q1.idea[0]}`);
+  t('as-is answer: a question the listing does not cover is offered with the reason and goes only on your tap', offered && Q1.out().length === 1 && /Built 2007/.test(sentToDs) && !/Hidden Palm/.test(sentToDs), { idea: Q1.idea, log: tg(n1), out: Q1.out() });
+  const Q2 = await ask('what year was it built?', { ...unknown, covered: true, reply: 'Built in 2007.' });
+  await say('/asis off AS-1');
+  const Q3 = await ask('is the roof new?', unknown);
+  await say('/asis on AS-1'); await say('/asis auto');
+  const Q4 = await ask('any permits open?', unknown);
+  t('as-is answer: not used when the listing answers or the deal is off, and auto sends it by itself and says why', Q2.idea?.[1] === 'question' && Q3.idea?.[1] === 'question' && Q4.idea?.[2] === 'sent' && Q4.out().length === 1 && /Sent your as-is answer by itself/.test(tg(n1)), { Q2: Q2.idea, Q3: Q3.idea, Q4: Q4.idea });
+  await say('/asis on');
+  window.fetch = realFetch;
+} catch (e) { fail++; out.textContent += 'EXCEPTION H90 ' + (e.stack || e) + '\n'; }
 // The rulebook: every row must name code that exists and a test that passed (see RULEBOOK.md).
 try {
   const book = await (await fetch('../RULEBOOK.md')).text();

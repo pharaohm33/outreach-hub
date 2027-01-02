@@ -272,6 +272,8 @@ const DEFAULTS = {
   nudge_steps: '', // the follow-up schedule texts as JSON [{hours, body}]; '' = the built-in four (see NUDGE_STEPS)
   deadline_cta: true, // deal texts mention the offer deadline (and ask for a 'More Info' reply in the first text) when the deal has one
   reply_mode: 'auto', // how new deal campaigns handle replies, as the PA deal ran: auto (a clear yes gets the follow-up by itself), manual (you approve each follow-up in Telegram or the hub), off
+  sms_budget: 200, sms_budget_from: '2027-01-02', // H91: the most (estimated dollars) the hub spends on texts from that day before campaign texts wait; 0 = no limit
+  asis_mode: 'ask', asis_off: '', // H92: the as-is answer to a question the listing does not cover: 'ask' (you tap Send), 'auto', 'off'; asis_off = deal codes it is off for
   touch_reply_mode: 'obvious', // a buyer's reply to a follow-up text: 'obvious' = a plain "No" is acted on by itself (not interested in that deal) and you are told, everything else asks you; 'ask' = everything asks you first
   nudge_default_mode: 'manual', // the touch-point follow-up schedule for a deal you have not set yourself: manual (each text is drafted and asks you in Telegram), auto, off
   default_recording_id: '', auto_vm: true, call_script: '', max_attempts: 3, min_hours: 24,
@@ -291,7 +293,7 @@ const SETTING_TYPES = {
   inbound_screen: 'bool', inbound_ring_seconds: 'int', inbound_greeting_id: 'str', inbound_greeting_text: 'str',
   suggest_replies: 'bool', tg_texts: 'bool', tg_optouts: 'bool', tg_voicemails: 'bool', tg_missed: 'bool', app_url: 'str',
   smb_sync_on_open: 'bool', // the hub page asks the browser agent to sync SendMyBuyer deals each time you open it
-  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', nudge_steps: 'str', nudge_default_mode: 'str', touch_reply_mode: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num', deepseek_daily_cap: 'int', deepseek_pro_model: 'str',
+  sender_name: 'str', company_name: 'str', deal_template: 'str', deal_followup_template: 'str', reply_mode: 'str', deadline_cta: 'bool', snippets_seeded: 'bool', nudge_steps: 'str', nudge_default_mode: 'str', touch_reply_mode: 'str', sms_budget: 'int', sms_budget_from: 'str', asis_mode: 'str', asis_off: 'str', profit_min: 'int', profit_min_pct: 'int', coc_min: 'int', flip_down_pct: 'num', flip_down_tight_pct: 'num', hold_down_pct: 'num', sms_rate_est: 'num', deepseek_in_per_m: 'num', deepseek_out_per_m: 'num', deepseek_daily_cap: 'int', deepseek_pro_model: 'str',
 };
 const INTERNAL_SETTINGS = ['webhook_key', 'session_conf', 'session_sid', 'session_status', 'session_started_at'];
 
@@ -1138,6 +1140,8 @@ const TG_COMMANDS = [
   ['optouts', 'Turn STOP reply alerts on or off', '/optouts\n/optouts on\n/optouts off'],
   ['activedealkpi', 'Results per deal, Xleads check and the top 3 moves', '/activedealkpi\n/activedealkpi KY-1'],
   ['pullxleads', 'Pull more buyers for a deal', '/pullxleads KY-1'],
+  ['budget', 'Texting spending limit', '/budget\n/budget 300\n/budget reset\n/budget off'],
+  ['asis', 'The as-is answer to questions the listing does not cover', '/asis\n/asis auto\n/asis on\n/asis off\n/asis off KY-1'],
   ['access', 'Lockbox and access notes', '/access\n/access KY-1\n/access KY-1 buyers (what you tell buyers)\n/access KY-1 internal (your private note)\n/access KY-1 add (one more line)'],
 ];
 const tgMenu = () => TG_COMMANDS.map(([command, description]) => ({ command, description }));
@@ -1456,13 +1460,16 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
   const unchecked = await checkGate(env, await dealsDueNow(env, now), new Date(now));   // the daily deal check (H39): a deal that is gone, or being checked right now, texts nobody
   for (const g of await all(env, "SELECT id FROM deals WHERE available = 0 OR status = 'closed'")) if (!unchecked.includes(g.id)) unchecked.push(g.id);
   if (unchecked.length) holdDeal += ` AND (ca.deal_id IS NULL OR ca.deal_id NOT IN (${unchecked.map(() => '?').join(',')}))`;
+  const budget = await textBudget(env, s);   // H91: over the limit, campaign texts wait; replies to a buyer still go
+  if (budget.left <= 0) { holdDeal += ' AND m.campaign_id IS NULL'; await tellBudget(env, budget).catch(() => {}); }
+  const take = budget.left > 0 && budget.left < Infinity ? Math.max(1, Math.min(n, Math.ceil(budget.left / (budget.rate * 2)))) : n;
   const claimed = (await prep(env, `UPDATE messages SET status = 'sending', sent_at = ? WHERE status = 'queued' AND id IN (
       SELECT m.id FROM messages m JOIN contacts c ON c.id = m.contact_id
       LEFT JOIN campaigns ca ON ca.id = m.campaign_id
       WHERE m.status = 'queued' AND m.send_at <= ? AND c.sms_opt_out = 0 AND c.dnc = 0 AND c.status != 'bad_number' AND (ca.id IS NULL OR ca.status = 'running')${holdDeal}
         AND NOT (m.step > 0 AND EXISTS (SELECT 1 FROM messages p WHERE +p.campaign_id = m.campaign_id AND p.contact_id = m.contact_id AND p.step < m.step AND p.status IN ('failed', 'undelivered', 'cancelled')))
       ORDER BY m.send_at, m.id LIMIT ?)
-      RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, ...unchecked, n).all()).results;
+      RETURNING id, contact_id, campaign_id, body, send_at, step`, now, now + horizon, ...closed, ...unchecked, take).all()).results;
   let sent = 0, failed = 0;
   if (claimed.length) {
     claimed.sort((a, b) => a.send_at - b.send_at || a.id - b.id);
@@ -1480,9 +1487,49 @@ async function processQueue(env, origin, { limit, horizon = 0, cleanup = true } 
       if (r.status === 'failed') failed++; else sent++;
     }
   }
+  if (budget.cap && sent) {
+    const segs = claimed.reduce((a, m) => a + (m.body.length <= 160 ? 1 : Math.ceil(m.body.length / 153)), 0);
+    await saveSpent(env, { at: budget.at, from: budget.from, spent: budget.spent + segs * budget.rate });
+  }
   await run(env, `UPDATE campaigns SET status = 'done' WHERE status = 'running'
     AND NOT EXISTS (SELECT 1 FROM messages WHERE campaign_id = campaigns.id AND status IN ('queued', 'sending'))`);
   return { sent, failed };
+}
+
+/* ---------- H91: the spending limit ---------- */
+const SEG_SQL = 'CASE WHEN length(body) <= 160 THEN 1 ELSE (length(body) + 152) / 153 END';
+const dollars = (n) => `$${(Math.round(n * 100) / 100).toFixed(2)}`;
+/** What the texts since the start date cost (estimated). Added up at most every 10 minutes; what is sent in between is added as it goes. */
+async function textBudget(env, s, fresh = false) {
+  const cap = Number(s.sms_budget) || 0, from = String(s.sms_budget_from || ''), rate = Number(s.sms_rate_est ?? 0.0085);
+  if (cap <= 0) return { cap: 0, from, rate, spent: 0, left: Infinity };
+  let c = null;
+  try { c = JSON.parse((await first(env, "SELECT value FROM meta WHERE key = 'sms_spent'"))?.value || 'null'); } catch { /* added up again */ }
+  if (fresh || !c || c.from !== from || Date.now() - c.at > 600000) {
+    const segs = (await first(env, `SELECT SUM(${SEG_SQL}) AS n FROM messages WHERE status IN ('sent', 'delivered', 'undelivered', 'sending') AND send_at >= ? AND direction = 'out'`, Date.parse(from) || 0))?.n || 0;
+    c = { at: Date.now(), from, spent: segs * rate };
+    await saveSpent(env, c);
+  }
+  return { cap, from, rate, at: c.at, spent: c.spent, left: cap - c.spent };
+}
+const saveSpent = (env, c) => run(env, "INSERT INTO meta(key, value) VALUES('sms_spent', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify({ at: c.at, from: c.from, spent: c.spent }));
+const budgetLine = (b) => (b.cap ? `${dollars(b.spent)} of ${dollars(b.cap)} used since ${b.from} (estimated)` : 'no limit');
+/** Said once per limit, and only when campaign texts are actually being held. */
+async function tellBudget(env, b) {
+  const key = `${b.cap}|${b.from}`;
+  if ((await first(env, "SELECT value FROM meta WHERE key = 'sms_budget_told'"))?.value === key) return;
+  if (!(await first(env, "SELECT 1 AS x FROM messages WHERE status = 'queued' AND send_at <= ? AND campaign_id IS NOT NULL LIMIT 1", Date.now()))) return;
+  const tg = await sendTelegram(env, `\u{1F6D1} Texting limit reached: ${budgetLine(b)}.\n\nCampaign texts are waiting, nothing is lost. Replies to buyers still go.\nRaise it: /budget ${b.cap + 100}`, undefined, 'campaigns');
+  if (tg.ok) await run(env, "INSERT INTO meta(key, value) VALUES('sms_budget_told', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key);
+}
+/** /budget, /budget 300, /budget off, /budget reset */
+async function budgetCommand(env, words) {
+  const a = String(words[0] || '').toLowerCase().replace(/^\$/, '');
+  if (a === 'off') await saveSettings(env, { sms_budget: 0 });
+  else if (a === 'reset') await saveSettings(env, { sms_budget_from: new Date().toISOString().slice(0, 10) });
+  else if (/^\d+$/.test(a)) await saveSettings(env, { sms_budget: Number(a) });
+  const b = await textBudget(env, await getSettings(env), true);
+  return sendTelegram(env, `\u{1F4B5} Texting limit: ${budgetLine(b)}.\n\n/budget 300 sets the limit\n/budget reset starts counting from today\n/budget off removes it`, undefined, 'campaigns');
 }
 
 /* ---------- dispositions ---------- */
@@ -1667,7 +1714,7 @@ function siteBuyerSummary(raw) {
   for (const k of Object.keys(SMB_NUMBER_KEYS)) if (sm[k] !== undefined && sm[k] !== '' && sm[k] !== null) out[k] = sm[k];
   return Object.keys(out).length ? out : null;
 }
-/** H89: the value the listing states in its words ("ARV: $350,000"), read only when its ARV box is empty. A range gives the low end. Yours to see: no text to a buyer uses it. */
+/** H89: the value the listing states in its words ("ARV: $350,000"), read only when its ARV box is empty. A range gives the low end. Texts use it as the ARV (H90): the public page shows it. */
 function siteSaidArv(text) {
   const m = String(text || '').match(/^[^\n$]{0,40}\bARV\s*:\s*~?\s*\$\s?(\d[\d,]*(?:\.\d+)?)\s*([km])?\b/im);
   return m ? Math.round(Number(m[1].replace(/,/g, '')) * ({ k: 1000, m: 1e6 }[String(m[2] || '').toLowerCase()] || 1)) : 0;
@@ -2311,10 +2358,11 @@ async function webhook(request, env, url, ctx) {
       const p = accessCommand(env, acc[1]).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
-    const cmd = m?.text && m.text.match(/^\/(activedealkpi|pullxleads)(?:@\w+)?(?:\s+(.*))?$/i);   // H61, only for your own chat
+    const cmd = m?.text && m.text.match(/^\/(activedealkpi|pullxleads|budget|asis)(?:@\w+)?(?:\s+(.*))?$/i);   // H61, only for your own chat
     if (cmd && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {
       const words = String(cmd[2] || '').trim().split(/\s+/).filter(Boolean);
-      const p = (cmd[1].toLowerCase() === 'pullxleads' ? pullCommand(env, words) : activeDealKpi(env, String(words[0] || '').toUpperCase())).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
+      const which = cmd[1].toLowerCase();
+      const p = (which === 'pullxleads' ? pullCommand(env, words) : which === 'budget' ? budgetCommand(env, words) : which === 'asis' ? asisCommand(env, words) : activeDealKpi(env, String(words[0] || '').toUpperCase())).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
     return new Response(null, { status: 200 });
@@ -2748,10 +2796,12 @@ function dealBreakdown(deal, s = {}) {
 /** One figure per line ("Asking: $225,000", "ARV: $300,000", "Est. rehab: $40,000"), only the figures the deal has. */
 /** H47: the ARV is shown in a text only when asking + rehab is at most 80% of it; otherwise every text (first, touch points, replies) leaves the ARV out. */
 const ARV_SHOW_MAX = 0.8;
-const arvShown = (deal) => Number(deal?.arv) > 0 && (!!String(deal.arv_text || '').trim() || (Number(deal.price) || 0) + (Number(deal.rehab) || 0) <= Number(deal.arv) * ARV_SHOW_MAX);
+/** H90: the ARV the listing states: its ARV box, or the "ARV: $X" in its words when the box is empty. */
+const arvOf = (deal) => Number(deal?.arv) || Number(deal?.source_arv) || 0;
+const arvShown = (deal) => arvOf(deal) > 0 && (!!String(deal.arv_text || '').trim() || (Number(deal.price) || 0) + (Number(deal.rehab) || 0) <= arvOf(deal) * ARV_SHOW_MAX);
 /** H49: for vacant land the line says "Post development value of the land" (what a finished home on it is worth), never "ARV"; arv_text (your own wording, like "$320,000-$350,000") replaces the figure. */
 const arvWord = (deal) => (propKind(deal?.asset_type) === 'land' ? 'Post development value of the land' : 'ARV');
-const arvFigure = (deal) => String(deal?.arv_text || '').trim() || money(deal.arv);
+const arvFigure = (deal) => String(deal?.arv_text || '').trim() || money(arvOf(deal));
 function dealNumbers(deal) {
   return [Number(deal.price) > 0 && `Asking: ${money(deal.price)}`, arvShown(deal) && `${arvWord(deal)}: ${arvFigure(deal)}`, Number(deal.rehab) > 0 && `Est. rehab: ${money(deal.rehab)}`].filter(Boolean).join('\n');
 }
@@ -2851,10 +2901,10 @@ function dealWarnings(text, deal, s) {
   if (/\{\{link\}\}/.test(text) && !deal.link) w.push('This deal has no link yet.');
   if (/\{\{price\}\}/.test(text) && !(Number(deal.price) > 0)) w.push('This deal has no price yet.');
   if (/\{\{numbers\}\}/.test(text)) {
-    const miss = [!(Number(deal.price) > 0) && 'price', !(Number(deal.arv) > 0) && 'ARV', !(Number(deal.rehab) > 0) && 'rehab estimate'].filter(Boolean);
+    const miss = [!(Number(deal.price) > 0) && 'price', !(arvOf(deal) > 0) && 'ARV', !(Number(deal.rehab) > 0) && 'rehab estimate'].filter(Boolean);
     if (miss.length) w.push(`This deal has no ${miss.join(', ')} yet, so the text leaves ${miss.length === 1 ? 'it' : 'them'} out.`);
-    if (String(deal.arv_text || '').trim() && (Number(deal.price) || 0) + (Number(deal.rehab) || 0) > Number(deal.arv) * ARV_SHOW_MAX) w.push(`The ARV shows as "${String(deal.arv_text).trim()}" on purpose: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / Number(deal.arv)) * 100)}% of the ARV, an exception you set.`);
-    if (Number(deal.arv) > 0 && !arvShown(deal)) w.push(`The ARV is left out: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / Number(deal.arv)) * 100)}% of the ARV and the text shows an ARV only up to ${Math.round(ARV_SHOW_MAX * 100)}%.`);
+    if (String(deal.arv_text || '').trim() && (Number(deal.price) || 0) + (Number(deal.rehab) || 0) > arvOf(deal) * ARV_SHOW_MAX) w.push(`The ARV shows as "${String(deal.arv_text).trim()}" on purpose: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / arvOf(deal)) * 100)}% of the ARV, an exception you set.`);
+    if (arvOf(deal) > 0 && !arvShown(deal)) w.push(`The ARV is left out: asking + rehab is ${Math.round((((Number(deal.price) || 0) + (Number(deal.rehab) || 0)) / arvOf(deal)) * 100)}% of the ARV and the text shows an ARV only up to ${Math.round(ARV_SHOW_MAX * 100)}%.`);
   }
   if (/\{\{extras\}\}/.test(text) && !dealExtras(deal)) w.push('This deal has no street address or photos yet, so the text will not mention them.');
   if (/\{\{breakdown\}\}/.test(text) && !dealBreakdown(deal, s)) {
@@ -3485,6 +3535,36 @@ async function accessCommand(env, arg) {
   return say(`🔑 ${deal.name}\n\nINTERNAL (only you):\n${deal.access_internal || '(nothing saved)'}\n\nFOR BUYERS (what you would tell them):\n${deal.access_buyers || '(not written yet)'}${warn}\n\nChange it:\n/access ${k} buyers your words\n/access ${k} internal your words\n/access ${k} add one more line`);
 }
 
+/* ---------- H92: the as-is answer ---------- */
+const ASIS_NAME = 'As-is answer';
+const ASIS_TEXT = "Hi {{first_name}}, I don't have that detail on hand. This property is sold as is, so buyers do their own due diligence as needed before closing.";
+const asisOn = (s, deal) => !!deal && s.asis_mode !== 'off' && !String(s.asis_off || '').split(',').includes(dealCode(deal));
+/** Your own wording is the saved snippet named "As-is answer"; it is made the first time it is needed, so you can edit it. */
+async function asisText(env, c) {
+  let saved = await first(env, 'SELECT body FROM snippets WHERE name = ? ORDER BY id DESC', ASIS_NAME);
+  if (!saved && await first(env, 'SELECT id FROM snippets LIMIT 1')) await run(env, 'INSERT INTO snippets(name, body, created_at) VALUES(?, ?, ?)', ASIS_NAME, ASIS_TEXT, Date.now());
+  return (saved?.body || ASIS_TEXT).replace(/\{\{first_name\}\}/g, c.first_name || 'there');
+}
+/** The words of the deal's public page, so a question it answers is answered and one it does not is seen as such. */
+async function pageWords(deal) {
+  if (!String(deal?.link || '').startsWith(`${SITE_URL}/deals/`)) return '';
+  try {
+    const r = await fetch(deal.link, { signal: AbortSignal.timeout(8000) });
+    if (!r.ok) return '';
+    return redact((await r.text()).replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&[a-z#0-9]+;/gi, ' '), deal).slice(0, 3000);
+  } catch { return ''; }
+}
+/** /asis, /asis on|off|auto, /asis off KY-1, /asis on KY-1 */
+async function asisCommand(env, words) {
+  const [a = '', code = ''] = words.map((x) => x.toUpperCase());
+  const off = new Set(String((await getSettings(env)).asis_off || '').split(',').filter(Boolean));
+  if (code && (a === 'ON' || a === 'OFF')) { if (a === 'OFF') off.add(code); else off.delete(code); await saveSettings(env, { asis_off: [...off].join(',') }); }
+  else if (['ON', 'ASK', 'OFF', 'AUTO'].includes(a)) await saveSettings(env, { asis_mode: { ON: 'ask', ASK: 'ask', OFF: 'off', AUTO: 'auto' }[a] });
+  const s = await getSettings(env);
+  const how = { ask: 'ON: I show you the answer and why, and it goes only when you tap Send', auto: 'AUTO: it is sent by itself and you are told why', off: 'OFF' }[s.asis_mode];
+  return sendTelegram(env, `\u{1F4C4} As-is answer is ${how}.${s.asis_off ? `\nOff for: ${s.asis_off}` : ''}${s.suggest_replies ? '' : '\n\u26A0\uFE0F Suggested replies are off in Settings, so it cannot run.'}\n\nThe text (edit the snippet "${ASIS_NAME}" in the hub):\n${await asisText(env, { first_name: '{{first_name}}' })}\n\n/asis auto | on | off\n/asis off KY-1`);
+}
+
 /* ---------- H57/H58: DeepSeek reads an unanswered text once and offers a reply ---------- */
 /** Street addresses, codes, emails, phone numbers and links never leave the hub. */
 function redact(text, deal) {
@@ -3497,12 +3577,13 @@ function redact(text, deal) {
     .replace(/[\w.+-]+@[\w-]+\.\w+/g, '[email]').replace(/\+?\d[\d\s().-]{8,}\d/g, '[phone]');
 }
 const SUGGEST_PROMPT = `You help Emmanuel of Suede Buffalo, a real estate wholesaler, answer investor buyers by SMS. You get the deal facts and the thread (THEM = the buyer, US = Emmanuel). Judge only what the thread shows. Answer with JSON:
-{"kind":"wants_info|question|walkthrough|offer|criteria|later|unsure|decline|wrong_number|stop","action":"reply|wait|close","reply":"","why":"one short plain sentence"}
+{"kind":"wants_info|question|walkthrough|offer|criteria|later|unsure|decline|wrong_number|stop","action":"reply|wait|close","reply":"","why":"one short plain sentence","covered":true,"asked":""}
+covered: false only when THEM asks a factual question about the property itself (condition, roof, systems, permits, title, HOA, utilities, flooding, tenants, history) that the deal facts, the listing and the thread do not answer; then asked = their question in a few words. true for everything else (price, offers, walkthroughs, access, timing, questions about us).
 kind: wrong_number = they are not that person. stop = they ask us not to text, or are hostile to being texted. decline = they do not want THIS deal (too far, too expensive, not my area, passing, have enough). Never use stop for a plain decline. later = interested but not now.
 action: close for decline, wrong_number and stop (reply ""). wait when another text would nag. Otherwise reply.
 reply: under 280 characters, plain and friendly, at most one question, answer what they asked first, do not repeat what US said, no invented facts, never promise access, a time, a price change or pictures the thread does not show, never mention assignment or closing structure, no address, code or link.`;
 /** One cheap DeepSeek call. Null when it is off or the answer cannot be read; undefined when it could not be asked (cap, outage, no funds), so it is tried again later. */
-async function readThread(env, c, deal, s, extra = '') {
+async function readThread(env, c, deal, s, extra = '', page = '') {
   if (!env.DEEPSEEK_API_KEY || !s.suggest_replies) return null;
   const cap = Number(s.deepseek_daily_cap ?? 100);
   if (cap >= 0 && ((await first(env, 'SELECT COUNT(*) n FROM ai_usage WHERE at > ?', Date.now() - 86400000))?.n || 0) >= cap) return undefined;
@@ -3514,14 +3595,14 @@ async function readThread(env, c, deal, s, extra = '') {
       method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${env.DEEPSEEK_API_KEY}` }, signal: AbortSignal.timeout(15000),
       body: JSON.stringify({ model: 'deepseek-chat', temperature: 0.2, max_tokens: 260, thinking: { type: 'disabled' }, response_format: { type: 'json_object' }, messages: [
         { role: 'system', content: SUGGEST_PROMPT },
-        { role: 'user', content: `Deal facts: ${JSON.stringify(facts)}\nBuyer first name: ${c.first_name || ''}\n${extra}Thread:\n${lines.join('\n')}` }] }),
+        { role: 'user', content: `Deal facts: ${JSON.stringify(facts)}\n${page ? `Listing (public page): ${page}\n` : ''}Buyer first name: ${c.first_name || ''}\n${extra}Thread:\n${lines.join('\n')}` }] }),
     });
     if (!r.ok) return undefined;
     const d = await r.json();
     if (d?.usage) await run(env, 'INSERT INTO ai_usage(at, model, prompt_tokens, completion_tokens) VALUES(?, ?, ?, ?)', Date.now(), 'deepseek-chat', Number(d.usage.prompt_tokens) || 0, Number(d.usage.completion_tokens) || 0);
     const j = JSON.parse(String(d?.choices?.[0]?.message?.content || ''));
-    const reply = safeReply(String(j.reply || '').trim(), deal, lines.join(' ') + ' ' + JSON.stringify(facts));
-    return { kind: String(j.kind || 'unsure'), action: String(j.action || 'wait'), reply, why: redact(j.why, deal).slice(0, 200) };
+    const reply = safeReply(String(j.reply || '').trim(), deal, lines.join(' ') + ' ' + JSON.stringify(facts) + ' ' + page);
+    return { kind: String(j.kind || 'unsure'), action: String(j.action || 'wait'), reply, why: redact(j.why, deal).slice(0, 200), covered: j.covered !== false, asked: redact(j.asked, deal).slice(0, 120) };
   } catch (e) { return e instanceof SyntaxError ? null : undefined; }
 }
 /** A suggested text with a made-up dollar figure, a link, an address or a word about how we close is thrown away. */
@@ -3544,11 +3625,13 @@ async function suggestReplies(env, ctx, limit = 3) {
   await run(env, "UPDATE deal_replies SET status = 'skipped' WHERE status = 'draft' AND EXISTS (SELECT 1 FROM contacts c WHERE c.id = deal_replies.contact_id AND (c.dnc = 1 OR c.sms_opt_out = 1 OR c.status = 'bad_number'))");   // H56: a draft that could never be sent is dropped
   if (!env.DEEPSEEK_API_KEY || !s.suggest_replies || !telegramReady(env)) return out;
   const now = Date.now();
-  const due = await all(env, `SELECT m.id AS msg_id, m.body, c.id, c.first_name, c.last_name, c.phone, c.status, c.dnc FROM messages m JOIN contacts c ON c.id = m.contact_id
+  const due = await all(env, `SELECT m.id AS msg_id, m.body, c.id, c.first_name, c.last_name, c.phone, c.status, c.dnc,
+      EXISTS (SELECT 1 FROM deal_proposals q WHERE q.contact_id = c.id AND q.status = 'pending' AND q.intent = 'question') AS asked_followup
+    FROM messages m JOIN contacts c ON c.id = m.contact_id
     WHERE m.direction = 'in' AND m.created_at BETWEEN ? AND ? AND c.dnc = 0 AND c.sms_opt_out = 0 AND c.status NOT IN ('bad_number', 'wrong_number', 'dnc')
       AND m.id = (SELECT max(x.id) FROM messages x WHERE x.contact_id = c.id AND x.status != 'cancelled')
       AND NOT EXISTS (SELECT 1 FROM reply_suggestions g WHERE g.msg_id = m.id)
-      AND NOT EXISTS (SELECT 1 FROM deal_proposals p WHERE p.contact_id = c.id AND p.status = 'pending')
+      AND NOT EXISTS (SELECT 1 FROM deal_proposals p WHERE p.contact_id = c.id AND p.status = 'pending' AND p.intent != 'question')
       AND NOT EXISTS (SELECT 1 FROM deal_replies r WHERE r.contact_id = c.id AND r.status = 'draft' AND r.verdict = 'yes')
       AND EXISTS (SELECT 1 FROM messages o JOIN campaigns ca ON ca.id = o.campaign_id WHERE o.contact_id = c.id AND o.direction = 'out' AND ca.deal_id IS NOT NULL)
     ORDER BY m.id LIMIT ?`, now - 3 * 86400000, now - 120000, limit);
@@ -3557,7 +3640,7 @@ async function suggestReplies(env, ctx, limit = 3) {
     const deal = await lastDealOf(env, c.id);
     const save = (kind, reply, why, status, prev = '') => run(env, 'INSERT OR IGNORE INTO reply_suggestions(contact_id, msg_id, deal_id, kind, reply, why, status, prev, created_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)', c.id, c.msg_id, deal?.id || 0, kind, reply, why, status, prev, Date.now());
     if (classifyRule(c.body) === 'no' || isReaction(c.body)) { await save('decline', '', '', 'none'); out.quiet++; continue; }
-    const r = await readThread(env, c, deal, s);
+    const r = await readThread(env, c, deal, s, '', asisOn(s, deal) ? await pageWords(deal) : '');
     if (r === undefined) continue;
     if (!r) { await save('unread', '', '', 'none'); out.quiet++; continue; }
     const prev = JSON.stringify({ status: c.status, dnc: c.dnc });
@@ -3566,7 +3649,17 @@ async function suggestReplies(env, ctx, limit = 3) {
     const who = `${whoIs(c, c.phone)}${deal ? ` about ${String(deal.name).split(' ')[0]}` : ''}\n\n“${String(c.body).slice(0, 300)}”`;
     const undo = (id) => ({ inline_keyboard: [[{ text: '↩ Undo', callback_data: `SU|${id}` }]] });
     const asksDeal = /\?/.test(c.body);
-    if (r.kind === 'decline' && !asksDeal && !(c.status === 'buyer_interested' && PRICE_TALK.test(c.body))) {   // H62: a price objection stays Interested
+    const asis = !r.covered && asisOn(s, deal) && !['stop', 'wrong_number'].includes(r.kind) && !(FLOOD_ASK.test(c.body) && await floodText(env, deal, c));
+    if (c.asked_followup && !asis) { await save(r.kind, '', r.why, 'none'); out.quiet++; continue; }   // its proposal already asks you
+    if (asis) {
+      const text = await asisText(env, c);
+      const why = `They asked ${r.asked ? `about this: ${r.asked}.` : 'a question.'} The listing and your thread do not answer it.`;
+      const again = await first(env, "SELECT 1 AS x FROM reply_suggestions WHERE contact_id = ? AND deal_id = ? AND kind = 'asis' AND status = 'sent'", c.id, deal.id);   // by itself only once per buyer and deal
+      const id = (await save('asis', text, why, 'open')).meta.last_row_id;
+      if (s.asis_mode === 'auto' && !again) items.push([`\u{1F4C4} ${who}\n\nSent your as-is answer by itself:\n${text}\n\nWhy: ${why}\n${await suggestionTap(env, id, 'SY')}`, undefined, `inbox?c=${c.id}`]);
+      else items.push([`\u{1F4C4} ${who}\n\nSend your as-is answer?\n\n${text}\n\nWhy: ${why}\n\n\u23F3 NOT SENT. It only goes out if you tap Send. (/asis auto stops asking)`, { inline_keyboard: [[{ text: '\u2705 Send this reply', callback_data: `SY|${id}` }, { text: '\u23ED Skip', callback_data: `SN|${id}` }]] }, `inbox?c=${c.id}`]);
+      out.asked++;
+    } else if (r.kind === 'decline' && !asksDeal && !(c.status === 'buyer_interested' && PRICE_TALK.test(c.body))) {   // H62: a price objection stays Interested
       const id = (await save(r.kind, '', r.why, 'auto', prev)).meta.last_row_id;
       await passOnDeal(env, c.id, deal, c.body);
       items.push([`🚫 ${who}\n\nPassed on this deal, so they are a Responsive Buyer (NOT opted out).\nWhy: ${r.why}`, undo(id), `inbox?c=${c.id}`]); out.closed++;
@@ -3791,7 +3884,8 @@ async function buildUsage(env, s) {
   }
   deepseek.used = deepseek.periods['30d'].calls > 0;
   const campaign_cost = await campaignCost(env, rate);
-  return { sms, deepseek, campaign_cost, rates: { sms_estimate: rate, deepseek_in_per_m: inP, deepseek_out_per_m: outP } };
+  const budget = await textBudget(env, s, true);
+  return { sms, deepseek, campaign_cost, budget: budgetLine(budget), rates: { sms_estimate: rate, deepseek_in_per_m: inP, deepseek_out_per_m: outP } };
 }
 const balanceLine = (b, name, dashboard) => b?.amount != null ? `${name} balance: ${b.currency && b.currency !== 'USD' ? `${b.amount.toFixed(2)} ${b.currency}` : cents(b.amount)}${b.available === false ? ' (not available for use)' : ''}${b.low_threshold != null && b.amount < b.low_threshold ? ' ⚠️ below your low-balance alert' : ''}` : `${name} balance: ${b?.configured === false ? 'not set up' : b?.missing ? 'not set up' : b?.error ? b.error : b?.needs_token ? `add a Personal Access Token as the Worker secret SIGNALWIRE_PAT to show it (or check ${dashboard})` : `not shown by ${name}'s API, check ${dashboard}`}`;
 /** The Usage report as a short text (Telegram /usage). */
@@ -3807,6 +3901,7 @@ function usageText(u) {
   }
   const cc = u.campaign_cost;
   if (cc && (cc.sent || cc.waiting)) lines.push('', '📣 Campaigns (estimated)', `Spent so far: ${cents(cc.spent)} · ${cc.sent} texts`, `In the pipeline: ${cents(cc.pipeline)} · ${cc.waiting} texts waiting`, `Total when all are sent: ${cents(cc.total)}`);
+  if (u.budget) lines.push('', `\u{1F4B5} Texting limit: ${u.budget}`);
   lines.push('', balanceLine(u.sms.balance, 'SignalWire', 'the SignalWire dashboard'), '', '🤖 DeepSeek (reads unclear replies)');
   if (u.deepseek.used) {
     for (const [key, label] of USAGE_PERIODS) { const p = u.deepseek.periods[key]; if (p.calls) lines.push(`${label}: ${p.calls} repl${p.calls === 1 ? 'y' : 'ies'} read · ${p.tokens.toLocaleString('en-US')} tokens · about ${cents(p.cost, 4)} · avg about ${cents(p.avg, 4)} per reply`); }
@@ -3965,6 +4060,8 @@ const ROUTES = [
     if (('deal_window_start' in out && !(out.deal_window_start >= 0 && out.deal_window_start < 1440)) || ('deal_window_end' in out && !(out.deal_window_end > 0 && out.deal_window_end <= 1440))) throw new ApiError(400, 'Deal texting hours must be inside one day.');
     if ('nudge_default_mode' in out && !NUDGE_MODES.includes(out.nudge_default_mode)) throw new ApiError(400, 'Pick off, manual or auto.');
     if ('touch_reply_mode' in out && !['obvious', 'ask'].includes(out.touch_reply_mode)) throw new ApiError(400, 'Pick obvious or ask.');
+    if ('asis_mode' in out && !['ask', 'auto', 'off'].includes(out.asis_mode)) throw new ApiError(400, 'Pick ask, auto or off.');
+    if (out.sms_budget_from && !/^\d{4}-\d{2}-\d{2}$/.test(out.sms_budget_from)) throw new ApiError(400, 'The start date looks like 2027-01-02.');
     if ('nudge_steps' in out && out.nudge_steps) {
       let list; try { list = JSON.parse(out.nudge_steps); } catch { throw new ApiError(400, 'The follow-up texts are not valid.'); }
       out.nudge_steps = JSON.stringify(checkSteps(list));
@@ -4767,6 +4864,9 @@ const ROUTES = [
     const fu = String(body.reply_body || '').trim();
     const touches = (Array.isArray(body.followups) ? body.followups : []).slice(0, MAX_FOLLOWUPS).map((f) => String(f?.body || '').trim()).filter(Boolean)   // the touch points exactly as a campaign queues them (H46: no street address)
       .map((x) => mergeContact(addFooter(deal ? fillDeal(x, deal, s, 'follow', { noAddress: true }) : x, s, body.append_footer ?? s.append_footer), rows[0] || { first_name: 'Alex' }));
+    const b91 = await textBudget(env, s, true);
+    const most = total * [previews[0].text, ...touches].reduce((a, t) => a + (t.length <= 160 ? 1 : Math.ceil(t.length / 153)), 0) * b91.rate;
+    if (most > b91.left) warnings.push(`This campaign may cost up to ${dollars(most)}, and ${dollars(Math.max(0, b91.left))} is left of your texting limit. Texts over the limit wait; /budget raises it.`);
     return { total, previews, warnings, cancel, touch_previews: touches, reply_preview: deal && fu ? renderFollowup(fu, deal, rows[0] || { first_name: 'Alex' }, s) : '', schedule: deal ? dealSchedule(s, deal, total, body.drip_seconds) : null };
   }],
   /* buyer answers to deal texts: follow-ups waiting for your OK */
