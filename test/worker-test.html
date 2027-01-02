@@ -2894,6 +2894,13 @@ try {
   const d = await read(), dispo = (await call('GET', '/dispo')).data;
   t('research: results are kept beside the deal, never over its price or ARV, and nothing is texted', JSON.parse(d.research).rent.low === 1400 && d.price === 90000 && d.arv === 200000 && texts() === before && dispo.job.note === '1 of 1' && dispo.panel === true, { d: d.research, job: dispo.job });
   await call('POST', `/agent/jobs/${job.id}/done`, { ok: true, note: 'researched 1 of 1 deals' });
+  // a run started on the Mac itself (no hub job): the screen still learns how far it is, but only while the panel says it is busy
+  await call('POST', `/deals/${deal}/research`, { job_id: 0, step: '2 of 13' });
+  await call('POST', '/agent/jobs/take', { busy: true, can: ['research'] });
+  const during = (await call('GET', '/dispo')).data;
+  await call('POST', '/agent/jobs/take', { busy: false, can: ['research'] });
+  const after = (await call('GET', '/dispo')).data;
+  t('research: the progress of a run on the Mac shows only while it is running', during.busy === true && during.running?.done === 2 && during.running?.total === 13 && after.busy === false && after.running === null, { during: during.running, after: after.running });
   await call('POST', '/research', { deals: [deal], what: ['market'] });
   t('research: a job still waiting can be cancelled', (await call('DELETE', '/research')).data.cancelled === 1 && (await call('GET', '/dispo')).data.job.status === 'failed');
   await call('POST', `/deals/${deal}/research`, { score: { score: 62, paper: 48, value: 200000, price: 90000 } });

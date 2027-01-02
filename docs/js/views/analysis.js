@@ -19,6 +19,8 @@ async function load(fresh) {
   st.followups = more.followups || {};
   st.log = more.log || {};
   st.job = more.job || null;
+  st.macBusy = !!more.busy;
+  st.running = more.running || null;
   st.panel = !!more.panel;
   st.ranked = rankDeals(deals, st.pulls, Date.now(), st.kpis);
   st.loadedAt = Date.now();
@@ -39,12 +41,23 @@ async function snapshot() {
   }
 }
 
+/** A native bar. Without a count it just moves, to show something is going on. */
+const bar = (done, total) => `<progress aria-label="Research progress" style="display:block;width:100%;margin-top:6px"${total ? ` value="${done}" max="${total}"` : ''}></progress>`;
+
 /** Where the research you asked for stands. */
 function jobLine() {
-  const j = st.job;
+  const j = st.job, r = st.running;
+  const other = r ? `<div style="margin-top:6px">Research already running on your Mac: <strong>${r.done} of ${r.total}</strong> deals done.${bar(r.done, r.total)}</div>` : '';
+  if (j?.status === 'queued') {
+    const why = !st.panel ? 'Waiting: open the browser agent panel on your Mac (./run.sh ui). It gives up after 2 hours.' : st.macBusy ? 'Lined up: your Mac is busy with another run and starts this one when that is done.' : 'Lined up: your Mac picks it up within a minute.';
+    return `${why} <button class="btn sm" data-act="rs-cancel">Cancel</button>${other || bar()}`;
+  }
+  if (j?.status === 'taken') {
+    const done = parseInt(j.note, 10) || 0;
+    return `Researching: <strong>${done} of ${j.deals}</strong> deal${j.deals === 1 ? '' : 's'} done. This page updates by itself every half minute.${bar(done, j.deals)}`;
+  }
+  if (other) return other;
   if (!j) return st.panel ? 'Your Mac’s agent panel is checking in.' : 'Open the browser agent panel on your Mac (./run.sh ui) so research can run.';
-  if (j.status === 'queued') return `${st.panel ? 'Lined up: your Mac picks it up within a minute.' : 'Waiting: open the browser agent panel on your Mac (./run.sh ui). It gives up after 2 hours.'} <button class="btn sm" data-act="rs-cancel">Cancel</button>`;
-  if (j.status === 'taken') return `Researching ${j.deals} deal${j.deals === 1 ? '' : 's'}${j.note ? ` (${esc(j.note)})` : ''}. This page updates by itself.`;
   return `Last research (${shortDate(j.created_at)}): ${esc(j.note || j.status)}`;
 }
 
@@ -333,7 +346,7 @@ async function onClick(e) {
 export default {
   async mount(r) {
     root = r;
-    st = { ranked: [], pulls: {}, campaigns: [], kpis: {}, followups: {}, log: {}, job: null, panel: false, picked: new Set(), open: new Set(), alive: true, seen: null };
+    st = { ranked: [], pulls: {}, campaigns: [], kpis: {}, followups: {}, log: {}, job: null, panel: false, macBusy: false, running: null, picked: new Set(), open: new Set(), alive: true, seen: null };
     root.innerHTML = `<div class="page-head"><div><h1>Deal Analysis</h1><div class="sub">Live deals, best chance to close first. Only you see this.</div></div><button class="btn" data-act="refresh">Refresh</button></div>
       <details style="margin-bottom:12px"><summary class="small muted">How the order is worked out</summary><div class="small" style="margin-top:6px">Each deal gets a score out of 100.
         <br><strong>Price room, up to 60:</strong> how far price plus rehab sits under what it is worth. Full marks at 35% under (land: 40%). Half marks if the only value is the poster's ARV.
@@ -363,7 +376,7 @@ export default {
     timer = setInterval(async () => {
       if (document.hidden || root.querySelector('input:focus, textarea:focus, select:focus')) return;
       // H77: while research is running the screen is read again every half minute
-      if (st.job && (st.job.status === 'queued' || st.job.status === 'taken')) { await load().catch(() => {}); return; }
+      if (st.running || (st.job && (st.job.status === 'queued' || st.job.status === 'taken'))) { await load().catch(() => {}); return; }
       const p = await get('/pulse').catch(() => null);
       if (!p || !st.alive) return;
       const fresh = st.seen !== null && p.msg_max !== st.seen;

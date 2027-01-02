@@ -4362,7 +4362,10 @@ const ROUTES = [
     const log = {};
     for (const x of await all(env, "SELECT id, deal_id, at, by_whom AS by, text FROM deal_log WHERE deal_id IN (SELECT id FROM deals WHERE status = 'active') ORDER BY at DESC, id DESC")) if ((log[x.deal_id] ||= []).length < 40) log[x.deal_id].push(x);
     const job = await first(env, "SELECT id, status, note, args, created_at FROM agent_jobs WHERE type = 'research' ORDER BY id DESC LIMIT 1");
-    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis: kept.kpis, kpis_at: kept.at, followups, log,
+    const busy = panelAlive(s) && !!s.panel_busy, step = JSON.parse((await first(env, "SELECT value FROM meta WHERE key = 'research_step'"))?.value || 'null');
+    // a run already going on the Mac: only while the panel says it is busy and a deal finished in the last 15 minutes
+    const running = busy && step && step.done < step.total && Date.now() - step.at < 15 * 60000 ? step : null;
+    return { comps: Object.fromEntries(rows.map((r) => [r.deal_id, compShape(r, true)])), campaigns, kpis: kept.kpis, kpis_at: kept.at, followups, log, busy, running,
       job: job ? { status: job.status, note: job.note, created_at: job.created_at, deals: (JSON.parse(job.args || '{}').deals || []).length } : null, panel: panelAlive(s) };
   }],
   // your own numbers, comps, score and note on one deal: only what you send changes, and an empty value goes back to the source's
@@ -4400,6 +4403,9 @@ const ROUTES = [
     await run(env, 'UPDATE deals SET research = ? WHERE id = ?', json, id);
     if (String(body.log || '').trim()) await addLog(env, id, 'research', body.log);
     if (Number(body.job_id)) await run(env, "UPDATE agent_jobs SET note = ? WHERE id = ? AND status = 'taken'", String(body.step || '').slice(0, 60), Number(body.job_id));
+    // how far the run is, also for one started on the Mac itself, so the screen can draw a bar
+    const [, done, total] = String(body.step || '').match(/^(\d+) of (\d+)$/) || [];
+    if (total) await run(env, "INSERT INTO meta (key, value) VALUES ('research_step', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", JSON.stringify({ done: Number(done), total: Number(total), at: now }));
     return { ok: true };
   }],
   ['POST', /^\/deals\/(\d+)\/log$/, async ({ env, args, body }) => {
