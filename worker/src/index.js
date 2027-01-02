@@ -59,6 +59,7 @@ const STAR_OFFER = [
   new RegExp(String.raw`${MONEY}[^.?!\n]{0,12}\b(cash|offer)\b`, 'i'),
   new RegExp(String.raw`\b(we|i)(['’]d| would| could| can)? (be|come in)\b[^.?!\n]{0,30}${MONEY}`, 'i'),
 ];
+STAR_OFFER.push(/\b(get (it|this)( \w+)? under contract|send (me |over )?(the |a )?(purchase|sales?) (agreement|contract)|interested at \$\s?\d)/i);
 const STAR_NOT = /\b(not|no|won['’]?t|can['’]?t|cannot|don['’]?t)\b[^.?!\n]{0,25}\b(offer|walk[\s-]?through|showing|tour|see it)\b/i;
 function starFor(body) {
   const t = String(body || '');
@@ -953,10 +954,76 @@ async function settleNudgeTelegram(env, n, line) {
   await tgApi(env, 'editMessageReplyMarkup', { chat_id: env.TELEGRAM_CHAT_ID, message_id: n.tg_msg, reply_markup: { inline_keyboard: [] } });
   await tgApi(env, 'sendMessage', { chat_id: env.TELEGRAM_CHAT_ID, reply_to_message_id: n.tg_msg, text: line, disable_web_page_preview: true });
 }
+/* ---------- H87: everything waiting on you, in one place (the Inbox panel and /followupoverview) ---------- */
+/** "Skip": off the waiting list until they text again. Nothing is sent; a suggested text for them is dropped. */
+async function skipWaiting(env, contactId) {
+  const m = await first(env, "SELECT id FROM messages WHERE contact_id = ? AND status != 'cancelled' ORDER BY id DESC LIMIT 1", contactId);
+  if (!m) return false;
+  await run(env, 'INSERT INTO meta(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value', `handled:${contactId}`, String(m.id));
+  await run(env, "UPDATE reply_suggestions SET status = 'skipped' WHERE contact_id = ? AND status = 'open'", contactId);
+  return true;
+}
+/** A note of your own, added under what is already in their contact notes. */
+async function addNote(env, contactId, text) {
+  const note = String(text || '').trim().slice(0, 500);
+  if (!note) return '';
+  const line = `📝 ${new Date().toLocaleDateString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric' })}: ${note.replace(/\s+/g, ' ')}`;
+  const r = await run(env, "UPDATE contacts SET notes = CASE WHEN notes = '' THEN ? ELSE notes || char(10) || ? END, updated_at = ? WHERE id = ?", line, line, Date.now(), contactId);
+  return r.meta.changes ? line : '';
+}
+const lastNote = (notes) => String(notes || '').split('\n').filter((x) => x.startsWith('📝 ')).pop() || '';
+const BUY_WORDS = /\b(under contract|(purchase|sales?) (agreement|contract)|title company|interested at|(make|send|submit)(ing)? (you )?(an |my )?offer|my offer|want to buy|i['’]?ll take it|ready to (buy|close)|proof of funds|walk[\s-]?through)\b/i;
+const NOT_WAITING = ['dnc', 'bad_number', 'wrong_number', 'responsive_buyer', 'non_responsive_buyer', 'closed'];
+/** Buyers whose text is the last word (14 days, not opted out, not a no), hot ones first, and every approval that waits for your tap. Reads only. */
+async function waitingOverview(env) {
+  const s = await getSettings(env), steps = nudgeSteps(s), name = (c) => [c.first_name, c.last_name].filter(Boolean).join(' ') || prettyPhone(c.phone);
+  const deals = new Map((await all(env, 'SELECT * FROM deals')).map((d) => [d.id, d]));
+  const code = (id) => (deals.has(id) ? dealCode(deals.get(id)) : '');
+  const last = await all(env, `SELECT c.id, c.first_name, c.last_name, c.phone, c.starred, c.notes, m.id AS msg_id, m.body, m.created_at AS at,
+      (SELECT ca.deal_id FROM messages o JOIN campaigns ca ON ca.id = o.campaign_id WHERE o.contact_id = c.id AND ca.deal_id IS NOT NULL ORDER BY o.id DESC LIMIT 1) AS deal_id
+    FROM contacts c JOIN messages m ON m.id = (SELECT id FROM messages WHERE contact_id = c.id AND status != 'cancelled' ORDER BY id DESC LIMIT 1)
+    WHERE c.last_message_at > ? AND m.direction = 'in' AND c.dnc = 0 AND c.sms_opt_out = 0 AND c.status NOT IN (${NOT_WAITING.map(() => '?').join(',')})
+    ORDER BY m.created_at DESC LIMIT 100`, Date.now() - 14 * 86400000, ...NOT_WAITING);
+  const mine = new Map((await all(env, "SELECT key, value FROM meta WHERE key LIKE 'handled:%'")).map((x) => [x.key, Number(x.value)]));   // "I've got it": off the list until they text again
+  const unanswered = last.filter((r) => !isReaction(r.body) && !isDecline(r.body) && !asksToStop(r.body) && mine.get(`handled:${r.id}`) !== r.msg_id)
+    .map((r) => ({ contact_id: r.id, who: name(r), deal: code(r.deal_id), words: r.body, at: r.at, note: lastNote(r.notes), hot: !!r.starred || !!starFor(r.body) || BUY_WORDS.test(r.body) }))
+    .sort((a, b) => Number(b.hot) - Number(a.hot) || b.at - a.at);
+  const able = 'c.dnc = 0 AND c.sms_opt_out = 0', who = 'c.id AS contact_id, c.first_name, c.last_name, c.phone, c.notes';
+  const approvals = [];
+  const add = (kind, r, draft, at) => approvals.push({ kind, id: r.id, contact_id: r.contact_id, deal_id: r.deal_id, deal: code(r.deal_id), who: name(r), draft, at, note: lastNote(r.notes) });
+  for (const r of await all(env, `SELECT n.id, n.deal_id, n.step, n.draft, n.ai_why, n.due_at, ${who} FROM deal_nudges n JOIN contacts c ON c.id = n.contact_id WHERE n.status = 'draft' AND ${able} ORDER BY n.due_at DESC LIMIT 100`)) {
+    const deal = deals.get(r.deal_id);
+    if (!deal || deal.status !== 'active') continue;
+    add('followup', r, r.ai_why ? r.draft : renderNudge(steps[r.step - 1]?.body || '', deal, await getContact(env, r.contact_id), s), r.due_at);   // what would go out if you approve
+  }
+  for (const r of await all(env, `SELECT x.id, ca.deal_id, x.draft, x.created_at, ${who} FROM deal_replies x JOIN contacts c ON c.id = x.contact_id JOIN campaigns ca ON ca.id = x.campaign_id WHERE x.status = 'draft' AND ${able} ORDER BY x.id DESC LIMIT 50`)) add('reply', r, r.draft, r.created_at);
+  for (const r of await all(env, `SELECT p.id, p.deal_id, p.draft, p.created_at, ${who} FROM deal_proposals p JOIN contacts c ON c.id = p.contact_id WHERE p.status = 'pending' AND ${able} ORDER BY p.id DESC LIMIT 50`)) add('proposal', r, r.draft, r.created_at);
+  for (const r of await all(env, `SELECT g.id, g.deal_id, g.reply, g.created_at, ${who} FROM reply_suggestions g JOIN contacts c ON c.id = g.contact_id WHERE g.status = 'open' AND g.reply != '' AND ${able} AND g.msg_id = (SELECT max(id) FROM messages WHERE contact_id = c.id AND status != 'cancelled') ORDER BY g.id DESC LIMIT 50`)) add('suggestion', r, r.reply, r.created_at);
+  const per = {};
+  for (const a of approvals) per[a.deal || 'other'] = (per[a.deal || 'other'] || 0) + 1;
+  return { unanswered, approvals, by_deal: per, prices: (await first(env, "SELECT count(*) AS n FROM price_asks WHERE status = 'open'")).n };
+}
+const ago = (at) => { const h = Math.max(0, Math.round((Date.now() - at) / 3600000)); return h < 1 ? 'just now' : h < 48 ? `${h}h ago` : `${Math.round(h / 24)} days ago`; };
+async function followupOverview(env) {
+  const o = await waitingOverview(env), s = await getSettings(env), hot = o.unanswered.filter((u) => u.hot), rest = o.unanswered.filter((u) => !u.hot);
+  const line = (u) => `• ${u.who}${u.deal ? ` · ${u.deal}` : ''} · ${ago(u.at)}\n  “${String(u.words).replace(/\s+/g, ' ').slice(0, 160)}”${u.note ? `\n  ${u.note.slice(0, 120)}` : ''}`;
+  const deals = Object.entries(o.by_deal);
+  const text = ['📋 Waiting on you',
+    hot.length ? `\n🔥 Wants to buy, not answered (${hot.length})\n${hot.slice(0, 6).map(line).join('\n')}` : '\n🔥 No unanswered buyer is asking to buy.',
+    rest.length ? `\n💬 Other unanswered (${rest.length})\n${rest.slice(0, 6).map(line).join('\n')}${rest.length > 6 ? `\n…and ${rest.length - 6} more` : ''}` : '',
+    o.approvals.length ? `\n⏳ Approvals waiting: ${o.approvals.length} on ${deals.length} deal${deals.length === 1 ? '' : 's'}\n${deals.map(([d, n]) => `${d}: ${n}`).join(' · ')}` : '\n⏳ No approvals waiting.',
+    o.prices ? `\n💲 Price changes to confirm: ${o.prices}` : ''].filter(Boolean).join('\n').slice(0, 3900);
+  const app = s.app_url ? s.app_url.replace(/#.*$/, '') : '';
+  const rows = [...hot, ...rest].slice(0, 6).map((u) => [...(app ? [{ text: `${u.hot ? '🔥' : '💬'} ${u.who}`, url: `${app}#/inbox?c=${u.contact_id}` }] : []),
+    { text: app ? '📝 Note' : `📝 ${u.who}`, callback_data: `WN|${u.contact_id}` }, { text: '⏭ Skip', callback_data: `WS|${u.contact_id}` }]);
+  if (app) rows.push([{ text: '🔗 Open the waiting list', url: `${app}#/inbox?waiting=1` }]);
+  return sendTelegram(env, text, rows.length ? { inline_keyboard: rows } : undefined);
+}
 /* H68: every command you can type, in one place. The "/" menu in Telegram and /help are both built from this list: [command, menu text, how to type it]. */
 const TG_COMMANDS = [
   ['help', 'Every command you can use', '/help'],
   ['usage', 'Text and DeepSeek costs and balances', '/usage'],
+  ['followupoverview', 'What is waiting on you: buyers and approvals', '/followupoverview'],
   ['optouts', 'Turn STOP reply alerts on or off', '/optouts\n/optouts on\n/optouts off'],
   ['activedealkpi', 'Results per deal, Xleads check and the top 3 moves', '/activedealkpi\n/activedealkpi KY-1'],
   ['pullxleads', 'Pull more buyers for a deal', '/pullxleads KY-1'],
@@ -983,7 +1050,7 @@ async function telegramTap(env, cq) {
   if (!telegramReady(env) || chat !== String(env.TELEGRAM_CHAT_ID)) return;
   const [kind, id, pick] = String(cq.data || '').split('|');
   const cid = Number(id);
-  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS', 'KA', 'KP', 'AS'].includes(kind) || !cid) return;
+  if (!['L', 'DM', 'D', 'B', 'RA', 'RS', 'RI', 'RN', 'NA', 'NS', 'NX', 'PN', 'PP', 'PK', 'PR', 'PD', 'PU', 'PX', 'CM', 'CO', 'CF', 'CV', 'CA', 'CS', 'CL', 'SY', 'SN', 'SU', 'SD', 'SP', 'EI', 'ET', 'ES', 'EM', 'FS', 'KA', 'KP', 'AS', 'WN', 'WS'].includes(kind) || !cid) return;
   const edit = async (markup) => tgApi(env, 'editMessageReplyMarkup', { chat_id: cq.message.chat.id, message_id: cq.message.message_id, reply_markup: markup });
   const say = (text, alert) => tgApi(env, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text).slice(0, 150), ...(alert ? { show_alert: true } : {}) });
   try {
@@ -991,6 +1058,18 @@ async function telegramTap(env, cq) {
       const a = await first(env, 'SELECT * FROM price_asks WHERE id = ?', cid);
       if (!a) await say('Already handled');
       else await priceTap(env, cq, kind, a, pick);
+    } else if (kind === 'WS' || kind === 'WN') { // H87: skip them, or write a note (cid is the contact)
+      const c = await first(env, 'SELECT first_name, last_name, phone FROM contacts WHERE id = ?', cid);
+      if (!c) { await say('They are gone'); return; }
+      const who = [c.first_name, c.last_name].filter(Boolean).join(' ') || prettyPhone(c.phone);
+      if (kind === 'WS') {
+        await skipWaiting(env, cid);
+        await say(`Skipped ${who}. Nothing was sent.`);
+        await edit({ inline_keyboard: (cq.message.reply_markup?.inline_keyboard || []).filter((row) => !row.some((b) => b.callback_data === cq.data)) });
+      } else {
+        await say('Type your note');
+        await tgApi(env, 'sendMessage', { chat_id: env.TELEGRAM_CHAT_ID, text: `📝 Reply to this message with your note for ${who} (#${cid})`, reply_markup: { force_reply: true } });
+      }
     } else if (kind === 'AS') { // H67: the access text you picked
       const line = await sendAccessReply(env, cid, pick, String(cq.message?.text || ''));
       await say(line);
@@ -2050,6 +2129,11 @@ async function webhook(request, env, url, ctx) {
     const upd = await request.json().catch(() => ({}));
     if (upd.callback_query) { const p = telegramTap(env, upd.callback_query); if (ctx?.waitUntil) ctx.waitUntil(p); else await p; }
     const m = upd.message;
+    const noteFor = m?.text && String(m.reply_to_message?.text || '').match(/^📝 Reply to this message with your note for (.*) \(#(\d+)\)$/);   // H87, only your own chat
+    if (noteFor && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {
+      const p = addNote(env, Number(noteFor[2]), m.text).then((line) => sendTelegram(env, line ? `Saved on ${noteFor[1]}:\n${line}` : 'That note was not saved.')).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
     if (m?.text && /^\/usage(@\w+)?(\s|$)/i.test(m.text) && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) { // /usage: costs and balances, only for your own chat
       const p = (async () => { await sendTelegram(env, usageText(await buildUsage(env, await getSettings(env))), undefined, 'dashboard'); })().catch(() => {});
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
@@ -2065,6 +2149,10 @@ async function webhook(request, env, url, ctx) {
     }
     if (m?.text && /^\/(help|commands|start)(@\w+)?(\s|$)/i.test(m.text) && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {   // H68
       const p = sendTelegram(env, helpText()).catch(() => {});
+      if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
+    }
+    if (m?.text && /^\/follow[-_ ]?ups?([-_ ]?overview)?(@\w+)?\s*$/i.test(m.text) && telegramReady(env) && String(m.chat?.id) === String(env.TELEGRAM_CHAT_ID)) {   // H87
+      const p = followupOverview(env).catch((e) => sendTelegram(env, `That did not work: ${String(e.message || e).slice(0, 200)}`));
       if (ctx?.waitUntil) ctx.waitUntil(p); else await p;
     }
     const acc = m?.text && m.text.match(/^\/access(?:@\w+)?(?:\s+([\s\S]*))?$/i);   // H66, only for your own chat
@@ -4526,6 +4614,10 @@ const ROUTES = [
   }],
   /* buyer answers to deal texts: follow-ups waiting for your OK */
   ['POST', /^\/suggestions\/run$/, async ({ env, ctx }) => suggestReplies(env, ctx, 20)],
+  ['GET', /^\/waiting$/, async ({ env }) => waitingOverview(env)],
+  ['POST', /^\/contacts\/(\d+)\/handled$/, async ({ env, args }) => { need(await skipWaiting(env, Number(args[0])), 'Nothing to skip'); return { ok: true }; }],
+  ['POST', /^\/contacts\/(\d+)\/note$/, async ({ env, args, body }) => { const line = await addNote(env, Number(args[0]), body.text); need(line, 'Type a note first'); return { ok: true, line }; }],
+  ['POST', /^\/suggestions\/(\d+)\/skip$/, async ({ env, args }) => ({ ok: true, said: await suggestionTap(env, Number(args[0]), 'SN') })],
   ['GET', /^\/replies$/, async ({ env }) => all(env, `SELECT r.id, r.reply, r.verdict, r.draft, r.created_at, c.first_name, c.last_name, c.phone, c.company, d.name AS deal_name
       FROM deal_replies r JOIN contacts c ON c.id = r.contact_id JOIN campaigns ca ON ca.id = r.campaign_id LEFT JOIN deals d ON d.id = ca.deal_id
       WHERE r.status = 'draft' ORDER BY r.id DESC LIMIT 50`)],

@@ -5,6 +5,39 @@ import { $, esc, fmtPhone, fullName, initials, timeAgo, fmtDateTime, modal, toas
 
 let st, root, ctx, timer, composeDraft = '';
 
+/** H87: the buyers and approvals waiting on you, at the top of the Inbox (the same list as /followupoverview on Telegram). */
+const KIND = { followup: 'Follow-up', reply: 'Reply with details', proposal: 'Answer to a follow-up', suggestion: 'Suggested reply' };
+async function loadWaiting() {
+  st.waiting = await get('/waiting').catch(() => null);
+  renderWaiting();
+}
+function renderWaiting() {
+  const box = $('#waiting', root), w = st.waiting;
+  if (!box) return;
+  if (!w || (!w.unanswered.length && !w.approvals.length)) { box.innerHTML = ''; return; }
+  const deals = Object.keys(w.by_deal).length, hot = w.unanswered.filter((u) => u.hot).length;
+  const row = (who, deal, at, words, note, buttons) => `<div class="row" style="gap:8px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line)"><div style="flex:1;min-width:0"><b>${esc(who)}</b>${deal ? ` · ${esc(deal)}` : ''} <span style="color:var(--muted)">${timeAgo(at)}</span><div style="white-space:pre-wrap">${esc(String(words).slice(0, 400))}</div>${note ? `<div style="color:var(--muted)">${esc(note)}</div>` : ''}</div>${buttons}</div>`;
+  const common = (id) => `<button class="btn sm" data-act="w-open" data-id="${id}">Open</button> <button class="btn sm" data-act="w-note" data-id="${id}">Note</button>`;
+  box.innerHTML = `<div class="card" style="margin-bottom:12px"><button class="btn" data-act="w-toggle" aria-expanded="${!!st.showWaiting}">⏳ Waiting on you: ${w.unanswered.length} unanswered${hot ? ` (🔥 ${hot} wants to buy)` : ''} · ${w.approvals.length} approval${w.approvals.length === 1 ? '' : 's'} on ${deals} deal${deals === 1 ? '' : 's'} ${st.showWaiting ? '▴' : '▾'}</button>
+    ${st.showWaiting ? `<div style="max-height:360px;overflow:auto;margin-top:8px">${w.unanswered.map((u) => row(`${u.hot ? '🔥 ' : ''}${u.who}`, u.deal, u.at, u.words, u.note, `${common(u.contact_id)} <button class="btn sm" data-act="w-mine" data-id="${u.contact_id}" title="Nothing is sent. Off this list until they text again">Skip</button>`)).join('')}
+      ${w.approvals.map((a, i) => row(a.who, [a.deal, KIND[a.kind]].filter(Boolean).join(' · '), a.at, a.draft, a.note, `${common(a.contact_id)}${['followup', 'reply'].includes(a.kind) ? ` <button class="btn sm primary" data-act="w-send" data-i="${i}">Send</button>` : ''} <button class="btn sm" data-act="w-skip" data-i="${i}">Skip</button>`)).join('')}</div>` : ''}</div>`;
+}
+async function decide(i, send) {
+  const a = st.waiting.approvals[i];
+  if (send && !confirm(`Send this text to ${a.who}?\n\n${a.draft}`)) return;
+  if (a.kind === 'followup') await post(`/deals/${a.deal_id}/nudges/${a.contact_id}`, { action: send ? 'send' : 'skip' });
+  else if (a.kind === 'reply') await post(`/replies/${a.id}/${send ? 'approve' : 'skip'}`, {});
+  else await post(a.kind === 'proposal' ? `/proposals/${a.id}/answer` : `/suggestions/${a.id}/skip`, {});   // dismissed: nothing is sent
+  toast(send ? 'Queued to send' : 'Skipped, nothing sent', 'success');
+  await loadWaiting();
+}
+async function note(id) {
+  const text = prompt('Note on this person (saved on their contact card):');
+  if (!text?.trim()) return;
+  await post(`/contacts/${id}/note`, { text });
+  toast('Note saved', 'success');
+  await loadWaiting();
+}
 async function loadConvs() {
   if (!st.deals || Date.now() - (st.dealsAt || 0) > 60000) { st.deals = await get('/deals').catch(() => st.deals || []); st.dealsAt = Date.now(); }
   st.convs = await get(st.read === 'starred' ? `/conversations?scope=all&starred=1&limit=${st.limit}` : `/conversations?scope=${st.scope}&limit=${st.limit}`);
@@ -360,6 +393,7 @@ export default {
     composeDraft = '';
     root.innerHTML = `
       <div class="page-head"><div><h1>Inbox</h1><div class="sub">Two-way texting with your contacts</div></div><button class="btn primary" data-act="new">New message</button></div>
+      <div id="waiting"></div>
       <div class="alert" id="inbox-note" style="margin-bottom:12px;background:var(--panel-2);color:var(--text);border-color:var(--line)"></div>
       <div class="card flush"><div class="split">
         <div class="conv-list"><div style="padding:10px"><div class="row" style="gap:6px;margin-bottom:8px"><input type="search" id="filter" placeholder="Search names, numbers and messages" style="flex:1"><button class="btn sm" data-act="read-all" id="read-all" title="Mark every conversation as read">Mark all read</button></div>
@@ -391,6 +425,11 @@ export default {
       else if (b.dataset.act === 'optin') putBack();
       else if (b.dataset.act === 'card') showContactCard(st.thread.contact, { deals: st.deals || [], onSaved: async () => { await openThread(st.active); await loadConvs(); } });
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
+      else if (b.dataset.act === 'w-toggle') { st.showWaiting = !st.showWaiting; renderWaiting(); }
+      else if (b.dataset.act === 'w-open') openThread(Number(b.dataset.id)).then(() => $('#thread', root)?.scrollIntoView({ block: 'nearest' })).catch((x) => toast(x.message, 'error'));
+      else if (b.dataset.act === 'w-note') note(Number(b.dataset.id)).catch((x) => toast(x.message, 'error'));
+      else if (b.dataset.act === 'w-mine') post(`/contacts/${b.dataset.id}/handled`, {}).then(loadWaiting).catch((x) => toast(x.message, 'error'));
+      else if (b.dataset.act === 'w-send' || b.dataset.act === 'w-skip') decide(Number(b.dataset.i), b.dataset.act === 'w-send').catch((x) => toast(x.message, 'error'));
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
     };
     root.onchange = async (e) => {
@@ -420,7 +459,9 @@ export default {
       // Enter makes a new line; a text only goes out when you press the Send button
     };
     renderThread();
+    st.showWaiting = params.get('waiting') === '1';   // the link /followupoverview sends opens the list
     await loadConvs();
+    await loadWaiting();
     const want = Number(params.get('c'));
     if (want) await openThread(want);
     // the Contacts page opens a conversation straight into the Acquisitions text or the deal snippets (Dispositions)
@@ -436,6 +477,7 @@ export default {
         if (sig === seen && ++quiet < 6) return;
         seen = sig; quiet = 0;
         await loadConvs();
+        await loadWaiting();
         if (st.active) await openThread(st.active, { keepScroll: true });
       } catch { /* retry next tick */ }
     }, 10000);

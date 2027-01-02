@@ -2596,7 +2596,7 @@ try {
 try {
   const cron = async () => { const ps = []; await worker.scheduled({}, be.env, { waitUntil: (p) => ps.push(p) }); await Promise.all(ps); };
   const say = (text, chat = 555) => be.webhookJson('/hook/telegram', { message: { text, chat: { id: chat } } });
-  const names = ['help', 'usage', 'optouts', 'activedealkpi', 'pullxleads', 'access'];
+  const names = ['help', 'usage', 'followupoverview', 'optouts', 'activedealkpi', 'pullxleads', 'access'];
   be.sdb.run(`DELETE FROM meta WHERE key = 'tg_menu'`);
   let n = be.tgLog.length;
   await cron(); await cron();
@@ -2610,6 +2610,56 @@ try {
   await say('/help', 999); await new Promise((r) => setTimeout(r, 100));
   t('telegram menu: a stranger gets no list', !be.tgLog.slice(n).some((x) => /Commands you can type/.test(x.text || '')), be.tgLog.slice(n));
 } catch (e) { fail++; out.textContent += 'EXCEPTION H68 ' + (e.stack || e) + '\n'; }
+// H87: everything waiting on you, in one place
+try {
+  const q = (sql) => { const x = be.sdb.exec(sql)[0]; return x ? x.values : []; };
+  const say = async (text, chat = 555) => { const n = be.tgLog.length; await be.webhookJson('/hook/telegram', { message: { text, chat: { id: chat } } }); await new Promise((r) => setTimeout(r, 150)); return be.tgLog.slice(n).filter((x) => x.text); };
+  const add = async (phone, first_name) => (await call('POST', '/contacts', { phone, first_name })).data.id;
+  const hot = await add('+14155550301', 'Wanda'), plain = await add('+14155550302', 'Pete'), gone = await add('+14155550303', 'Quitter');
+  await be.webhook('/hook/sms', { From: '+14155550301', Body: 'I like it, please send over the purchase agreement, I want to get it under contract', MessageSid: 'SMw1' });
+  await be.webhook('/hook/sms', { From: '+14155550302', Body: 'What county is this in?', MessageSid: 'SMw2' });
+  await be.webhook('/hook/sms', { From: '+14155550303', Body: 'What is the price?', MessageSid: 'SMw3' });
+  be.sdb.run(`UPDATE contacts SET sms_opt_out = 1 WHERE id = ${gone}`);
+  let w = (await call('GET', '/waiting')).data;
+  const mine = (id) => w.unanswered.find((u) => u.contact_id === id);
+  t('waiting: unanswered buyers are listed, a buyer who wants it first, an opted-out one never', mine(hot)?.hot && mine(plain) && !mine(plain).hot && !mine(gone) && w.unanswered.indexOf(mine(hot)) < w.unanswered.indexOf(mine(plain)), w.unanswered);
+  t('waiting: asking for the contract stars them', q(`SELECT starred FROM contacts WHERE id = ${hot}`)[0][0] === 1);
+  await call('PUT', '/settings', { app_url: 'https://hub.test/app/' });
+  const sent0 = q(`SELECT count(*) FROM messages WHERE direction = 'out'`)[0][0];
+  const told = await say('/followupoverview'), text = told.map((x) => x.text).join('\n');
+  t('waiting: /followupoverview says who wants to buy and what needs your tap, with buttons into the Inbox', /Wants to buy/.test(text) && /Wanda/.test(text) && /Pete/.test(text) && !/Quitter/.test(text) && /Approvals/i.test(text) && JSON.stringify(told).includes(`inbox?c=${hot}`), told);
+  t('waiting: the overview also answers to /follow-up-overview, and never to a stranger', (await say('/followup_overview')).length === 1 && !(await say('/followupoverview', 999)).some((x) => /Waiting on you/.test(x.text)));
+  await call('POST', `/contacts/${hot}/handled`, {});
+  w = (await call('GET', '/waiting')).data;
+  const off = !mine(hot);
+  await be.webhook('/hook/sms', { From: '+14155550301', Body: 'Did you get the agreement?', MessageSid: 'SMw4' });
+  w = (await call('GET', '/waiting')).data;
+  t('waiting: skipping from the Inbox takes them off until they text again', off && !!mine(hot), w.unanswered);
+  const D = (await call('POST', '/deals', { name: 'WT-1 (Land) test' })).data.id;
+  be.sdb.run(`INSERT INTO deal_nudges(deal_id, contact_id, step, status, draft, ai_why, due_at, created_at) VALUES(${D}, ${plain}, 1, 'draft', 'Hi Pete, still interested?', 'quiet', ${Date.now()}, ${Date.now()})`);
+  w = (await call('GET', '/waiting')).data;
+  t('waiting: a follow-up awaiting your OK is counted under its deal, with the words that would go', w.by_deal['WT-1'] === 1 && w.approvals.some((a) => a.kind === 'followup' && a.contact_id === plain && a.draft === 'Hi Pete, still interested?'), w.approvals);
+  const tap = (data, markup) => be.webhookJson('/hook/telegram', { update_id: 12, callback_query: { id: 'cb' + Math.random(), data, from: { id: 555 }, message: { chat: { id: 555 }, message_id: 14, reply_markup: markup } } });
+  const btns = JSON.stringify(told);
+  let n = be.tgLog.length;
+  await tap(`WN|${plain}`);
+  const ask = be.tgLog.slice(n).find((x) => x.reply_markup?.force_reply);
+  await be.webhookJson('/hook/telegram', { message: { text: 'low offer, will not work', chat: { id: 555 }, reply_to_message: { text: ask?.text } } });
+  await new Promise((r) => setTimeout(r, 150));
+  w = (await call('GET', '/waiting')).data;
+  t('waiting: a note typed on Telegram or in the Inbox is saved on the contact and shown on the list', btns.includes(`WN|${plain}`) && /low offer/.test(mine(plain)?.note || '') && (await call('POST', `/contacts/${plain}/note`, { text: 'second' })).status === 200 && /low offer[\s\S]*second/.test(q(`SELECT notes FROM contacts WHERE id = ${plain}`)[0][0]), [ask, mine(plain)]);
+  await be.webhookJson('/hook/telegram', { message: { text: 'sneaky', chat: { id: 999 }, reply_to_message: { text: ask?.text } } });
+  await new Promise((r) => setTimeout(r, 100));
+  t('waiting: a stranger cannot write a note', !/sneaky/.test(q(`SELECT notes FROM contacts WHERE id = ${plain}`)[0][0]));
+  const out0 = q(`SELECT count(*) FROM messages WHERE direction = 'out'`)[0][0];
+  await tap(`WS|${plain}`, { inline_keyboard: [[{ text: 'Skip', callback_data: `WS|${plain}` }], [{ text: 'Skip', callback_data: `WS|${hot}` }]] });
+  w = (await call('GET', '/waiting')).data;
+  t('waiting: Skip on Telegram takes that buyer off the list and sends nothing', !mine(plain) && !!mine(hot) && q(`SELECT count(*) FROM messages WHERE direction = 'out'`)[0][0] === out0, w.unanswered.slice(0, 5));
+  await be.webhook('/hook/sms', { From: '+14155550302', Body: 'Would you take 5k?', MessageSid: 'SMw5' });
+  w = (await call('GET', '/waiting')).data;
+  t('waiting: a skipped buyer comes back when they text again', !!mine(plain));
+  t('waiting: looking at the list sends no text', q(`SELECT count(*) FROM messages WHERE direction = 'out'`)[0][0] === sent0);
+} catch (e) { fail++; out.textContent += 'EXCEPTION H87 ' + (e.stack || e) + '\n'; }
 // H69: the contact card
 try {
   const { showContactCard } = await import('../docs/js/views/contacts.js');
