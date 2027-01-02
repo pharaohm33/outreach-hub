@@ -2596,7 +2596,7 @@ try {
 try {
   const cron = async () => { const ps = []; await worker.scheduled({}, be.env, { waitUntil: (p) => ps.push(p) }); await Promise.all(ps); };
   const say = (text, chat = 555) => be.webhookJson('/hook/telegram', { message: { text, chat: { id: chat } } });
-  const names = ['help', 'usage', 'followupoverview', 'optouts', 'activedealkpi', 'pullxleads', 'access'];
+  const names = ['help', 'usage', 'followupoverview', 'sortnotes', 'optouts', 'activedealkpi', 'pullxleads', 'access'];
   be.sdb.run(`DELETE FROM meta WHERE key = 'tg_menu'`);
   let n = be.tgLog.length;
   await cron(); await cron();
@@ -2658,6 +2658,41 @@ try {
   await be.webhook('/hook/sms', { From: '+14155550302', Body: 'Would you take 5k?', MessageSid: 'SMw5' });
   w = (await call('GET', '/waiting')).data;
   t('waiting: a skipped buyer comes back when they text again', !!mine(plain));
+  // H88: a day you pick, and DeepSeek sorting when asked
+  const day = (n) => new Date(Date.parse(new Date().toLocaleDateString('en-CA', { timeZone: 'America/New_York' })) + n * 86400000).toISOString().slice(0, 10);
+  const L = await add('+14155550304', 'Lola');
+  await be.webhook('/hook/sms', { From: '+14155550304', Body: 'Call me after the holidays', MessageSid: 'SMw6' });
+  const bad = await call('POST', `/contacts/${L}/later`, { date: day(0) });
+  await call('POST', `/contacts/${L}/later`, { date: day(9), cat: 'timing' });
+  w = (await call('GET', '/waiting')).data;
+  const parked = () => w.later.find((x) => x.contact_id === L);
+  t('later: a buyer set for a day leaves the unanswered list and waits under its reason, and a past day is refused', bad.status === 400 && !mine(L) && parked()?.date === day(9) && parked().label === 'Bad timing' && !parked().due, [bad.status, w.later]);
+  await tap(`WD|${L}|3`);
+  w = (await call('GET', '/waiting')).data;
+  const three = parked()?.date;
+  await be.webhookJson('/hook/telegram', { message: { text: '2 weeks', chat: { id: 555 }, reply_to_message: { text: `📅 Reply with the date to follow up with Lola (#${L})` } } });
+  await new Promise((r) => setTimeout(r, 150));
+  w = (await call('GET', '/waiting')).data;
+  t('later: a Telegram button or a typed date sets the day', three === day(3) && parked()?.date === day(14), [three, parked()]);
+  be.sdb.run(`UPDATE meta SET value = replace(value, '${day(14)}', '${day(0)}') WHERE key = 'later:${L}'`);
+  w = (await call('GET', '/waiting')).data;
+  t('later: on its day it is at the top as a follow up for today', parked()?.due === true && /Follow up today/.test((await say('/followupoverview')).map((x) => x.text).join('')), w.later);
+  await be.webhook('/hook/sms', { From: '+14155550304', Body: 'Still there?', MessageSid: 'SMw7' });
+  w = (await call('GET', '/waiting')).data;
+  t('later: a new text from them brings them straight back', !!mine(L) && !parked(), w.later);
+  const had = be.env.DEEPSEEK_API_KEY, was = be.dsAnswer.text, asked0 = be.dsLog.length;
+  be.env.DEEPSEEK_API_KEY = 'ds-test-key';
+  be.sdb.run('DELETE FROM ai_usage');
+  await call('POST', `/contacts/${L}/note`, { text: 'code 4455, phone 415-555-9999' });
+  be.dsAnswer.text = JSON.stringify({ people: Array.from({ length: 25 }, (_, i) => ({ i, action: 'later', category: 'waiting', days: 10, why: 'needs partner' })) });
+  const made = (await call('POST', '/waiting/sort', {})).data;
+  w = (await call('GET', '/waiting')).data;
+  const idea = w.sorted.find((x) => x.contact_id === L), sentTo = JSON.stringify(be.dsLog.at(-1));
+  t('sort: one DeepSeek call when asked proposes a day and reason, changes nothing, and gets no phone number or code', made.sorted > 0 && be.dsLog.length === asked0 + 1 && idea?.date === day(10) && idea.cat === 'waiting' && !!mine(L) && !/415-555-9999|4455/.test(sentTo), [made, idea, sentTo.slice(0, 400)]);
+  await tap(`WA|${L}`);
+  w = (await call('GET', '/waiting')).data;
+  t('sort: tapping the suggestion sets it, and nothing was ever texted', parked()?.date === day(10) && !mine(L) && q(`SELECT count(*) FROM messages WHERE direction = 'out' AND contact_id = ${L}`)[0][0] === 0, parked());
+  be.env.DEEPSEEK_API_KEY = had; be.dsAnswer.text = was;
   t('waiting: looking at the list sends no text', q(`SELECT count(*) FROM messages WHERE direction = 'out'`)[0][0] === sent0);
 } catch (e) { fail++; out.textContent += 'EXCEPTION H87 ' + (e.stack || e) + '\n'; }
 // H69: the contact card

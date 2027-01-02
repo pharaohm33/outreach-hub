@@ -8,19 +8,51 @@ let st, root, ctx, timer, composeDraft = '';
 /** H87: the buyers and approvals waiting on you, at the top of the Inbox (the same list as /followupoverview on Telegram). */
 const KIND = { followup: 'Follow-up', reply: 'Reply with details', proposal: 'Answer to a follow-up', suggestion: 'Suggested reply' };
 async function loadWaiting() {
-  st.waiting = await get('/waiting').catch(() => null);
+  st.waitingAt = Date.now();
+  st.waiting = await get('/waiting').then((w) => ({ later: [], sorted: [], today: new Date().toISOString().slice(0, 10), ...w })).catch(() => null);   // the defaults: the page updates before the Worker is pasted
   renderWaiting();
 }
 function renderWaiting() {
   const box = $('#waiting', root), w = st.waiting;
   if (!box) return;
-  if (!w || (!w.unanswered.length && !w.approvals.length)) { box.innerHTML = ''; return; }
+  if (!w || (!w.unanswered.length && !w.approvals.length && !w.later.length && !w.sorted.length)) { box.innerHTML = ''; return; }
   const deals = Object.keys(w.by_deal).length, hot = w.unanswered.filter((u) => u.hot).length;
-  const row = (who, deal, at, words, note, buttons) => `<div class="row" style="gap:8px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line)"><div style="flex:1;min-width:0"><b>${esc(who)}</b>${deal ? ` · ${esc(deal)}` : ''} <span style="color:var(--muted)">${timeAgo(at)}</span><div style="white-space:pre-wrap">${esc(String(words).slice(0, 400))}</div>${note ? `<div style="color:var(--muted)">${esc(note)}</div>` : ''}</div>${buttons}</div>`;
+  const row = (who, deal, at, words, note, buttons, idea) => `<div class="row" style="gap:8px;align-items:flex-start;flex-wrap:wrap;padding:8px 0;border-top:1px solid var(--line)"><div style="flex:1;min-width:220px"><b>${esc(who)}</b>${deal ? ` · ${esc(deal)}` : ''} <span style="color:var(--muted)">${at ? timeAgo(at) : ''}</span><div style="white-space:pre-wrap">${esc(String(words).slice(0, 400))}</div>${note ? `<div style="color:var(--muted)">${esc(note)}</div>` : ''}${idea}</div>${buttons}</div>`;
   const common = (id) => `<button class="btn sm" data-act="w-open" data-id="${id}">Open</button> <button class="btn sm" data-act="w-note" data-id="${id}">Note</button>`;
-  box.innerHTML = `<div class="card" style="margin-bottom:12px"><button class="btn" data-act="w-toggle" aria-expanded="${!!st.showWaiting}">⏳ Waiting on you: ${w.unanswered.length} unanswered${hot ? ` (🔥 ${hot} wants to buy)` : ''} · ${w.approvals.length} approval${w.approvals.length === 1 ? '' : 's'} on ${deals} deal${deals === 1 ? '' : 's'} ${st.showWaiting ? '▴' : '▾'}</button>
-    ${st.showWaiting ? `<div style="max-height:360px;overflow:auto;margin-top:8px">${w.unanswered.map((u) => row(`${u.hot ? '🔥 ' : ''}${u.who}`, u.deal, u.at, u.words, u.note, `${common(u.contact_id)} <button class="btn sm" data-act="w-mine" data-id="${u.contact_id}" title="Nothing is sent. Off this list until they text again">Skip</button>`)).join('')}
-      ${w.approvals.map((a, i) => row(a.who, [a.deal, KIND[a.kind]].filter(Boolean).join(' · '), a.at, a.draft, a.note, `${common(a.contact_id)}${['followup', 'reply'].includes(a.kind) ? ` <button class="btn sm primary" data-act="w-send" data-i="${i}">Send</button>` : ''} <button class="btn sm" data-act="w-skip" data-i="${i}">Skip</button>`)).join('')}</div>` : ''}</div>`;
+  const tomorrow = new Date(Date.parse(w.today) + 86400000).toISOString().slice(0, 10);
+  const later = (id) => `<label style="display:inline-flex;gap:4px;align-items:center;font-size:12px;color:var(--muted)">Later <input type="date" data-later="${id}" min="${tomorrow}" style="width:auto"></label>`;
+  const skip = (id) => `<button class="btn sm" data-act="w-mine" data-id="${id}" title="Nothing is sent. Off this list until they text again">Skip</button>`;
+  const idea = (id) => {
+    const x = w.sorted.find((y) => y.contact_id === id);
+    return x ? `<div style="font-size:13px">🧠 ${esc(x.saying)}: ${esc(x.why)}${x.action === 'now' ? '' : ` <button class="btn sm" data-act="w-use" data-id="${id}">Use it</button>`}</div>` : '';
+  };
+  const person = (u, mark) => row(`${mark}${u.who}`, [u.deal, u.label].filter(Boolean).join(' · '), u.at, u.words || '', u.note, `${common(u.contact_id)} ${later(u.contact_id)} ${skip(u.contact_id)}`, idea(u.contact_id));
+  const due = w.later.filter((x) => x.due), coming = w.later.filter((x) => !x.due);
+  const listed = new Set([...w.unanswered, ...w.later].map((x) => x.contact_id));
+  const title = (text) => `<div style="margin-top:10px;font-weight:600">${text}</div>`;
+  const groups = [...new Set(coming.map((x) => x.label))].map((label) => title(`🗓 Later · ${esc(label)}`) + coming.filter((x) => x.label === label).map((x) => row(x.who, [x.deal, `on ${x.date}`].filter(Boolean).join(' · '), 0, '', x.note, `${common(x.contact_id)} ${later(x.contact_id)} ${skip(x.contact_id)}`, '')).join('')).join('');
+  const others = w.sorted.filter((x) => !listed.has(x.contact_id)).map((x) => row(x.who, x.deal, 0, '', '', `${common(x.contact_id)} ${later(x.contact_id)} ${skip(x.contact_id)}`, idea(x.contact_id))).join('');
+  box.innerHTML = `<div class="card" style="margin-bottom:12px"><button class="btn" data-act="w-toggle" aria-expanded="${!!st.showWaiting}">⏳ Waiting on you: ${due.length ? `📅 ${due.length} for today · ` : ''}${w.unanswered.length} unanswered${hot ? ` (🔥 ${hot} wants to buy)` : ''} · ${w.approvals.length} approval${w.approvals.length === 1 ? '' : 's'} on ${deals} deal${deals === 1 ? '' : 's'}${coming.length ? ` · ${coming.length} later` : ''} ${st.showWaiting ? '▴' : '▾'}</button>
+    ${st.showWaiting ? `<div style="max-height:420px;overflow:auto;margin-top:8px"><button class="btn sm" data-act="w-sort" title="Sends your notes and the last few texts to DeepSeek, with phone numbers, emails and addresses removed. Nothing changes until you choose">🧠 Sort my notes</button>
+      ${due.map((u) => person(u, '📅 ')).join('')}
+      ${w.unanswered.map((u) => person(u, u.hot ? '🔥 ' : '')).join('')}
+      ${w.approvals.map((a, i) => row(a.who, [a.deal, KIND[a.kind]].filter(Boolean).join(' · '), a.at, a.draft, a.note, `${common(a.contact_id)}${['followup', 'reply'].includes(a.kind) ? ` <button class="btn sm primary" data-act="w-send" data-i="${i}">Send</button>` : ''} <button class="btn sm" data-act="w-skip" data-i="${i}">Skip</button>`, '')).join('')}
+      ${others}${groups}</div>` : ''}</div>`;
+}
+async function setLaterDay(id, date, cat) {
+  await post(`/contacts/${id}/later`, { date, cat });
+  toast(`Set for ${date}`, 'success');
+  await loadWaiting();
+}
+async function useIdea(id) {
+  const x = st.waiting.sorted.find((y) => y.contact_id === id);
+  if (x.action === 'skip') { await post(`/contacts/${id}/handled`, {}); await loadWaiting(); } else await setLaterDay(id, x.date, x.cat);
+}
+async function sortMine(button) {
+  button.disabled = true;
+  button.textContent = 'Reading your notes…';
+  try { const r = await post('/waiting/sort', {}); toast(r.sorted ? `Sorted ${r.sorted}. Nothing changes until you choose.` : 'Nothing to sort', 'success'); }
+  finally { await loadWaiting(); }
 }
 async function decide(i, send) {
   const a = st.waiting.approvals[i];
@@ -427,13 +459,16 @@ export default {
       else if (b.dataset.act === 'call') ctx.go(`#/dialer?c=${st.active}`);
       else if (b.dataset.act === 'w-toggle') { st.showWaiting = !st.showWaiting; renderWaiting(); }
       else if (b.dataset.act === 'w-open') openThread(Number(b.dataset.id)).then(() => $('#thread', root)?.scrollIntoView({ block: 'nearest' })).catch((x) => toast(x.message, 'error'));
+      else if (b.dataset.act === 'w-sort') sortMine(b).catch((x) => toast(x.message, 'error'));
+      else if (b.dataset.act === 'w-use') useIdea(Number(b.dataset.id)).catch((x) => toast(x.message, 'error'));
       else if (b.dataset.act === 'w-note') note(Number(b.dataset.id)).catch((x) => toast(x.message, 'error'));
       else if (b.dataset.act === 'w-mine') post(`/contacts/${b.dataset.id}/handled`, {}).then(loadWaiting).catch((x) => toast(x.message, 'error'));
       else if (b.dataset.act === 'w-send' || b.dataset.act === 'w-skip') decide(Number(b.dataset.i), b.dataset.act === 'w-send').catch((x) => toast(x.message, 'error'));
       else if (b.dataset.act === 'back') { st.thread = null; st.active = null; renderThread(); renderList(); }
     };
     root.onchange = async (e) => {
-      if (e.target.id === 'list-filter') { st.list = e.target.value; renderList(); }
+      if (e.target.dataset.later) { if (e.target.value) await setLaterDay(Number(e.target.dataset.later), e.target.value).catch((x) => toast(x.message, 'error')); }
+      else if (e.target.id === 'list-filter') { st.list = e.target.value; renderList(); }
       else if (e.target.id === 'scope-filter') { st.scope = e.target.value; await loadConvs().catch((x) => toast(x.message, 'error')); }
       else if (e.target.id === 'read-filter') { const was = st.read; st.read = e.target.value; if (st.read === 'starred' || was === 'starred') await loadConvs().catch((x) => toast(x.message, 'error')); else renderList(); }
       else if (e.target.id === 'tag-filter') { st.tag = e.target.value; renderList(); }
@@ -477,7 +512,7 @@ export default {
         if (sig === seen && ++quiet < 6) return;
         seen = sig; quiet = 0;
         await loadConvs();
-        await loadWaiting();
+        if (Date.now() - st.waitingAt > 300000) await loadWaiting();   // the list is a bigger question: every 5 minutes, and after anything you do in it
         if (st.active) await openThread(st.active, { keepScroll: true });
       } catch { /* retry next tick */ }
     }, 10000);
